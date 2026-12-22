@@ -1,0 +1,185 @@
+use std::{
+    fs,
+    path::Path,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct TempDir(std::path::PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "barman-cli-test-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture_with_missing_manifest() -> (TempDir, std::path::PathBuf) {
+    let root = TempDir::new();
+    let healthy = root.path().join("healthy");
+    fs::create_dir_all(&healthy).unwrap();
+    fs::write(
+        healthy.join("plugin.toml"),
+        "id='healthy'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(
+        healthy.join("init.lua"),
+        "return {items={{id='item', text='ready'}}}",
+    )
+    .unwrap();
+    fs::create_dir(root.path().join("broken")).unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "packages=['healthy','broken']\n[plugins.unresolved]\nflag=true\n[layout]\nright=['healthy.item','broken.ghost','typo.unknown']\n").unwrap();
+    (root, config)
+}
+
+#[test]
+fn inspect_plain_prints_layout_error_and_fails_but_keeps_healthy_package() {
+    let (_root, config) = fixture_with_missing_manifest();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["inspect", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success());
+    assert!(
+        stdout.contains("healthy (") && stdout.contains("1 item(s)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("<manifest unavailable>"), "{stdout}");
+    assert!(stdout.contains("plugin.toml"), "{stdout}");
+    assert!(stdout.contains("layout error:"), "{stdout}");
+    assert!(
+        stdout.contains("cannot be checked because a package manifest is unavailable"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("unknown item `broken.ghost`"),
+        "failed package reference should be suppressed: {stdout}"
+    );
+}
+
+#[test]
+fn inspect_json_prints_partial_report_then_fails() {
+    let (_root, config) = fixture_with_missing_manifest();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["inspect", "--json", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["packages"][0]["id"], "healthy");
+    assert_eq!(report["packages"][0]["items"][0]["id"], "item");
+    assert!(report["packages"][1]["id"].is_null());
+    assert!(report["packages"][1]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("/broken"));
+    assert!(report["packages"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("plugin.toml"));
+    assert_eq!(report["layout"], serde_json::json!(["healthy.item"]));
+    assert!(report["layout_error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be checked"));
+    assert!(
+        report["configuration_errors"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "unknown settings should not be rejected while a manifest is unavailable"
+    );
+}
+
+#[test]
+fn inspect_suppresses_items_of_known_failed_package() {
+    let root = TempDir::new();
+    let healthy = root.path().join("healthy");
+    let broken = root.path().join("broken");
+    fs::create_dir_all(&healthy).unwrap();
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(
+        healthy.join("plugin.toml"),
+        "id='healthy'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(healthy.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    fs::write(
+        broken.join("plugin.toml"),
+        "id='broken'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(broken.join("init.lua"), "error('expected startup failure')").unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        "packages=['healthy','broken']\n[layout]\nright=['healthy.item','broken.ghost']\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["inspect", "--json", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["layout"], serde_json::json!(["healthy.item"]));
+    assert!(report["packages"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("expected startup failure"));
+    assert!(report["layout_error"].as_str().unwrap().contains("partial"));
+    assert!(!report["layout_error"]
+        .as_str()
+        .unwrap()
+        .contains("broken.ghost"));
+}
+
+#[test]
+fn inspect_reports_truly_unknown_reference_when_manifests_are_known() {
+    let root = TempDir::new();
+    let package = root.path().join("healthy");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("plugin.toml"),
+        "id='healthy'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        "packages=['healthy']\n[layout]\nright=['healthy.item','typo.unknown']\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["inspect", "--json", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["layout"], serde_json::json!(["healthy.item"]));
+    assert!(report["layout_error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown item `typo.unknown`"));
+}

@@ -8,11 +8,13 @@
 
 **Verified locally:** formatting, workspace tests, Clippy, CLI smoke checks, and the repeatable latency fixture on one Mac14,15 / Apple M2 system. No second-macOS-version validation has been run.
 
-## Durable decisions
+## Roadmap and references
 
+- [Roadmap to MVP](roadmap.md): milestone status, scope and acceptance criteria.
+- [Implementation learnings](learnings.md): evidence-backed discoveries and unresolved issues from milestone work.
 - [Architecture and decisions](architecture.md): trust model, API boundaries, current choices and deferred choices.
 - [Configuration reference](configuration.md): actual TOML shape and resolution rules.
 - [Plugin API](plugin-api.md): manifest and Lua entrypoint contract.
 - [Performance fixture](performance.md): repeatable startup and callback measurements, including the recorded machine and fixture size.
 
-When continuing work, read the relevant decision/reference page before revisiting a design choice. Amend the docs when implementation changes a decision or its status.
+When continuing work, consult the relevant roadmap, learnings and reference pages before revisiting a design choice. Record implementation findings, validation and milestone progress as work proceeds.

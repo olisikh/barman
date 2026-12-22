@@ -1,0 +1,343 @@
+use barman_core::{load_config, resolve_path, validate_layout, Config, Error, Item, Manifest};
+use barman_plugin::{load_parallel, PluginHandle};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    path::{Path, PathBuf},
+    process,
+};
+
+#[derive(Serialize)]
+struct Report {
+    packages: Vec<PackageReport>,
+    layout: Vec<String>,
+    layout_error: Option<String>,
+    configuration_errors: Vec<String>,
+}
+#[derive(Serialize)]
+struct PackageReport {
+    id: Option<String>,
+    path: String,
+    items: Vec<Item>,
+    error: Option<String>,
+}
+struct Inspection {
+    report: Report,
+    runtimes: Vec<PluginHandle>,
+}
+
+fn main() {
+    if let Err(message) = run(env::args().skip(1).collect()) {
+        eprintln!("barman: {message}");
+        process::exit(1);
+    }
+}
+fn run(args: Vec<String>) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: barman <check|inspect> [--config PATH] [--json]".into());
+    }
+    let command = &args[0];
+    if command != "check" && command != "inspect" {
+        return Err(format!("unknown command `{command}`"));
+    }
+    let mut path = None;
+    let mut json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                path = Some(PathBuf::from(
+                    args.get(i).ok_or("--config requires a path")?,
+                ));
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        i += 1;
+    }
+    let path = path.map(Ok).unwrap_or_else(default_config)?;
+    let config = load_config(&path).map_err(|e| e.to_string())?;
+    if config.packages.is_empty() {
+        return Err(Error::EmptyPackages.to_string());
+    }
+    let Inspection { report, runtimes } = inspect_config(&config, &path);
+    let errors = report_errors(&report);
+    if command == "check" {
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        println!(
+            "configuration OK: {} package(s), {} visible item(s)",
+            report.packages.len(),
+            report.layout.len()
+        );
+    } else {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        } else {
+            for package in &report.packages {
+                let label = package.id.as_deref().unwrap_or("<manifest unavailable>");
+                match &package.error {
+                    Some(error) => println!("{label} ({}): ERROR: {error}", package.path),
+                    None => println!(
+                        "{label} ({}): {} item(s)",
+                        package.path,
+                        package.items.len()
+                    ),
+                }
+            }
+            println!("layout: {}", report.layout.join(", "));
+            if let Some(error) = &report.layout_error {
+                println!("layout error: {error}");
+            }
+            for error in &report.configuration_errors {
+                println!("configuration error: {error}");
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+    }
+    for mut runtime in runtimes {
+        let _ = runtime.shutdown();
+    }
+    Ok(())
+}
+
+struct PackageSlot {
+    id: Option<String>,
+    path: String,
+    local_path: Option<PathBuf>,
+    manifest: Option<Manifest>,
+    error: Option<String>,
+    items: Vec<Item>,
+}
+
+fn inspect_config(config: &Config, config_path: &Path) -> Inspection {
+    let mut slots: Vec<_> = config
+        .packages
+        .iter()
+        .map(
+            |configured_path| match resolve_path(config_path, configured_path) {
+                Err(error) => PackageSlot {
+                    id: None,
+                    path: configured_path.clone(),
+                    local_path: None,
+                    manifest: None,
+                    error: Some(error.to_string()),
+                    items: Vec::new(),
+                },
+                Ok(local_path) => match barman_core::load_manifest(&local_path.join("plugin.toml"))
+                {
+                    Ok(manifest) => PackageSlot {
+                        id: Some(manifest.id.clone()),
+                        path: local_path.display().to_string(),
+                        local_path: Some(local_path),
+                        manifest: Some(manifest),
+                        error: None,
+                        items: Vec::new(),
+                    },
+                    Err(error) => {
+                        let manifest_path = local_path.join("plugin.toml");
+                        PackageSlot {
+                            id: None,
+                            path: local_path.display().to_string(),
+                            local_path: Some(local_path),
+                            manifest: None,
+                            error: Some(format!(
+                                "cannot load manifest at {}: {error}",
+                                manifest_path.display()
+                            )),
+                            items: Vec::new(),
+                        }
+                    }
+                },
+            },
+        )
+        .collect();
+
+    let mut by_id = HashMap::<String, Vec<usize>>::new();
+    for (index, slot) in slots.iter().enumerate() {
+        if let Some(id) = &slot.id {
+            by_id.entry(id.clone()).or_default().push(index);
+        }
+    }
+    for (id, indices) in &by_id {
+        if indices.len() > 1 {
+            for &index in indices {
+                slots[index].error = Some(Error::DuplicatePackage(id.clone()).to_string());
+            }
+        }
+    }
+
+    let manifests_available = slots.iter().all(|slot| slot.manifest.is_some());
+    let mut configuration_errors = Vec::new();
+    if manifests_available {
+        let known_ids: HashSet<_> = by_id.keys().cloned().collect();
+        for id in config.plugins.keys().filter(|id| !known_ids.contains(*id)) {
+            configuration_errors.push(format!(
+                "settings supplied for package `{id}` which is not listed in `packages`"
+            ));
+        }
+    }
+
+    let eligible: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.error.is_none() && slot.manifest.is_some())
+        .map(|(index, slot)| {
+            (
+                index,
+                slot.local_path.clone().expect("valid manifest has path"),
+                slot.id
+                    .as_ref()
+                    .and_then(|id| config.plugins.get(id))
+                    .cloned(),
+            )
+        })
+        .collect();
+    let inputs = eligible
+        .iter()
+        .map(|(_, path, settings)| (path.clone(), settings.clone()))
+        .collect();
+    let results = load_parallel(
+        inputs,
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    );
+    let mut runtimes = Vec::new();
+    let mut all_items = Vec::<(String, Item)>::new();
+    for ((slot_index, _, _), result) in eligible.into_iter().zip(results) {
+        match result {
+            Ok(runtime) => {
+                slots[slot_index].items = runtime.items.clone();
+                all_items.extend(
+                    runtime
+                        .items
+                        .iter()
+                        .cloned()
+                        .map(|item| (runtime.manifest.id.clone(), item)),
+                );
+                runtimes.push(runtime);
+            }
+            Err(error) => slots[slot_index].error = Some(error.to_string()),
+        }
+    }
+
+    let package_failed = slots.iter().any(|slot| slot.error.is_some());
+    let failed_ids: HashSet<_> = slots
+        .iter()
+        .filter(|slot| slot.error.is_some())
+        .filter_map(|slot| slot.id.clone())
+        .collect();
+    let known_ids: HashSet<_> = slots.iter().filter_map(|slot| slot.id.clone()).collect();
+    let unknown_manifest_failure = slots.iter().any(|slot| slot.manifest.is_none());
+    let (layout, layout_error) = inspection_layout(
+        config.layout.as_ref(),
+        &all_items,
+        &failed_ids,
+        &known_ids,
+        unknown_manifest_failure,
+        package_failed,
+    );
+    Inspection {
+        report: Report {
+            packages: slots
+                .into_iter()
+                .map(|slot| PackageReport {
+                    id: slot.id,
+                    path: slot.path,
+                    items: slot.items,
+                    error: slot.error,
+                })
+                .collect(),
+            layout,
+            layout_error,
+            configuration_errors,
+        },
+        runtimes,
+    }
+}
+
+fn report_errors(report: &Report) -> Vec<String> {
+    report
+        .packages
+        .iter()
+        .filter_map(|package| package.error.clone())
+        .chain(report.layout_error.iter().cloned())
+        .chain(report.configuration_errors.iter().cloned())
+        .collect()
+}
+
+fn inspection_layout(
+    layout: Option<&barman_core::Layout>,
+    items: &[(String, Item)],
+    failed_ids: &HashSet<String>,
+    known_ids: &HashSet<String>,
+    unknown_manifest_failure: bool,
+    package_failed: bool,
+) -> (Vec<String>, Option<String>) {
+    let mut errors = Vec::new();
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+    let available: HashSet<_> = items
+        .iter()
+        .map(|(plugin, item)| item.qualified_id(plugin))
+        .collect();
+    if let Some(layout) = layout {
+        let mut uncertain = false;
+        for id in layout
+            .left
+            .iter()
+            .chain(&layout.center)
+            .chain(&layout.right)
+        {
+            let package_id = id.split_once('.').map(|(package, _)| package);
+            if package_id.is_some_and(|package| failed_ids.contains(package)) {
+                continue;
+            }
+            if !available.contains(id) {
+                let package_is_unknown = match package_id {
+                    Some(package) => !known_ids.contains(package),
+                    None => true,
+                };
+                if unknown_manifest_failure && package_is_unknown {
+                    uncertain = true;
+                    continue;
+                }
+                errors.push(format!("layout references unknown item `{id}`"));
+                continue;
+            }
+            if !seen.insert(id) {
+                errors.push(format!("layout contains duplicate item `{id}`"));
+                continue;
+            }
+            resolved.push(id.clone());
+        }
+        if uncertain {
+            errors.push("layout has references that cannot be checked because a package manifest is unavailable".into());
+        }
+    } else {
+        resolved = validate_layout(None, items).unwrap_or_default();
+    }
+    if package_failed {
+        errors.push("layout is partial because one or more packages failed".into());
+    }
+    let error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    (resolved, error)
+}
+
+fn default_config() -> Result<PathBuf, String> {
+    let home = env::var_os("HOME").ok_or("HOME is not set; pass --config PATH")?;
+    Ok(Path::new(&home).join(".config/barman/config.toml"))
+}

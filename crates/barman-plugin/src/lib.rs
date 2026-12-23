@@ -1,3 +1,5 @@
+pub mod seed;
+
 use barman_core::{load_manifest, Item, ItemUpdate, Manifest};
 use mlua::{Function, HookTriggers, Lua, LuaSerdeExt, Value, VmState};
 use std::{
@@ -144,16 +146,25 @@ fn merge_settings(manifest: &Manifest, supplied: Option<&toml::Value>) -> toml::
         .defaults
         .clone()
         .unwrap_or_else(|| toml::Value::Table(Default::default()));
-    if let Some(toml::Value::Table(overrides)) = supplied {
-        if let toml::Value::Table(base) = &mut defaults {
-            for (k, v) in overrides {
-                base.insert(k.clone(), v.clone());
-            }
-        } else {
-            defaults = toml::Value::Table(overrides.clone());
-        }
+    if let Some(overrides @ toml::Value::Table(_)) = supplied {
+        merge_setting_values(&mut defaults, overrides);
     }
     defaults
+}
+
+fn merge_setting_values(base: &mut toml::Value, overrides: &toml::Value) {
+    match (base, overrides) {
+        (toml::Value::Table(base), toml::Value::Table(overrides)) => {
+            for (key, value) in overrides {
+                if let Some(existing) = base.get_mut(key) {
+                    merge_setting_values(existing, value);
+                } else {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        (base, value) => *base = value.clone(),
+    }
 }
 impl PluginRuntime {
     pub fn event(&mut self, event: &str) -> Result<Vec<ItemUpdate>, PluginError> {
@@ -522,6 +533,100 @@ mod tests {
         fs::write(path.join("init.lua"), lua).unwrap();
         path
     }
+    #[test]
+    fn plugin_init_receives_recursively_merged_settings() {
+        let path = package(
+            r#"return {
+                init = function(config)
+                    assert(config.refresh_interval == 5)
+                    assert(config.workspaces.show_empty == true)
+                    assert(config.workspaces.show_names == true)
+                    assert(config.workspaces.style.color == 'blue')
+                    assert(config.workspaces.style.size == 12)
+                    assert(config.workspaces.extra == 'user')
+                    assert(#config.tags == 1 and config.tags[1] == 'user')
+                    assert(config.table_to_scalar == 'override')
+                    assert(config.scalar_to_table.value == 'override')
+                end,
+                items = {{id = 'x'}}
+            }"#,
+        );
+        fs::write(
+            path.join("plugin.toml"),
+            r#"
+                id = 'test'
+                version = '1.0'
+                api_version = 1
+                [defaults]
+                refresh_interval = 5
+                tags = ['one', 'two']
+                table_to_scalar = { old = 'value' }
+                scalar_to_table = 1
+                [defaults.workspaces]
+                show_empty = false
+                show_names = true
+                [defaults.workspaces.style]
+                color = 'red'
+                size = 12
+            "#,
+        )
+        .unwrap();
+        let settings: toml::Value = toml::from_str(
+            r#"
+                tags = ['user']
+                table_to_scalar = 'override'
+                scalar_to_table = { value = 'override' }
+                [workspaces]
+                show_empty = true
+                extra = 'user'
+                [workspaces.style]
+                color = 'blue'
+            "#,
+        )
+        .unwrap();
+        let result = load(&path, Some(&settings));
+        let _ = fs::remove_dir_all(path);
+        result.unwrap();
+    }
+
+    #[test]
+    fn settings_merge_keeps_defaults_and_supports_empty_overrides() {
+        let path = package("return {items={{id='x'}}}");
+        fs::write(
+            path.join("plugin.toml"),
+            "id='test'\nversion='1.0'\napi_version=1\n[defaults]\ntags=['one']\n[defaults.nested]\nkeep=true\n",
+        )
+        .unwrap();
+        let manifest = load_manifest(&path.join("plugin.toml")).unwrap();
+        let untouched = merge_settings(&manifest, None);
+        assert_eq!(untouched["nested"]["keep"].as_bool(), Some(true));
+        let overrides: toml::Value = toml::from_str("tags=[]\n[nested]\n").unwrap();
+        let merged = merge_settings(&manifest, Some(&overrides));
+        assert_eq!(merged["nested"]["keep"].as_bool(), Some(true));
+        assert!(merged["tags"].as_array().unwrap().is_empty());
+        assert_eq!(manifest.defaults.as_ref().unwrap(), &untouched);
+        assert!(overrides["nested"].as_table().unwrap().is_empty());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn settings_merge_accepts_packages_without_defaults() {
+        let path = package("return {items={{id='x'}}}");
+        fs::write(
+            path.join("plugin.toml"),
+            "id='test'\nversion='1.0'\napi_version=1\n",
+        )
+        .unwrap();
+        let manifest = load_manifest(&path.join("plugin.toml")).unwrap();
+        assert!(merge_settings(&manifest, None)
+            .as_table()
+            .unwrap()
+            .is_empty());
+        let overrides: toml::Value = toml::from_str("[nested]\nvalue=7\n").unwrap();
+        assert_eq!(merge_settings(&manifest, Some(&overrides)), overrides);
+        let _ = fs::remove_dir_all(path);
+    }
+
     #[test]
     fn load_items_and_event_updates() {
         let p=package("return {items={{id='x', text='hello'}}, on_event=function(e) return {{id='x', text=e}} end}");

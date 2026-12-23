@@ -53,6 +53,10 @@ Layout suggestions do not override the existing layout contract: an absent `[lay
 
 For package-management commands, the running host validates and authorizes publication; when stopped, the CLI holds the host slot instead. The changeset preserves unrelated TOML and comments. A private intent journal supports recovery of an interrupted config/lock publication, and recovery refuses to overwrite an externally modified snapshot. Responses lost after dispatch and errors after publication begins are reported as unknown outcomes. Cooperating readers recover an existing journal before loading config; arbitrary external edits do not take these locks, and neither concurrent-edit exclusion nor crash recovery has been proved atomic against them. Broader fault-injection and end-to-end verification remain in progress.
 
+## Planned widget styling and interaction
+
+The accepted direction for user-owned themes, typed item styling, custom fonts and icon glyphs, stable AppKit item views, and rich event handlers is recorded in [ADR 0001](adr/0001-widget-styling-and-interaction.md). It is not implemented; see [roadmap milestone 6](roadmap.md#milestone-6-widget-styling-and-interaction) for work units and acceptance criteria.
+
 ## Deferred decisions / planned work
 
 - Possible future UX option: a configurable bar error item showing plugin failure details. This is not implemented; current diagnostics are CLI-only and failed plugin items are suppressed.

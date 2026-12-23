@@ -1,0 +1,41 @@
+# Barman
+
+Barman is a native macOS status bar assembled from trusted Lua plugins and user-owned configuration and theming. This glossary fixes the vocabulary for the styling and interaction model.
+
+## Language
+
+**Item**:
+The canonical host-rendered unit declared by a plugin, with a stable ID, content, style defaults, optional states, and optional menu.
+_Avoid_: Widget when referring to the plugin or host contract; use **Item**.
+
+**Widget**:
+The user-facing synonym for an **Item**, used by CLI commands such as `barman plugin widgets` and by layout terminology.
+_Avoid_: Using Widget in plugin API contracts; use **Item**.
+
+**Qualified item ID**:
+The user-facing identifier `<plugin-id>.<item-id>` used by layout and style overrides.
+_Avoid_: Assuming an item ID is globally unique without qualification.
+
+**Style**:
+The typed visual properties of an **Item**, such as typography, colors, padding, border, and icon presentation.
+_Avoid_: Treating style as plugin behavior or raw AppKit objects.
+
+**Theme**:
+The user-owned style layer that supplies defaults and overrides for all **Items**, including spacing between items.
+_Avoid_: Plugin-specific color or font option sets as the primary styling mechanism.
+
+**State**:
+A named style overlay on an **Item**, such as hover, pressed, warning, or active.
+_Avoid_: Encoding every visual variation as a separate item.
+
+**Handler**:
+A Lua callback registered for an **Item** and an **Event**, executing on that plugin's worker.
+_Avoid_: Calling Lua synchronously from the AppKit thread.
+
+**Event**:
+A structured interaction or lifecycle message from the host to a plugin, such as tick, click, hover, or menu action.
+_Avoid_: Plain string events in new plugin contracts.
+
+**Menu**:
+A declarative list of actions and separators attached to an **Item**, presented by the host as a native context menu.
+_Avoid_: Passing native `NSMenu` objects through the plugin API.

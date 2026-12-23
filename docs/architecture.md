@@ -56,6 +56,6 @@ For package-management commands, the running host validates and authorizes publi
 ## Deferred decisions / planned work
 
 - Possible future UX option: a configurable bar error item showing plugin failure details. This is not implemented; current diagnostics are CLI-only and failed plugin items are suppressed.
-- Additional Git source forms, authenticated repositories and cache cleanup.
+- Additional Git source forms and cache cleanup.
 - Additional display/space behavior beyond the current primary-screen bar.
 - Additional display/space behavior beyond the current primary-screen bar; selection and enforcement of a minimum supported macOS version.

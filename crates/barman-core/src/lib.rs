@@ -14,6 +14,72 @@ pub struct Config {
     #[serde(default)]
     pub plugins: BTreeMap<String, toml::Value>,
     pub layout: Option<Layout>,
+    #[serde(default)]
+    pub bar: BarConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarConfig {
+    #[serde(default = "default_bar_height")]
+    pub height: u32,
+    #[serde(default = "default_bar_padding")]
+    pub padding: u32,
+    #[serde(default = "default_bar_background")]
+    pub background: String,
+    #[serde(default = "default_bar_foreground")]
+    pub foreground: String,
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self {
+            height: default_bar_height(),
+            padding: default_bar_padding(),
+            background: default_bar_background(),
+            foreground: default_bar_foreground(),
+        }
+    }
+}
+
+fn default_bar_height() -> u32 {
+    26
+}
+fn default_bar_padding() -> u32 {
+    8
+}
+fn default_bar_background() -> String {
+    "#1e1e1e".into()
+}
+fn default_bar_foreground() -> String {
+    "#ffffff".into()
+}
+
+pub fn validate_bar_config(bar: &BarConfig) -> Result<(), Error> {
+    if !(1..=512).contains(&bar.height) {
+        return Err(Error::Bar(
+            "bar.height must be between 1 and 512 points".into(),
+        ));
+    }
+    if bar.padding > 256 {
+        return Err(Error::Bar("bar.padding must not exceed 256 points".into()));
+    }
+    for (name, value) in [
+        ("bar.background", &bar.background),
+        ("bar.foreground", &bar.foreground),
+    ] {
+        if !valid_color(value) {
+            return Err(Error::Bar(format!(
+                "{name} must be a #RRGGBB or #RRGGBBAA color"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn valid_color(value: &str) -> bool {
+    let hex = value.strip_prefix('#').unwrap_or("");
+    matches!(hex.len(), 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -129,6 +195,8 @@ pub enum Error {
     },
     #[error("invalid plugin declaration: {0}")]
     Plugin(String),
+    #[error("invalid bar configuration: {0}")]
+    Bar(String),
     #[error("layout references unknown item `{0}`")]
     UnknownItem(String),
     #[error("layout contains duplicate item `{0}`")]
@@ -175,43 +243,49 @@ pub fn resolve_path(config_path: &Path, package: &str) -> Result<PathBuf, Error>
 pub fn settings_for<'a>(config: &'a Config, id: &str) -> Option<&'a toml::Value> {
     config.plugins.get(id)
 }
-pub fn validate_layout(
+pub fn validate_layout_groups(
     layout: Option<&Layout>,
     items: &[(String, Item)],
-) -> Result<Vec<String>, Error> {
+) -> Result<[Vec<String>; 3], Error> {
     let mut ids = HashSet::new();
     for (plugin, item) in items {
         ids.insert(item.qualified_id(plugin));
     }
-    let Some(layout) = layout else {
-        let mut result = Vec::new();
-        for position in [Position::Left, Position::Center, Position::Right] {
-            result.extend(
-                items
-                    .iter()
-                    .filter(|(_, item)| item.visible && item.position == position)
-                    .map(|(plugin, item)| item.qualified_id(plugin)),
-            );
+    let positions = [Position::Left, Position::Center, Position::Right];
+    let mut groups: [Vec<String>; 3] = std::array::from_fn(|_| Vec::new());
+    if let Some(layout) = layout {
+        let source = [&layout.left, &layout.center, &layout.right];
+        let mut seen = HashSet::new();
+        for (index, group) in source.into_iter().enumerate() {
+            for id in group {
+                if !ids.contains(id) {
+                    return Err(Error::UnknownItem(id.clone()));
+                }
+                if !seen.insert(id.clone()) {
+                    return Err(Error::DuplicateItem(id.clone()));
+                }
+                groups[index].push(id.clone());
+            }
         }
-        return Ok(result);
-    };
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    for id in layout
-        .left
-        .iter()
-        .chain(&layout.center)
-        .chain(&layout.right)
-    {
-        if !ids.contains(id) {
-            return Err(Error::UnknownItem(id.clone()));
+    } else {
+        for (plugin, item) in items {
+            if item.visible {
+                let index = positions.iter().position(|p| *p == item.position).unwrap();
+                groups[index].push(item.qualified_id(plugin));
+            }
         }
-        if !seen.insert(id.clone()) {
-            return Err(Error::DuplicateItem(id.clone()));
-        }
-        result.push(id.clone());
     }
-    Ok(result)
+    Ok(groups)
+}
+
+pub fn validate_layout(
+    layout: Option<&Layout>,
+    items: &[(String, Item)],
+) -> Result<Vec<String>, Error> {
+    Ok(validate_layout_groups(layout, items)?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 #[cfg(test)]
@@ -264,6 +338,45 @@ mod tests {
             Err(Error::DuplicateItem(_))
         ));
     }
+    #[test]
+    fn explicit_layout_overrides_default_positions_and_preserves_group_order() {
+        let mut a = item("a");
+        a.position = Position::Right;
+        let mut b = item("b");
+        b.position = Position::Left;
+        let items = vec![("p".into(), a), ("p".into(), b)];
+        let layout = Layout {
+            left: vec!["p.a".into(), "p.b".into()],
+            ..Layout::default()
+        };
+        assert_eq!(
+            validate_layout_groups(Some(&layout), &items).unwrap()[0],
+            ["p.a", "p.b"]
+        );
+    }
+
+    #[test]
+    fn bar_config_defaults_and_boundaries_are_validated() {
+        let config: Config = toml::from_str("packages=['p']").unwrap();
+        assert_eq!(config.bar.height, 26);
+        assert_eq!(config.bar.padding, 8);
+        validate_bar_config(&config.bar).unwrap();
+        assert!(valid_color("#1e2Fff"));
+        assert!(valid_color("#1e2Fff80"));
+        assert!(!valid_color("#xyzxyz"));
+        let mut invalid = config.bar;
+        invalid.height = 0;
+        assert!(validate_bar_config(&invalid).is_err());
+        invalid.height = 513;
+        assert!(validate_bar_config(&invalid).is_err());
+        invalid.height = 24;
+        invalid.padding = 257;
+        assert!(validate_bar_config(&invalid).is_err());
+        invalid.padding = 8;
+        invalid.background = "red".into();
+        assert!(validate_bar_config(&invalid).is_err());
+    }
+
     #[test]
     fn config_shape_is_concise() {
         let c: Config = toml::from_str(

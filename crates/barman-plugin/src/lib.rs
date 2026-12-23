@@ -171,6 +171,20 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
                 format!("empty or duplicate item ID `{}`", item.id),
             ));
         }
+        for (field, color) in [
+            ("foreground", item.foreground.as_deref()),
+            ("background", item.background.as_deref()),
+        ] {
+            if color.is_some_and(|value| !barman_core::valid_color(value)) {
+                return Err(decl(
+                    package,
+                    format!(
+                        "item `{}` {field} must be a #RRGGBB or #RRGGBBAA color",
+                        item.id
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -191,6 +205,20 @@ fn validate_updates(
                 package,
                 format!("invalid or repeated event update item ID `{}`", item.id),
             ));
+        }
+        for (field, color) in [
+            ("foreground", item.foreground.as_deref()),
+            ("background", item.background.as_deref()),
+        ] {
+            if color.is_some_and(|value| !barman_core::valid_color(value)) {
+                return Err(decl(
+                    package,
+                    format!(
+                        "event update `{}` {field} must be a #RRGGBB or #RRGGBBAA color",
+                        item.id
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -449,6 +477,14 @@ mod tests {
         handle.shutdown().unwrap();
         let _ = fs::remove_dir_all(p);
     }
+    #[test]
+    fn invalid_item_color_is_rejected_before_rendering() {
+        let p = package("return {items={{id='x', foreground='not-a-color'}}}");
+        let error = load(&p, None).unwrap_err().to_string();
+        assert!(error.contains("foreground must be a #RRGGBB"), "{error}");
+        let _ = fs::remove_dir_all(p);
+    }
+
     #[test]
     fn duplicate_item_declarations_are_rejected() {
         let p = package("return {items={{id='x'}, {id='x'}}}");

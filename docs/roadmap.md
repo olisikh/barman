@@ -61,7 +61,31 @@ The workspace suite passed 113 tests, formatting, warning-denied Clippy and `git
 
 **Remaining limits:** external edits do not participate in Barman's package lock and can race the final snapshot check; config and lock are not atomically visible as a pair to external readers. A lost response after dispatch can leave the outcome unknown. Git subprocesses have deadlines, not hard guarantees against kernel-level hangs. Private authentication is limited to the GitHub CLI credential helper for GitHub HTTPS sources; alternate Git sources, branch or tag selection and cache cleanup are not implemented. See [architecture](architecture.md#minimal-git-package-slice).
 
-## 6. MVP hardening and daily-use trial — planned
+<a id="milestone-6-widget-styling-and-interaction"></a>
+
+## 6. Widget styling and interaction — planned
+
+Design direction is recorded in [ADR 0001](adr/0001-widget-styling-and-interaction.md). Appearance belongs to the end user: plugins declare content, behavior, and default item styles; a host theme and per-item/state overrides control final presentation. The host translates a typed style model into public AppKit views, and Lua keeps behavior on plugin workers without receiving AppKit objects.
+
+**Scope:** user-owned themes and overrides; typed item style and named states; custom fonts and icon glyph/ligature rendering (including `sketchybar-app-font`); stable item views with measured layout; hover/pressed states; typed per-item handlers and events; declarative context menus; v1 compatibility.
+
+**Not in scope:** arbitrary CSS/WebKit, full SketchyBar parity, private SkyLight/SLS APIs, plugin-specific styling option systems as the primary user surface, copying SketchyBar source, and dynamic plugin-computed menus (deferred unless a real widget requires them).
+
+**Done when:** a user theme changes fonts, colors, item padding, and spacing between items uniformly; per-item and per-state overrides win; plugins can declare validated styles, states, menus, and handlers; custom icon fonts and SF Symbols render correctly with clear fallback diagnostics; hover, click, and menu actions reach plugin workers without blocking AppKit; layout and hitboxes use measured text; v1 plugins keep working; and reload/partial updates remain correct.
+
+### Work units
+
+- **6.1 Core style, theme, and item contract model** — Add pure, AppKit-free types and validation in `barman-core` for style, font/icon descriptors, states, menus, item declarations, theme defaults, per-item/state overrides, and cascade resolution. Define partial style update and state composition semantics. Acceptance: headless tests cover valid/invalid colors, fonts, dimensions, padding, menu data, precedence, and overlapping states. Depends on: none.
+- **6.2 Plugin API v2 item, handler, and event contract** — Extend the Lua runtime to parse validated item styles/states/menus and per-item handler tables, emit structured events, dispatch only to declared handlers, and adapt v1 string events without breaking current packages. Acceptance: tests for v1 compatibility, v2 declarations, malformed input rejection, handler capability routing, and event payloads. Depends on: 6.1.
+- **6.3 User theme and override configuration** — Load the selected user theme and per-qualified-item/state style overrides through the existing configuration/reload path; validate references and report diagnostics. Initial storage is dedicated sections in the user config; separate `theme.toml` remains deferred with the same schema. Acceptance: a theme changes all items, per-item/state overrides win, invalid values/IDs are diagnosed, and unrelated config comments/values survive reload. Depends on: 6.1.
+- **6.4 AppKit binding readiness** — Evaluate and, if feasible, migrate the native renderer from deprecated `cocoa` bindings to `objc2`/`objc2-app-kit` before expanding the UI surface. Preserve current window, event-loop, reload, and click behavior. Acceptance: existing renderer/host tests and an isolated live smoke pass; document the decision if migration is deferred. Depends on: none.
+- **6.5 Stable item views and measured layout** — Replace per-redraw label construction with keyed persistent item views using attributed text and measured widths; apply background, border, corner radius, padding, theme item spacing, and clipping using actual metrics; keep hit-testing aligned with rendered geometry. Acceptance: geometry/layout tests and isolated live rendering prove measured positioning, clipping, and click hitboxes across updates. Depends on: 6.1, 6.4.
+- **6.6 Font registry and icon rendering** — Implement system/user/package font resolution, CoreText registration for packaged fonts, deterministic fallback/diagnostics, separate icon and label runs, font glyph/ligature icons (including `sketchybar-app-font`), and SF Symbols. Acceptance: rendering tests cover a custom/icon font, missing-font fallback, icon/text independence, and measured widths; live smoke shows an app-font glyph and a label. Depends on: 6.5 (and 6.1).
+- **6.7 Hover, pressed, pointer events, and handler dispatch** — Add tracking areas and host-applied hover/pressed states; add priority interaction events for click/right-click/hover handlers while keeping ticks coalescible and droppable; ensure dispatch stays off the AppKit thread and partial updates apply safely. Acceptance: tests prove hover state without Lua, handler dispatch payloads, click survival under tick load, and reload behavior. Depends on: 6.2, 6.5.
+- **6.8 Declarative context menus** — Translate item menu snapshots into `NSMenu` with separators and disabled/checked state; send `menu_action` to plugin workers and apply resulting updates; validate malformed menus. Acceptance: unit tests plus an isolated live smoke selecting a menu action and observing plugin-driven state. Depends on: 6.2, 6.5, 6.7.
+- **6.9 End-to-end styling integration, docs, and verification** — Integrate the theme/cascade with the renderer, update plugin/config/API docs and examples, resolve open ADR details, run visual and host lifecycle checks, and measure redraw/startup impact. Acceptance: end-to-end theme, custom font/icon, hover, click, menu, reload, and v1-compatibility checks pass; milestone acceptance above is evidenced.
+
+## 7. MVP hardening and daily-use trial — planned
 
 - Test display changes, sleep/wake, full-screen applications and spaces; decide the multi-display behavior required for MVP.
 - Measure startup, idle resource use and visible update latency with realistic plugins.

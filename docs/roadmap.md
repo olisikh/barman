@@ -45,12 +45,21 @@ Implemented in the current checkout:
 
 **Done when:** Barman starts at login, runs persistently, and can be inspected and reconfigured without restarting the computer.
 
-## 5. Pi-like package installation — planned
+## 5. Pi-like package installation — in progress (hosted-plugin verification outstanding)
 
-- Support local and Git package sources with concise declarations and install, update and removal commands.
-- Record resolved Git revisions in a lockfile; start offline from installed packages; stage updates so failure preserves the working installation.
+- Support local and Git package declarations, automatic installation on reload, revision pinning and offline startup.
+- Provide formatting-preserving add/remove changesets, plugin-provided settings seeds, explicit widget selection and staged Git updates. Preserve unrelated config, sources and cached checkouts.
+- Without `[layout]`, show plugin-declared visible widgets at their declared positions. An explicit layout shows only listed widgets. Converting between them requires explicit opt-in.
 
-**Done when:** a user can install or declare a Git-hosted Lua package, enable its items, and restart offline with the same revision.
+**Done when:** a user can declare a Git-hosted Lua package, reload to install it, restart offline at the same revision, add/remove it through the CLI with optional widget placement, and update it without losing a working installation on failure. Verify seeded and overridden configuration, both layout modes, unrelated config preservation, and failure/timeout recovery.
+
+**Status:** the CLI operations and their validation/publication path are implemented, including a single-candidate update-all sweep; see [plugin management](configuration.md#plugin-management). A successful end-to-end install from an actual hosted Barman-compatible GitHub plugin remains unverified because no accessible compatible hosted fixture was available. The milestone remains open on that acceptance check.
+
+**Evidence:** isolated temporary-HOME AppKit hosts exercised local add/removal, seeded settings, a rejected wrong-config request, overlapping dotted plugin IDs, removing the final plugin, and widget placement with explicit opt-in. An update-all test against two local bare Git remotes and one local package applied both new pins through a running isolated host, rejected a subsequent layout-breaking sweep without changing the prior lock or config, and restarted at those pins with remotes unavailable. A test-only URL wrapper routed GitHub-shaped sources to the local remotes. A separate isolated host used a test-only Git URL wrapper and local bare remote to add and update a Git plugin, reject a layout-breaking update without changing config or lock, retain seeded settings, and restart offline at the prior good revision. The wrapper was not used for a public GitHub HTTPS transport check: a real public repository without a Barman manifest was fetched and safely rejected without changing config. No user's LaunchAgent or installed binary was changed.
+
+The workspace suite passed 112 tests, formatting, warning-denied Clippy and `git diff --check`; the earlier CLI suite also passed fifteen consecutive parallel runs. Tests exercise recursive seed precedence, user override preservation, TOML comments, staged Git update and rejection, concurrent reader/writer ordering, injected publication failures and journal recovery, external-edit conflict detection, candidate deadline handling and unknown IPC responses. A fresh CLI process recovered a simulated interrupted journal and refused a conflicting external edit; an isolated host rejected an actual Git-subprocess deadline while retaining its config and active plugin. Actual process/power loss, a real network outage, and a real 45-second host timeout were not exercised. Cargo reports the existing `block 0.1.6` future-incompatibility notice. See [learnings](learnings.md#milestone-5-package-installation-in-progress) for limitations.
+
+**Remaining limits:** external edits do not participate in Barman's package lock and can race the final snapshot check; config and lock are not atomically visible as a pair to external readers. A lost response after dispatch can leave the outcome unknown. Git subprocesses have deadlines, not hard guarantees against kernel-level hangs. Private Git authentication, alternate Git sources and cache cleanup are not implemented. See [architecture](architecture.md#minimal-git-package-slice).
 
 ## 6. MVP hardening and daily-use trial — planned
 

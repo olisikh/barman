@@ -32,7 +32,25 @@ return {
 }
 ```
 
-`init(settings)` receives a Lua table formed from manifest `[defaults]` merged with `[plugins.<id>]` user values (user keys win). Items require a nonempty `id`; optional properties are `position` (`left`, `center`, `right`, default `right`), `text` and `icon` (default empty strings), `visible` (default true), `padding` (default 0), and `foreground`/`background` (optional strings). Full item IDs are namespaced as `<manifest-id>.<item-id>`.
+`init(settings)` receives a Lua table formed from manifest `[defaults]` merged with `[plugins.<id>]` user values. Nested tables merge recursively: user values override matching defaults and unspecified default keys remain. Arrays and all non-table values are replaced as a whole; an empty user table retains the default table's keys, while an empty user array replaces the default array. When the types differ, the user value replaces the default. Items require a nonempty `id`; optional properties are `position` (`left`, `center`, `right`, default `right`), `text` and `icon` (default empty strings), `visible` (default true), `padding` (default 0), and `foreground`/`background` (optional strings). Full item IDs are namespaced as `<manifest-id>.<item-id>`.
+
+## Suggested seed configuration
+
+A plugin may include an optional `config.toml` in its package directory, alongside `plugin.toml`, with Barman-shaped suggestions. This plugin file is separate from the user's Barman `config.toml`:
+
+```toml
+[plugins.clock]
+format = "%H:%M"
+
+[layout]
+right = ["clock.time"]
+```
+
+The `barman_plugin::seed::prepare` library function reads this file and produces a scoped changeset without writing the user's config. The suggestion file may contain only the plugin's own `[plugins.<manifest-id>]` settings and `[layout]` entries qualified with that ID; unrelated settings, duplicate entries and unknown layout sections are rejected. An absent file means no suggestions. Settings merge in order: manifest defaults, suggestions, then existing user values. Nested tables merge recursively and arrays or other non-table values are replaced.
+
+Preparation checks layout ownership and duplicates, but widget existence can only be checked after plugin initialization. Consumers must call `SeedChangeset::validate_layout` with the initialized plugin's declared items before applying suggestions. A suggested layout is not automatically applied and does not change the existing implicit-layout behavior. The `plugin add` command uses this API to seed the user's `config.toml`; an ordinary reload does not. Suggested positions are applied only when explicitly requested; see [plugin management](configuration.md#plugin-management).
+
+## Events and lifecycle
 
 `on_event(event)` returns an array of partial item updates containing `id` and any subset of item properties. Updates to undeclared or repeated IDs are rejected. The `run` host emits `tick` immediately and about once per second. Clicking inside a rendered item sends the string event `click` to that item's owning plugin. This API remains version 1 and events are plain strings. `shutdown()` has no arguments. Explicit `PluginHandle::shutdown()` requests it and waits for completion. Dropping a handle attempts to enqueue shutdown without waiting and detaches the worker; if its bounded queue is full, cleanup may not be queued. It does not wait for the callback, since a callback may block in native code.
 

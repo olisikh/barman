@@ -19,12 +19,15 @@ A Rust workspace loads trusted local Lua packages, resolves items and layouts, a
 
 **Evidence:** `cargo fmt --all -- --check`, all 26 workspace tests and warning-denied Clippy passed. Regression tests cover alpha-aware window opacity and non-overlapping overflow bands/item clipping. Ran Barman with a temporary config while the existing SketchyBar process was still running; a screen capture showed the Barman bar and example clock item. The temporary capture was removed after inspection. This is initial visual proof only, not a responsive or parity test.
 
-## 3. Live plugins and interaction — planned
+## 3. Live plugins and interaction — complete
 
-- Add timer-driven updates, plugin-to-renderer delivery, clicks and a small set of useful events.
-- Keep healthy plugins responsive when another fails; define practical diagnostics and handling for slow or stuck plugins without claiming a security sandbox.
+- The AppKit host emits API-v1 string event `tick` immediately and about once per second, plus routes left-clicks on rendered items to the owning plugin as `click`. The clock example displays local time with `os.date`; `pulse` increments a click counter.
+- Each plugin owns its Lua worker. Event delivery is non-blocking with a one-slot bounded queue; busy plugins skip events rather than blocking AppKit or growing an event backlog. A coalescing result slot bounds pending UI updates; successive partial updates merge by item and field (latest supplied value wins) before merging into complete item snapshots.
+- The UI polls and applies results on the AppKit thread. Default layouts re-group on position/visibility changes; explicit layout membership/order remains authoritative. Callback errors are logged with package IDs and that package's items are suppressed. Startup results time out after two seconds; the worker is detached, not terminated. Blocking native calls cannot be interrupted or sandboxed.
+- **Verified locally:** formatting, workspace tests, warning-denied Clippy, and CLI `check` / `inspect --json` with both examples passed using `/tmp/barman-m3-target`. Unit tests cover click hit-testing/routing, click-string callback updates, bounded asynchronous delivery, partial-update coalescing, and healthy-worker progress alongside a callback failure.
+- **Visual evidence:** launched candidate PID 43289 from `/tmp/barman-m3-target` with a temporary clock+pulse config; the top-edge bar and both items were visible, a CoreGraphics click changed pulse to `clicks 1`, and the clock advanced. Temporary screenshots were inspected and deleted; none are retained. Stopped only candidate PID 43289. Existing trial PID 72698 remained running throughout. After ownership cleanup, reran the clock+click candidate; a temporary bar-only capture showed the clock and `clicks 1` after redraw, then the capture was deleted. A separate 60-second clock-only candidate sampled RSS 12 times at 5-second intervals (49,024 KiB initial, 49,120 KiB max, 42,752 KiB final), with no monotonic growth. This process-RSS observation is not a heap-level leak proof.
 
-**Done when:** the clock updates automatically, a second example responds to a click or system event, and a failing plugin does not interrupt either.
+**Acceptance verified:** the clock updates automatically, a second example responds to a routed click, and a failing plugin does not interrupt a healthy worker or AppKit polling. The candidate visual run and click were verified without stopping or replacing PID 72698.
 
 ## 4. Daemon and operations — planned
 

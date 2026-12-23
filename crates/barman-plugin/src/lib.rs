@@ -224,27 +224,87 @@ fn validate_updates(
     Ok(())
 }
 
+fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<ItemUpdate> {
+    for update in next {
+        if let Some(existing) = previous.iter_mut().find(|item| item.id == update.id) {
+            if update.position.is_some() {
+                existing.position = update.position;
+            }
+            if update.text.is_some() {
+                existing.text = update.text;
+            }
+            if update.icon.is_some() {
+                existing.icon = update.icon;
+            }
+            if update.visible.is_some() {
+                existing.visible = update.visible;
+            }
+            if update.padding.is_some() {
+                existing.padding = update.padding;
+            }
+            if update.foreground.is_some() {
+                existing.foreground = update.foreground;
+            }
+            if update.background.is_some() {
+                existing.background = update.background;
+            }
+        } else {
+            previous.push(update);
+        }
+    }
+    previous
+}
+
 enum Command {
-    Event(
-        String,
-        std::sync::mpsc::Sender<Result<Vec<ItemUpdate>, String>>,
-    ),
+    Event(String),
     Shutdown(Option<std::sync::mpsc::Sender<Result<(), String>>>),
 }
+
+/// The worker overwrites this single slot instead of accumulating results if
+/// the UI is temporarily busy. Item updates are partial; the renderer applies
+/// each result to its own complete item snapshot before the next redraw.
+type EventResult = std::sync::Arc<std::sync::Mutex<Option<Result<Vec<ItemUpdate>, String>>>>;
 /// A control handle; its Lua state stays on the dedicated worker that initialized it.
 pub struct PluginHandle {
     pub manifest: Manifest,
     pub items: Vec<Item>,
-    commands: std::sync::mpsc::Sender<Command>,
+    commands: std::sync::mpsc::SyncSender<Command>,
+    event_result: EventResult,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl PluginHandle {
+    /// Queue at most one event. Returns false when a prior event is still queued;
+    /// callers should treat this as intentional backpressure, not a plugin fault.
+    pub fn try_event(&self, event: &str) -> Result<bool, String> {
+        match self.commands.try_send(Command::Event(event.into())) {
+            Ok(()) => Ok(true),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(false),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                Err(format!("plugin `{}` worker stopped", self.manifest.id))
+            }
+        }
+    }
+
+    /// Take the most recently completed event result, if any.
+    pub fn take_event_result(&self) -> Option<Result<Vec<ItemUpdate>, String>> {
+        self.event_result.lock().ok()?.take()
+    }
+
+    /// Synchronous convenience for headless callers/tests; never use on the UI thread.
     pub fn event(&self, event: &str) -> Result<Vec<ItemUpdate>, String> {
-        let (reply, result) = std::sync::mpsc::channel();
-        self.commands
-            .send(Command::Event(event.into(), reply))
-            .map_err(|e| e.to_string())?;
-        result.recv().map_err(|e| e.to_string())?
+        if !self.try_event(event)? {
+            return Err(format!("plugin `{}` event queue is full", self.manifest.id));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(result) = self.take_event_result() {
+                return result;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("plugin `{}` event timed out", self.manifest.id));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     pub fn shutdown(&mut self) -> Result<(), String> {
         if self.worker.is_none() {
@@ -267,7 +327,7 @@ impl Drop for PluginHandle {
     fn drop(&mut self) {
         // Request cleanup but never wait here: shutdown hooks can call blocking native code.
         if self.worker.is_some() {
-            let _ = self.commands.send(Command::Shutdown(None));
+            let _ = self.commands.try_send(Command::Shutdown(None));
             self.worker.take(); // Dropping JoinHandle detaches instead of joining.
         }
     }
@@ -287,7 +347,9 @@ pub fn load_parallel(
                 let path = path.clone();
                 let settings = settings.clone();
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-                let (command_tx, command_rx) = std::sync::mpsc::channel();
+                let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
+                let event_result: EventResult = std::sync::Arc::default();
+                let worker_result = event_result.clone();
                 let worker = std::thread::spawn(move || match load(&path, settings.as_ref()) {
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -301,9 +363,23 @@ pub fn load_parallel(
                         }
                         while let Ok(command) = command_rx.recv() {
                             match command {
-                                Command::Event(event, reply) => {
+                                Command::Event(event) => {
                                     let result = runtime.event(&event).map_err(|e| e.to_string());
-                                    let _ = reply.send(result);
+                                    let failed = result.is_err();
+                                    if let Ok(mut slot) = worker_result.lock() {
+                                        let previous = slot.take();
+                                        *slot = Some(match (previous, result) {
+                                            (Some(Ok(previous)), Ok(next)) => {
+                                                Ok(merge_updates(previous, next))
+                                            }
+                                            (Some(Err(error)), _) => Err(error),
+                                            (_, Err(error)) => Err(error),
+                                            (None, Ok(updates)) => Ok(updates),
+                                        });
+                                    }
+                                    if failed {
+                                        break;
+                                    }
                                 }
                                 Command::Shutdown(reply) => {
                                     let result = runtime.shutdown().map_err(|e| e.to_string());
@@ -316,22 +392,37 @@ pub fn load_parallel(
                         }
                     }
                 });
-                (ready_rx, command_tx, worker)
+                (ready_rx, command_tx, event_result, worker)
             })
             .collect();
-        for (ready, commands, worker) in started {
-            match ready.recv() {
+        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for (ready, commands, event_result, worker) in started {
+            match ready
+                .recv_timeout(startup_deadline.saturating_duration_since(std::time::Instant::now()))
+            {
                 Ok(Ok((manifest, items))) => output.push(Ok(PluginHandle {
                     manifest,
                     items,
                     commands,
+                    event_result,
                     worker: Some(worker),
                 })),
                 Ok(Err(error)) => {
                     let _ = worker.join();
                     output.push(Err(error));
                 }
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // A blocked package must not hold up the UI or healthy packages.
+                    // Detach it; Lua/native calls cannot be safely terminated.
+                    drop(worker);
+                    output.push(Err(PluginError::Declaration {
+                        package: "<startup>".into(),
+                        message:
+                            "plugin startup exceeded 2 seconds; worker detached (not terminated)"
+                                .into(),
+                    }));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = worker.join();
                     output.push(Err(PluginError::Declaration {
                         package: "<worker>".into(),
@@ -377,6 +468,116 @@ mod tests {
         let _ = fs::remove_dir_all(p);
     }
     #[test]
+    fn coalescing_partial_updates_preserves_fields_and_distinct_items() {
+        let merged = merge_updates(
+            vec![ItemUpdate {
+                id: "a".into(),
+                text: Some("first".into()),
+                ..empty_update("a")
+            }],
+            vec![
+                ItemUpdate {
+                    id: "a".into(),
+                    icon: Some("!".into()),
+                    ..empty_update("a")
+                },
+                ItemUpdate {
+                    id: "b".into(),
+                    visible: Some(false),
+                    ..empty_update("b")
+                },
+            ],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text.as_deref(), Some("first"));
+        assert_eq!(merged[0].icon.as_deref(), Some("!"));
+        assert_eq!(merged[1].visible, Some(false));
+    }
+
+    fn empty_update(id: &str) -> ItemUpdate {
+        ItemUpdate {
+            id: id.into(),
+            position: None,
+            text: None,
+            icon: None,
+            visible: None,
+            padding: None,
+            foreground: None,
+            background: None,
+        }
+    }
+
+    #[test]
+    fn bounded_async_event_delivery_returns_updates_without_blocking_callers() {
+        let p = package("return {items={{id='x', text='start'}}, on_event=function(e) return {{id='x', text=e}} end}");
+        let mut handles = load_parallel(vec![(p.clone(), None)], 1);
+        let handle = handles.pop().unwrap().unwrap();
+        assert!(handle.try_event("tick").unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let result = loop {
+            if let Some(result) = handle.take_event_result() {
+                break result.unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not return event result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(result[0].text.as_deref(), Some("tick"));
+        drop(handle);
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn click_string_event_returns_item_update() {
+        let p = package("return {items={{id='count', text='click me'}}, on_event=function(e) if e == 'click' then return {{id='count', text='clicks 1'}} end return {} end}");
+        let mut handles = load_parallel(vec![(p.clone(), None)], 1);
+        let handle = handles.pop().unwrap().unwrap();
+        assert!(handle.try_event("click").unwrap());
+        let updates = wait_event(&handle).unwrap();
+        assert_eq!(updates[0].text.as_deref(), Some("clicks 1"));
+        drop(handle);
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn failing_event_does_not_block_healthy_plugin_worker() {
+        let bad_path =
+            package("return {items={{id='x'}}, on_event=function() error('event broke') end}");
+        let good_path = package(
+            "return {items={{id='y'}}, on_event=function() return {{id='y', text='alive'}} end}",
+        );
+        let mut handles =
+            load_parallel(vec![(bad_path.clone(), None), (good_path.clone(), None)], 2);
+        let bad = handles.remove(0).unwrap();
+        let good = handles.remove(0).unwrap();
+        assert!(bad.try_event("tick").unwrap());
+        assert!(good.try_event("tick").unwrap());
+        let bad_result = wait_event(&bad);
+        let good_result = wait_event(&good);
+        assert!(bad_result.is_err());
+        assert_eq!(good_result.unwrap()[0].text.as_deref(), Some("alive"));
+        drop((bad, good));
+        let _ = fs::remove_dir_all(bad_path);
+        let _ = fs::remove_dir_all(good_path);
+    }
+
+    fn wait_event(handle: &PluginHandle) -> Result<Vec<ItemUpdate>, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(result) = handle.take_event_result() {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not return event result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
     fn unsupported_api_version_is_rejected() {
         let p = package("return {items={}}");
         fs::write(
@@ -409,7 +610,7 @@ mod tests {
     }
     #[test]
     fn drop_does_not_wait_for_shutdown_to_finish() {
-        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (commands_tx, commands_rx) = std::sync::mpsc::sync_channel(1);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -431,6 +632,7 @@ mod tests {
             },
             items: Vec::new(),
             commands: commands_tx,
+            event_result: std::sync::Arc::default(),
             worker: Some(worker),
         };
         let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();

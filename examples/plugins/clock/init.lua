@@ -8,7 +8,7 @@ return {
     {
       id = "time",
       position = "right",
-      text = "clock plugin loaded",
+      text = os.date(settings.format),
       icon = "◷",
       visible = true,
       padding = 6,
@@ -16,10 +16,8 @@ return {
     },
   },
   on_event = function(event)
-    -- A real package can update its item from host events. This example keeps
-    -- the callback deterministic and demonstrates the update shape.
-    if event == "refresh" then
-      return { { id = "time", text = "format: " .. settings.format } }
+    if event == "tick" then
+      return { { id = "time", text = os.date(settings.format) } }
     end
     return {}
   end,

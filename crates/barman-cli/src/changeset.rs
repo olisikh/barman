@@ -1,0 +1,554 @@
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
+
+/// A formatting-preserving, in-memory edit to Barman's configuration.
+///
+/// This type deliberately has no filesystem or host side effects. Callers are responsible for
+/// validating and publishing the rendered candidate.
+#[derive(Clone, Debug)]
+pub(crate) struct Changeset {
+    document: DocumentMut,
+}
+
+impl Changeset {
+    pub(crate) fn parse(input: &str) -> Result<Self, String> {
+        let document = input
+            .parse::<DocumentMut>()
+            .map_err(|error| format!("invalid TOML: {error}"))?;
+        Ok(Self { document })
+    }
+
+    pub(crate) fn add_package(&mut self, source: &str) -> Result<(), String> {
+        let packages = self.package_array_mut(true)?;
+        if packages.iter().any(|value| value.as_str().is_none()) {
+            return Err("`packages` must contain only strings".to_owned());
+        }
+        if packages.iter().any(|value| value.as_str() == Some(source)) {
+            return Err(format!("package `{source}` is already declared"));
+        }
+        packages.push(source);
+        Ok(())
+    }
+
+    pub(crate) fn remove_package(&mut self, source: &str) -> Result<(), String> {
+        let packages = self.package_array_mut(false)?;
+        if packages.iter().any(|value| value.as_str().is_none()) {
+            return Err("`packages` must contain only strings".to_owned());
+        }
+        let Some(index) = packages
+            .iter()
+            .position(|value| value.as_str() == Some(source))
+        else {
+            return Err(format!("package `{source}` is not declared"));
+        };
+        packages.remove(index);
+        Ok(())
+    }
+
+    /// Add values that are missing from the target plugin settings. Existing values, including
+    /// tables, arrays and values of a different type, are never replaced.
+    pub(crate) fn seed_settings(
+        &mut self,
+        id: &str,
+        effective_settings: &toml::Value,
+    ) -> Result<(), String> {
+        let settings = effective_settings
+            .as_table()
+            .ok_or_else(|| "seed settings must be a TOML table".to_owned())?;
+        let root = self.document.as_table_mut();
+        if !root.contains_key("plugins") {
+            root.insert("plugins", Item::Table(Table::new()));
+        }
+        match root.get_mut("plugins") {
+            Some(Item::Table(plugins)) => {
+                let plugin = match plugins.get_mut(id) {
+                    Some(Item::Table(table)) => SettingsTable::Table(table),
+                    Some(Item::Value(Value::InlineTable(table))) => SettingsTable::Inline(table),
+                    Some(_) => return Err(format!("`plugins.{id}` must be a table")),
+                    None => {
+                        plugins.insert(id, Item::Table(Table::new()));
+                        match plugins.get_mut(id) {
+                            Some(Item::Table(table)) => SettingsTable::Table(table),
+                            _ => unreachable!("inserted a table"),
+                        }
+                    }
+                };
+                seed_table(settings, plugin);
+            }
+            Some(Item::Value(Value::InlineTable(plugins))) => {
+                let plugin = match plugins.get_mut(id) {
+                    Some(Value::InlineTable(table)) => SettingsTable::Inline(table),
+                    Some(_) => return Err(format!("`plugins.{id}` must be a table")),
+                    None => {
+                        plugins.insert(id, Value::InlineTable(InlineTable::new()));
+                        match plugins.get_mut(id) {
+                            Some(Value::InlineTable(table)) => SettingsTable::Inline(table),
+                            _ => unreachable!("inserted an inline table"),
+                        }
+                    }
+                };
+                seed_table(settings, plugin);
+            }
+            Some(_) => return Err("`plugins` must be a table".to_owned()),
+            None => unreachable!("plugins table was created above"),
+        }
+        Ok(())
+    }
+
+    /// Remove only this plugin's settings and the caller-confirmed owned item IDs from explicit
+    /// layout groups. `owned_items` must contain fully qualified IDs known to belong to `id`;
+    /// the caller must reject ambiguous ownership before calling this method.
+    pub(crate) fn remove_plugin(&mut self, id: &str, owned_items: &[String]) -> Result<(), String> {
+        // Validate first so malformed layout data cannot leave a partially edited document.
+        let mut owned = std::collections::HashSet::with_capacity(owned_items.len());
+        let prefix = format!("{id}.");
+        for item_id in owned_items {
+            if !item_id.starts_with(&prefix) {
+                return Err(format!(
+                    "item `{item_id}` is not qualified for plugin `{id}`"
+                ));
+            }
+            if !owned.insert(item_id.as_str()) {
+                return Err(format!("duplicate owned item ID `{item_id}`"));
+            }
+        }
+
+        match self.document.get("layout") {
+            None => {}
+            Some(Item::Table(table)) => {
+                for section in ["left", "center", "right"] {
+                    if let Some(item) = table.get(section) {
+                        validate_layout_array(item.as_array(), section)?;
+                    }
+                }
+            }
+            Some(Item::Value(Value::InlineTable(table))) => {
+                for section in ["left", "center", "right"] {
+                    if let Some(value) = table.get(section) {
+                        validate_layout_array(value.as_array(), section)?;
+                    }
+                }
+            }
+            Some(_) => return Err("`layout` must be a table".to_owned()),
+        }
+        match self.document.get("plugins") {
+            None | Some(Item::Table(_)) | Some(Item::Value(Value::InlineTable(_))) => {}
+            Some(_) => return Err("`plugins` must be a table".to_owned()),
+        }
+
+        if let Some(plugins_item) = self.document.get_mut("plugins") {
+            match plugins_item {
+                Item::Table(plugins) => {
+                    plugins.remove(id);
+                }
+                Item::Value(Value::InlineTable(plugins)) => {
+                    plugins.remove(id);
+                }
+                _ => unreachable!("plugins shape was checked above"),
+            }
+        }
+
+        if let Some(layout_item) = self.document.get_mut("layout") {
+            match layout_item {
+                Item::Table(layout) => {
+                    for section in ["left", "center", "right"] {
+                        if let Some(array) = layout.get_mut(section).and_then(Item::as_array_mut) {
+                            remove_layout_ids(array, &owned);
+                        }
+                    }
+                }
+                Item::Value(Value::InlineTable(layout)) => {
+                    for section in ["left", "center", "right"] {
+                        if let Some(Value::Array(array)) = layout.get_mut(section) {
+                            remove_layout_ids(array, &owned);
+                        }
+                    }
+                }
+                _ => unreachable!("layout shape was checked above"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace this plugin's explicit widget selection. `implicit_base` is
+    /// supplied only after the caller has explicitly opted into freezing an
+    /// implicit layout; it contains the other plugins' currently visible items.
+    pub(crate) fn replace_layout(
+        &mut self,
+        owned_items: &[String],
+        placements: &[(String, String)],
+        implicit_base: Option<&[Vec<String>; 3]>,
+    ) -> Result<(), String> {
+        let owned: std::collections::HashSet<_> = owned_items.iter().map(String::as_str).collect();
+        let mut selected = std::collections::HashSet::new();
+        for (item, section) in placements {
+            if !owned.contains(item.as_str()) {
+                return Err(format!("widget `{item}` does not belong to the plugin"));
+            }
+            if !matches!(section.as_str(), "left" | "center" | "right") {
+                return Err(format!("invalid layout section `{section}`"));
+            }
+            if !selected.insert(item) {
+                return Err(format!("widget `{item}` was selected more than once"));
+            }
+        }
+        if self.document.get("layout").is_none() {
+            let base =
+                implicit_base.ok_or("changing an implicit layout requires --explicit-layout")?;
+            let mut table = Table::new();
+            for (section, items) in ["left", "center", "right"].into_iter().zip(base) {
+                let mut array = Array::new();
+                for item in items {
+                    array.push(item.as_str());
+                }
+                table.insert(section, Item::Value(Value::Array(array)));
+            }
+            self.document["layout"] = Item::Table(table);
+        }
+        match self.document.get_mut("layout") {
+            Some(Item::Table(layout)) => {
+                for section in ["left", "center", "right"] {
+                    if let Some(item) = layout.get(section) {
+                        validate_layout_array(item.as_array(), section)?;
+                    }
+                }
+                for section in ["left", "center", "right"] {
+                    let additions: Vec<_> = placements
+                        .iter()
+                        .filter(|(_, position)| position == section)
+                        .collect();
+                    if !layout.contains_key(section) && !additions.is_empty() {
+                        layout.insert(section, Item::Value(Value::Array(Array::new())));
+                    }
+                    if let Some(array) = layout.get_mut(section).and_then(Item::as_array_mut) {
+                        remove_layout_ids(array, &owned);
+                        for (item, _) in additions {
+                            array.push(item.as_str());
+                        }
+                    }
+                }
+            }
+            Some(Item::Value(Value::InlineTable(layout))) => {
+                for section in ["left", "center", "right"] {
+                    if let Some(value) = layout.get(section) {
+                        validate_layout_array(value.as_array(), section)?;
+                    }
+                }
+                for section in ["left", "center", "right"] {
+                    let additions: Vec<_> = placements
+                        .iter()
+                        .filter(|(_, position)| position == section)
+                        .collect();
+                    if !layout.contains_key(section) && !additions.is_empty() {
+                        layout.insert(section, Value::Array(Array::new()));
+                    }
+                    if let Some(Value::Array(array)) = layout.get_mut(section) {
+                        remove_layout_ids(array, &owned);
+                        for (item, _) in additions {
+                            array.push(item.as_str());
+                        }
+                    }
+                }
+            }
+            _ => return Err("`layout` must be a table".into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn render(&self) -> String {
+        self.document.to_string()
+    }
+
+    fn package_array_mut(&mut self, create: bool) -> Result<&mut Array, String> {
+        if !self.document.contains_key("packages") {
+            if !create {
+                return Err("`packages` is not declared".to_owned());
+            }
+            self.document["packages"] = Item::Value(Value::Array(Array::new()));
+        }
+        self.document
+            .get_mut("packages")
+            .and_then(Item::as_array_mut)
+            .ok_or_else(|| "`packages` must be an array".to_owned())
+    }
+}
+
+fn validate_layout_array(array: Option<&Array>, section: &str) -> Result<(), String> {
+    let array = array.ok_or_else(|| format!("`layout.{section}` must be an array"))?;
+    if array.iter().any(|value| value.as_str().is_none()) {
+        return Err(format!("`layout.{section}` must contain only strings"));
+    }
+    Ok(())
+}
+
+fn remove_layout_ids(array: &mut Array, owned: &std::collections::HashSet<&str>) {
+    for index in (0..array.len()).rev() {
+        if array
+            .get(index)
+            .and_then(Value::as_str)
+            .is_some_and(|entry| owned.contains(entry))
+        {
+            array.remove(index);
+        }
+    }
+}
+
+enum SettingsTable<'a> {
+    Table(&'a mut Table),
+    Inline(&'a mut InlineTable),
+}
+
+fn seed_table(suggestions: &toml::map::Map<String, toml::Value>, target: SettingsTable<'_>) {
+    match target {
+        SettingsTable::Table(table) => {
+            for (key, suggested) in suggestions {
+                match table.get_mut(key) {
+                    Some(Item::Table(existing)) => {
+                        if let toml::Value::Table(nested) = suggested {
+                            seed_table(nested, SettingsTable::Table(existing));
+                        }
+                    }
+                    Some(Item::Value(Value::InlineTable(existing))) => {
+                        if let toml::Value::Table(nested) = suggested {
+                            seed_table(nested, SettingsTable::Inline(existing));
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        table.insert(key, item_from_toml(suggested));
+                    }
+                }
+            }
+        }
+        SettingsTable::Inline(table) => {
+            for (key, suggested) in suggestions {
+                match table.get_mut(key) {
+                    Some(Value::InlineTable(existing)) => {
+                        if let toml::Value::Table(nested) = suggested {
+                            seed_table(nested, SettingsTable::Inline(existing));
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        table.insert(key, value_from_toml(suggested));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn item_from_toml(value: &toml::Value) -> Item {
+    match value {
+        toml::Value::Table(table) => {
+            let mut result = Table::new();
+            for (key, value) in table {
+                result.insert(key, item_from_toml(value));
+            }
+            Item::Table(result)
+        }
+        _ => Item::Value(value_from_toml(value)),
+    }
+}
+
+fn value_from_toml(value: &toml::Value) -> Value {
+    match value {
+        toml::Value::String(value) => Value::from(value.as_str()),
+        toml::Value::Integer(value) => Value::from(*value),
+        toml::Value::Float(value) => Value::from(*value),
+        toml::Value::Boolean(value) => Value::from(*value),
+        toml::Value::Datetime(value) => value
+            .to_string()
+            .parse::<toml_edit::Datetime>()
+            .map(Value::from)
+            .expect("a toml datetime serializes as valid TOML"),
+        toml::Value::Array(values) => {
+            let mut result = Array::new();
+            for value in values {
+                result.push(value_from_toml(value));
+            }
+            Value::Array(result)
+        }
+        // TOML tables are represented as tables when inserted under a normal table and as
+        // inline tables when nested into an existing inline table.
+        toml::Value::Table(table) => {
+            let mut result = InlineTable::new();
+            for (key, value) in table {
+                result.insert(key, value_from_toml(value));
+            }
+            Value::InlineTable(result)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(input: &str) -> toml::Value {
+        toml::from_str(input).expect("valid settings")
+    }
+
+    #[test]
+    fn seeds_standard_tables_recursively_without_replacing_user_values() {
+        let mut changes = Changeset::parse(
+            "# keep this comment\n[plugins.clock]\nformat = 'user' # keep inline comment\n[plugins.clock.nested]\nchosen = 9\n",
+        )
+        .unwrap();
+        changes
+            .seed_settings(
+                "clock",
+                &settings("format = 'seed'\n[unused]\narray = [1, 2]\n[ nested ]\nchosen = 1\nadded = true\n"),
+            )
+            .unwrap();
+        let rendered = changes.render();
+        assert!(rendered.contains("# keep this comment"));
+        assert!(rendered.contains("format = 'user' # keep inline comment"));
+        assert!(rendered.contains("chosen = 9"));
+        assert!(rendered.contains("added = true"));
+        assert!(rendered.contains("array = [1, 2]"));
+    }
+
+    #[test]
+    fn seeds_inline_tables_and_preserves_inline_style_and_existing_comments() {
+        let mut changes = Changeset::parse(
+            "plugins = { clock = { nested = { chosen = 7 }, list = [1, 2] } } # user table\n",
+        )
+        .unwrap();
+        changes
+            .seed_settings(
+                "clock",
+                &settings("[nested]\nchosen = 1\nadded = 'yes'\n[list]\nignored = true\n[other]\nnew = 3\n"),
+            )
+            .unwrap();
+        let rendered = changes.render();
+        assert!(rendered.contains("user table"));
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        assert_eq!(
+            parsed["plugins"]["clock"]["nested"]["chosen"].as_integer(),
+            Some(7)
+        );
+        assert_eq!(
+            parsed["plugins"]["clock"]["nested"]["added"].as_str(),
+            Some("yes")
+        );
+        assert_eq!(
+            parsed["plugins"]["clock"]["list"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            parsed["plugins"]["clock"]["other"]["new"].as_integer(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn quoted_plugin_id_and_existing_type_conflicts_are_preserved() {
+        let mut changes = Changeset::parse(
+            "plugins = { \"plugin.with-dot\" = { value = 'mine', array = [9], conflict = 42 } }\n",
+        )
+        .unwrap();
+        changes
+            .seed_settings(
+                "plugin.with-dot",
+                &settings(
+                    "value = 'seed'\narray = [1, 2]\nconflict = { nested = true }\nnew = 'added'\n",
+                ),
+            )
+            .unwrap();
+        let rendered = changes.render();
+        assert!(rendered.contains("plugin.with-dot"));
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        let plugin = &parsed["plugins"]["plugin.with-dot"];
+        assert_eq!(plugin["value"].as_str(), Some("mine"));
+        assert_eq!(plugin["array"].as_array().unwrap()[0].as_integer(), Some(9));
+        assert_eq!(plugin["conflict"].as_integer(), Some(42));
+        assert_eq!(plugin["new"].as_str(), Some("added"));
+    }
+
+    #[test]
+    fn removes_only_exact_plugin_layout_references_and_its_settings() {
+        let mut changes = Changeset::parse(
+            "packages = ['git:example/clock', 'local']\n[plugins]\nclock = { enabled = true }\nclock-extra = { enabled = true }\n[layout]\nleft = ['clock.time', 'clock-extra.time', 'other.item']\ncenter = ['clock.center']\nright = ['other.right']\n",
+        )
+        .unwrap();
+        changes
+            .remove_plugin("clock", &["clock.time".into(), "clock.center".into()])
+            .unwrap();
+        let rendered = changes.render();
+        assert!(!rendered.contains("clock = {"));
+        assert!(rendered.contains("clock-extra = { enabled = true }"));
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        let layout = parsed.get("layout").unwrap();
+        assert_eq!(
+            layout["left"],
+            toml::Value::Array(vec!["clock-extra.time".into(), "other.item".into()])
+        );
+        assert_eq!(layout["center"], toml::Value::Array(vec![]));
+        assert_eq!(
+            layout["right"],
+            toml::Value::Array(vec!["other.right".into()])
+        );
+        assert!(rendered.contains("packages = ['git:example/clock', 'local']"));
+    }
+
+    #[test]
+    fn plugin_removal_keeps_widgets_of_a_dot_prefixed_plugin() {
+        let mut changes = Changeset::parse(
+            "[plugins]\n\"a\" = { enabled = true }\n\"a.b\" = { enabled = true }\n[layout]\nleft = ['a.widget', 'a.b.widget', 'a.b.other']\n",
+        )
+        .unwrap();
+        changes.remove_plugin("a", &["a.widget".into()]).unwrap();
+        let rendered = changes.render();
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        assert!(parsed["plugins"].get("a").is_none());
+        assert!(parsed["plugins"].get("a.b").is_some());
+        assert_eq!(
+            parsed["layout"]["left"],
+            toml::Value::Array(vec!["a.b.widget".into(), "a.b.other".into()])
+        );
+    }
+
+    #[test]
+    fn adding_first_package_keeps_existing_tables_at_their_paths() {
+        let mut changes = Changeset::parse("# header\n[bar]\nheight=30 # height\n").unwrap();
+        changes.add_package("clock").unwrap();
+        let text = changes.render();
+        let config: barman_core::Config = toml::from_str(&text).unwrap();
+        assert_eq!(config.packages, ["clock"]);
+        assert_eq!(config.bar.height, 30);
+        assert!(text.contains("# header") && text.contains("# height"));
+    }
+
+    #[test]
+    fn package_operations_preserve_comments_and_reject_duplicates_or_absence() {
+        let mut changes = Changeset::parse(
+            "packages = [\n  'one', # retain\n]\n# unrelated\nbar = { enabled = true }\n",
+        )
+        .unwrap();
+        assert!(changes.add_package("one").is_err());
+        changes.add_package("two").unwrap();
+        assert!(changes.remove_package("missing").is_err());
+        let rendered = changes.render();
+        assert!(rendered.contains("retain"));
+        assert!(rendered.contains("\"two\""));
+        assert!(rendered.contains("# unrelated"));
+        changes.remove_package("one").unwrap();
+        let rendered = changes.render();
+        assert!(rendered.contains("# retain"));
+        assert!(rendered.contains("\"two\""));
+        assert!(rendered.contains("bar = { enabled = true }"));
+    }
+
+    #[test]
+    fn rejects_invalid_shapes_without_destroying_document() {
+        let mut changes = Changeset::parse(
+            "packages = 'bad'\n[plugins]\nclock = false\n[layout]\nleft = 'bad'\n",
+        )
+        .unwrap();
+        let before = changes.render();
+        assert!(changes.add_package("new").is_err());
+        assert!(changes.seed_settings("clock", &settings("x = 1")).is_err());
+        assert!(changes.remove_plugin("clock", &[]).is_err());
+        assert_eq!(changes.render(), before);
+    }
+}

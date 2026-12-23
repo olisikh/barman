@@ -12,14 +12,105 @@ pub struct Session {
     pub groups: [Vec<(String, Item)>; 3],
     pub plugins: Vec<barman_plugin::PluginHandle>,
     pub explicit_layout: bool,
+    pub publication: Option<crate::packages::Prepared>,
 }
 
-type CandidateLoader = Arc<dyn Fn(&std::path::Path) -> Result<Session, String> + Send + Sync>;
+type CandidateLoader = Arc<
+    dyn Fn(&std::path::Path, Option<crate::management::Request>) -> Result<Session, String>
+        + Send
+        + Sync,
+>;
 type ReloadResult = (
     mpsc::Receiver<Result<Session, String>>,
     Option<mpsc::Sender<Result<(), String>>>,
     std::time::Instant,
 );
+type PublicationResult = (
+    mpsc::Receiver<(Session, Result<(), String>)>,
+    Option<mpsc::Sender<Result<(), String>>>,
+);
+
+fn request_stop(
+    reply: mpsc::Sender<Result<(), String>>,
+    publication_in_progress: bool,
+    deferred: &mut Vec<mpsc::Sender<Result<(), String>>>,
+) -> bool {
+    if publication_in_progress {
+        if deferred.len() >= 16 {
+            let _ = reply.send(Err(
+                "shutdown is already waiting for package publication".into()
+            ));
+        } else {
+            deferred.push(reply);
+        }
+        false
+    } else {
+        let _ = reply.send(Ok(()));
+        true
+    }
+}
+
+fn start_candidate_load(
+    reply: mpsc::Sender<Result<(), String>>,
+    publication_in_progress: bool,
+    reload_result: &mut Option<ReloadResult>,
+    reload_worker_gate: &ReloadWorkerGate,
+    config_path: &std::path::Path,
+    loader: &CandidateLoader,
+    operation: Option<crate::management::Request>,
+) {
+    if publication_in_progress {
+        let _ = reply.send(Err("a package publication is in progress".into()));
+    } else if reload_result.is_some() {
+        let _ = reply.send(Err("a reload is already in progress".into()));
+    } else if let Some(permit) = acquire_reload_worker(reload_worker_gate) {
+        let (tx, rx) = mpsc::channel();
+        let path = config_path.to_path_buf();
+        let load = Arc::clone(loader);
+        match std::thread::Builder::new()
+            .name("barman-reload".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = tx.send(load(&path, operation));
+            }) {
+            Ok(_) => *reload_result = Some((rx, Some(reply), std::time::Instant::now())),
+            Err(error) => {
+                let _ = reply.send(Err(format!(
+                    "cannot start candidate worker; active configuration unchanged: {error}"
+                )));
+            }
+        }
+    } else {
+        let _ = reply.send(Err(
+            "reload unavailable: a previous timed-out candidate is still loading; active configuration unchanged".into(),
+        ));
+    }
+}
+
+fn start_publication(
+    candidate: Session,
+    reply: mpsc::Sender<Result<(), String>>,
+) -> Option<PublicationResult> {
+    let (tx, rx) = mpsc::channel();
+    let mut candidate = candidate;
+    let publication = candidate.publication.take().expect("publication candidate");
+    let spawn = std::thread::Builder::new()
+        .name("barman-package-publication".into())
+        .spawn(move || {
+            let result = publication.commit();
+            let _ = tx.send((candidate, result));
+        });
+    match spawn {
+        Ok(_) => Some((rx, Some(reply))),
+        Err(error) => {
+            // Spawn failure means commit was never authorized/executed.
+            let _ = reply.send(Err(format!(
+                "package publication worker could not start; active configuration unchanged: {error}"
+            )));
+            None
+        }
+    }
+}
 const RELOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 
 type ReloadWorkerGate = Arc<std::sync::atomic::AtomicBool>;
@@ -100,6 +191,7 @@ pub fn run_host(
         mut groups,
         mut plugins,
         mut explicit_layout,
+        publication: _, // The caller has already published the initial session.
     } = session;
     let commands = runtime
         .commands
@@ -107,6 +199,9 @@ pub fn run_host(
         .expect("host runtime command receiver");
     let snapshot = Arc::clone(&runtime.snapshot);
     let mut reload_result: Option<ReloadResult> = None;
+    let mut publication_result: Option<PublicationResult> = None;
+    let mut deferred_stops = Vec::new();
+    let mut stop_after_publication = false;
     let reload_worker_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut failed = std::collections::HashSet::<String>::new();
     update_snapshot(&snapshot, &config_path, &plugins, "running", &failed);
@@ -192,32 +287,38 @@ pub fn run_host(
             let _iteration_pool = PoolGuard(NSAutoreleasePool::new(nil));
             match commands.try_recv() {
                 Ok(Command::Stop(reply)) => {
-                    let _ = reply.send(Ok(()));
-                    break;
-                }
-                Ok(Command::Reload(reply)) => {
-                    if reload_result.is_some() {
-                        let _ = reply.send(Err("a reload is already in progress".into()));
-                    } else if let Some(permit) = acquire_reload_worker(&reload_worker_gate) {
-                        let (tx, rx) = mpsc::channel();
-                        let path = config_path.clone();
-                        let load = Arc::clone(&loader);
-                        std::thread::Builder::new()
-                            .name("barman-reload".into())
-                            .spawn(move || {
-                                let _permit = permit;
-                                let _ = tx.send(load(&path));
-                            })
-                            .map_err(|e| format!("start reload worker: {e}"))?;
-                        reload_result = Some((rx, Some(reply), std::time::Instant::now()));
-                    } else {
-                        let _ = reply.send(Err(
-                            "reload unavailable: a previous timed-out candidate is still loading; active configuration unchanged".into(),
-                        ));
+                    if request_stop(reply, publication_result.is_some(), &mut deferred_stops) {
+                        break;
                     }
                 }
+                Ok(Command::Reload(reply)) => {
+                    start_candidate_load(
+                        reply,
+                        publication_result.is_some(),
+                        &mut reload_result,
+                        &reload_worker_gate,
+                        &config_path,
+                        &loader,
+                        None,
+                    );
+                }
+                Ok(Command::Manage(operation, reply)) => {
+                    start_candidate_load(
+                        reply,
+                        publication_result.is_some(),
+                        &mut reload_result,
+                        &reload_worker_gate,
+                        &config_path,
+                        &loader,
+                        Some(operation),
+                    );
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("IPC command channel closed".into())
+                    if publication_result.is_some() {
+                        stop_after_publication = true;
+                    } else {
+                        return Err("IPC command channel closed".into());
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -241,63 +342,33 @@ pub fn run_host(
                             }
                             match candidate {
                                 Ok(candidate) => {
-                                    // Candidate is fully loaded and validated before the UI-thread swap.
-                                    bar = candidate.bar;
-                                    height = f64::from(bar.height);
-                                    groups = candidate.groups;
-                                    plugins = candidate.plugins;
-                                    explicit_layout = candidate.explicit_layout;
-                                    item_order = plugins
-                                        .iter()
-                                        .flat_map(|p| {
-                                            p.items
-                                                .iter()
-                                                .map(move |item| item.qualified_id(&p.manifest.id))
-                                        })
-                                        .collect();
-                                    let frame = NSRect::new(
-                                        NSPoint::new(
-                                            screen_frame.origin.x,
-                                            screen_frame.origin.y + screen_frame.size.height
-                                                - height,
-                                        ),
-                                        NSSize::new(screen_frame.size.width, height),
-                                    );
-                                    window.setFrame_display_(frame, YES);
-                                    window.setOpaque_(if color_alpha(&bar.background) == 255 {
-                                        YES
+                                    if candidate.publication.is_some() {
+                                        // Deadline was checked above. This is the sole authorization
+                                        // point; after it, wait for the worker rather than timing out.
+                                        if let Some(publication) =
+                                            start_publication(candidate, reply)
+                                        {
+                                            publication_result = Some(publication);
+                                        }
                                     } else {
-                                        NO
-                                    });
-                                    window.setBackgroundColor_(color(&bar.background));
-                                    items = plugins
-                                        .iter()
-                                        .flat_map(|p| {
-                                            p.items.iter().map(move |item| {
-                                                (item.qualified_id(&p.manifest.id), item.clone())
-                                            })
-                                        })
-                                        .collect();
-                                    group_ids = std::array::from_fn(|i| {
-                                        groups[i].iter().map(|(id, _)| id.clone()).collect()
-                                    });
-                                    failed.clear();
-                                    draw_items(
-                                        window.contentView(),
-                                        screen_frame.size.width,
-                                        height,
-                                        &bar,
-                                        &items,
-                                        &group_ids,
-                                    );
-                                    update_snapshot(
-                                        &snapshot,
-                                        &config_path,
-                                        &plugins,
-                                        "running",
-                                        &failed,
-                                    );
-                                    let _ = reply.send(Ok(()));
+                                        apply_session(
+                                            candidate,
+                                            &mut bar,
+                                            &mut groups,
+                                            &mut plugins,
+                                            &mut explicit_layout,
+                                            &mut items,
+                                            &mut item_order,
+                                            &mut group_ids,
+                                            &mut height,
+                                            &mut failed,
+                                            window,
+                                            screen_frame,
+                                            &snapshot,
+                                            &config_path,
+                                        );
+                                        let _ = reply.send(Ok(()));
+                                    }
                                 }
                                 Err(error) => {
                                     let _ = reply.send(Err(format!(
@@ -314,6 +385,70 @@ pub fn run_host(
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if let Some((_, Some(reply), _)) = reload_result.take() {
                             let _ = reply.send(Err("reload worker exited without a candidate; active configuration unchanged".into()));
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if let Some((rx, _)) = &publication_result {
+                match rx.try_recv() {
+                    Ok((candidate, result)) => {
+                        let (_, reply) =
+                            publication_result.take().expect("publication result owner");
+                        match result {
+                            Ok(()) => {
+                                apply_session(
+                                    candidate,
+                                    &mut bar,
+                                    &mut groups,
+                                    &mut plugins,
+                                    &mut explicit_layout,
+                                    &mut items,
+                                    &mut item_order,
+                                    &mut group_ids,
+                                    &mut height,
+                                    &mut failed,
+                                    window,
+                                    screen_frame,
+                                    &snapshot,
+                                    &config_path,
+                                );
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(Ok(()));
+                                }
+                            }
+                            Err(error) => {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(Err(format!(
+                                        "package publication: {error}; active UI configuration unchanged"
+                                    )));
+                                }
+                            }
+                        }
+                        let should_stop = stop_after_publication || !deferred_stops.is_empty();
+                        for stop in deferred_stops.drain(..) {
+                            let _ = stop.send(Ok(()));
+                        }
+                        if should_stop {
+                            break;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // A worker panic after authorization has an unknown filesystem
+                        // outcome. Do not describe it as a rejected publication.
+                        let (_, reply) =
+                            publication_result.take().expect("publication result owner");
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(
+                                "package publication outcome is unknown; active UI configuration unchanged".into(),
+                            ));
+                        }
+                        let should_stop = stop_after_publication || !deferred_stops.is_empty();
+                        for stop in deferred_stops.drain(..) {
+                            let _ = stop.send(Ok(()));
+                        }
+                        if should_stop {
+                            break;
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
@@ -416,6 +551,73 @@ pub fn run_host(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // Applies all existing AppKit loop state at one commit point.
+unsafe fn apply_session(
+    candidate: Session,
+    bar: &mut BarConfig,
+    groups: &mut [Vec<(String, Item)>; 3],
+    plugins: &mut Vec<barman_plugin::PluginHandle>,
+    explicit_layout: &mut bool,
+    items: &mut std::collections::BTreeMap<String, Item>,
+    item_order: &mut Vec<String>,
+    group_ids: &mut [Vec<String>; 3],
+    height: &mut f64,
+    failed: &mut std::collections::HashSet<String>,
+    window: id,
+    screen_frame: NSRect,
+    snapshot: &Arc<RwLock<Snapshot>>,
+    config_path: &std::path::Path,
+) {
+    unsafe {
+        *bar = candidate.bar;
+        *height = f64::from(bar.height);
+        *groups = candidate.groups;
+        *plugins = candidate.plugins;
+        *explicit_layout = candidate.explicit_layout;
+        *item_order = plugins
+            .iter()
+            .flat_map(|p| {
+                p.items
+                    .iter()
+                    .map(move |item| item.qualified_id(&p.manifest.id))
+            })
+            .collect();
+        let frame = NSRect::new(
+            NSPoint::new(
+                screen_frame.origin.x,
+                screen_frame.origin.y + screen_frame.size.height - *height,
+            ),
+            NSSize::new(screen_frame.size.width, *height),
+        );
+        window.setFrame_display_(frame, YES);
+        window.setOpaque_(if color_alpha(&bar.background) == 255 {
+            YES
+        } else {
+            NO
+        });
+        window.setBackgroundColor_(color(&bar.background));
+        *items = plugins
+            .iter()
+            .flat_map(|p| {
+                p.items
+                    .iter()
+                    .map(move |item| (item.qualified_id(&p.manifest.id), item.clone()))
+            })
+            .collect();
+        *group_ids = std::array::from_fn(|i| groups[i].iter().map(|(id, _)| id.clone()).collect());
+        failed.clear();
+        draw_items(
+            window.contentView(),
+            screen_frame.size.width,
+            *height,
+            bar,
+            items,
+            group_ids,
+        );
+        update_snapshot(snapshot, config_path, plugins, "running", failed);
+    }
 }
 
 fn update_snapshot(
@@ -805,6 +1007,70 @@ mod tests {
         let new_permit = acquire_reload_worker(&gate)
             .expect("a completed abandoned worker releases the loader gate");
         drop(new_permit);
+    }
+
+    #[test]
+    fn stop_waits_for_authorized_publication() {
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let mut deferred = Vec::new();
+        assert!(!request_stop(stop_tx, true, &mut deferred));
+        assert!(stop_rx.try_recv().is_err());
+        assert_eq!(deferred.len(), 1);
+        for reply in deferred.drain(..) {
+            let _ = reply.send(Ok(()));
+        }
+        assert_eq!(stop_rx.recv().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn publication_worker_reports_commit_success_and_failure() {
+        use std::{fs, path::PathBuf, time::SystemTime};
+
+        fn setup() -> (PathBuf, PathBuf, crate::packages::Prepared) {
+            let root = std::env::temp_dir().join(format!(
+                "barman-bar-publication-{}-{:?}",
+                std::process::id(),
+                SystemTime::now()
+            ));
+            fs::create_dir(&root).unwrap();
+            let config = root.join("config.toml");
+            fs::write(&config, "packages = []\n").unwrap();
+            let prepared =
+                crate::packages::prepare(&config, &[], crate::packages::Mode::Install).unwrap();
+            (root, config, prepared)
+        }
+
+        fn session(publication: crate::packages::Prepared) -> Session {
+            Session {
+                bar: BarConfig::default(),
+                groups: std::array::from_fn(|_| Vec::new()),
+                plugins: Vec::new(),
+                explicit_layout: false,
+                publication: Some(publication),
+            }
+        }
+
+        let (root, _, prepared) = setup();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (result_rx, reply) = start_publication(session(prepared), reply_tx).unwrap();
+        let (_, result) = result_rx.recv().unwrap();
+        assert!(result.is_ok());
+        reply.unwrap().send(Ok(())).unwrap();
+        assert_eq!(reply_rx.recv().unwrap(), Ok(()));
+        fs::remove_dir_all(root).unwrap();
+
+        let (root, config, prepared) = setup();
+        fs::write(&config, "packages = ['stale']\n").unwrap();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (result_rx, reply) = start_publication(session(prepared), reply_tx).unwrap();
+        let (_, result) = result_rx.recv().unwrap();
+        assert!(result.is_err());
+        reply
+            .unwrap()
+            .send(Err("package publication failed".into()))
+            .unwrap();
+        assert!(reply_rx.recv().unwrap().is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

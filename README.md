@@ -23,7 +23,19 @@ cargo run -p barman -- inspect --config ./config.toml
 cargo run -p barman -- run --config ./config.toml
 ```
 
-`check`, `inspect`, and `run` execute each package's Lua entrypoint. On macOS, `run` opens an AppKit bar on the primary screen and keeps package workers alive for the window lifetime; it currently renders only the initially declared item state. Configure its height, padding and colors with `[bar]` (see [configuration](docs/configuration.md)). Only load packages you trust: Lua runs in-process with the user's privileges; per-plugin Lua states and worker isolation are not a security sandbox. Package paths are local directories containing `plugin.toml`; Git sources and installation are deferred.
+`check`, `inspect`, and `run` execute each package's Lua entrypoint. On macOS, `run` opens the Rust/AppKit bar in the foreground. Use `barman server start` for the background per-user server; reload validates the full candidate before swapping, and a rejected candidate leaves the active bar and plugins in place. Configure appearance with `[bar]` (see [configuration](docs/configuration.md)). Only load trusted packages: Lua runs in-process with the user's privileges, and worker/instruction limits are not a sandbox.
+
+```sh
+barman server status
+barman server plugins
+barman server reload
+barman server start
+barman server restart
+barman server stop
+barman server install --config ~/.config/barman/config.toml
+```
+
+`server start` works without an installed LaunchAgent by starting a detached per-user host for this session; it does not enable login startup. After `server install`, `server start` loads the LaunchAgent in the current `gui/UID` domain; `server stop` unloads it, and `server restart` stops then starts it. `server run` is the foreground host. The generated plist uses `RunAtLoad` and `KeepAlive=false`. See [server operations](docs/configuration.md#server-and-host-operations). Package paths are still local directories; Git sources and package installation are deferred.
 
 ## Docs
 
@@ -32,4 +44,4 @@ cargo run -p barman -- run --config ./config.toml
 - [Configuration](docs/configuration.md)
 - [Plugin API](docs/plugin-api.md)
 
-Initial platform target: current macOS and newer; minimum OS version is not yet selected or enforced. Git package management, event/timer-driven item updates and daemon lifecycle are future work.
+Initial platform target: current macOS and newer; minimum OS version is not yet selected or enforced. Git package management remains future work.

@@ -74,10 +74,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         let groups = render_groups(&config, &report);
         #[cfg(target_os = "macos")]
-        let result = bar::run(&config.bar, groups);
+        let result = bar::run(&config.bar, groups, runtimes, config.layout.is_some());
         #[cfg(not(target_os = "macos"))]
         let result: Result<(), String> =
             Err("barman run currently requires macOS and AppKit".into());
+        #[cfg(not(target_os = "macos"))]
         for mut runtime in runtimes {
             let _ = runtime.shutdown();
         }
@@ -285,7 +286,10 @@ fn inspect_config(config: &Config, config_path: &Path) -> Inspection {
                 );
                 runtimes.push(runtime);
             }
-            Err(error) => slots[slot_index].error = Some(error.to_string()),
+            Err(error) => {
+                let label = slots[slot_index].id.as_deref().unwrap_or("unknown");
+                slots[slot_index].error = Some(format!("plugin `{label}` failed: {error}"));
+            }
         }
     }
 

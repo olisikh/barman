@@ -7,6 +7,34 @@ use std::{
 use thiserror::Error;
 
 pub const API_VERSION: u32 = 1;
+const MAX_OUTSTANDING_STARTUPS: usize = 16;
+
+type StartupGate = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+struct StartupPermit(StartupGate);
+impl Drop for StartupPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+fn acquire_startup_permit(gate: &StartupGate) -> Option<StartupPermit> {
+    use std::sync::atomic::Ordering;
+    let mut count = gate.load(Ordering::Acquire);
+    loop {
+        if count >= MAX_OUTSTANDING_STARTUPS {
+            return None;
+        }
+        match gate.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(StartupPermit(std::sync::Arc::clone(gate))),
+            Err(actual) => count = actual,
+        }
+    }
+}
+fn process_startup_gate() -> StartupGate {
+    static GATE: std::sync::OnceLock<StartupGate> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(
+        GATE.get_or_init(|| std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+    )
+}
 #[derive(Debug, Error)]
 pub enum PluginError {
     #[error(transparent)]
@@ -340,63 +368,85 @@ pub fn load_parallel(
 ) -> Vec<Result<PluginHandle, PluginError>> {
     let workers = workers.max(1);
     let mut output = Vec::with_capacity(inputs.len());
+    let startup_gate = process_startup_gate();
     for batch in inputs.chunks(workers) {
         let started: Vec<_> = batch
             .iter()
             .map(|(path, settings)| {
+                let Some(permit) = acquire_startup_permit(&startup_gate) else {
+                    return Err(PluginError::Declaration {
+                        package: "<startup>".into(),
+                        message: format!(
+                            "refusing startup: {MAX_OUTSTANDING_STARTUPS} previous plugin startup workers remain blocked"
+                        ),
+                    });
+                };
                 let path = path.clone();
                 let settings = settings.clone();
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
                 let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
                 let event_result: EventResult = std::sync::Arc::default();
                 let worker_result = event_result.clone();
-                let worker = std::thread::spawn(move || match load(&path, settings.as_ref()) {
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                    }
-                    Ok(mut runtime) => {
-                        if ready_tx
-                            .send(Ok((runtime.manifest.clone(), runtime.items.clone())))
-                            .is_err()
-                        {
-                            return;
+                let worker = std::thread::spawn(move || {
+                    let loaded = load(&path, settings.as_ref());
+                    // The gate bounds abandoned startup calls, not healthy plugin
+                    // workers which have completed initialization.
+                    drop(permit);
+                    match loaded {
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
                         }
-                        while let Ok(command) = command_rx.recv() {
-                            match command {
-                                Command::Event(event) => {
-                                    let result = runtime.event(&event).map_err(|e| e.to_string());
-                                    let failed = result.is_err();
-                                    if let Ok(mut slot) = worker_result.lock() {
-                                        let previous = slot.take();
-                                        *slot = Some(match (previous, result) {
-                                            (Some(Ok(previous)), Ok(next)) => {
-                                                Ok(merge_updates(previous, next))
-                                            }
-                                            (Some(Err(error)), _) => Err(error),
-                                            (_, Err(error)) => Err(error),
-                                            (None, Ok(updates)) => Ok(updates),
-                                        });
+                        Ok(mut runtime) => {
+                            if ready_tx
+                                .send(Ok((runtime.manifest.clone(), runtime.items.clone())))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            while let Ok(command) = command_rx.recv() {
+                                match command {
+                                    Command::Event(event) => {
+                                        let result = runtime.event(&event).map_err(|e| e.to_string());
+                                        let failed = result.is_err();
+                                        if let Ok(mut slot) = worker_result.lock() {
+                                            let previous = slot.take();
+                                            *slot = Some(match (previous, result) {
+                                                (Some(Ok(previous)), Ok(next)) => {
+                                                    Ok(merge_updates(previous, next))
+                                                }
+                                                (Some(Err(error)), _) => Err(error),
+                                                (_, Err(error)) => Err(error),
+                                                (None, Ok(updates)) => Ok(updates),
+                                            });
+                                        }
+                                        if failed {
+                                            break;
+                                        }
                                     }
-                                    if failed {
+                                    Command::Shutdown(reply) => {
+                                        let result = runtime.shutdown().map_err(|e| e.to_string());
+                                        if let Some(reply) = reply {
+                                            let _ = reply.send(result);
+                                        }
                                         break;
                                     }
-                                }
-                                Command::Shutdown(reply) => {
-                                    let result = runtime.shutdown().map_err(|e| e.to_string());
-                                    if let Some(reply) = reply {
-                                        let _ = reply.send(result);
-                                    }
-                                    break;
                                 }
                             }
                         }
                     }
                 });
-                (ready_rx, command_tx, event_result, worker)
+                Ok((ready_rx, command_tx, event_result, worker))
             })
             .collect();
         let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        for (ready, commands, event_result, worker) in started {
+        for started in started {
+            let (ready, commands, event_result, worker) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    output.push(Err(error));
+                    continue;
+                }
+            };
             match ready
                 .recv_timeout(startup_deadline.saturating_duration_since(std::time::Instant::now()))
             {
@@ -439,6 +489,19 @@ pub fn load_parallel(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn outstanding_startup_gate_caps_abandoned_workers_and_releases_completed_slots() {
+        let gate = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let permits: Vec<_> = (0..MAX_OUTSTANDING_STARTUPS)
+            .map(|_| acquire_startup_permit(&gate).expect("available startup permit"))
+            .collect();
+        assert!(acquire_startup_permit(&gate).is_none());
+        drop(permits);
+        assert_eq!(gate.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(acquire_startup_permit(&gate).is_some());
+    }
+
     fn package(lua: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(

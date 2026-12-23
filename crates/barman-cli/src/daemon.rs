@@ -1,0 +1,592 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+        prelude::AsRawFd,
+    },
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, RwLock},
+    time::Duration,
+};
+
+pub const LAUNCH_AGENT_LABEL: &str = "com.barman.agent";
+const PROTOCOL_VERSION: u32 = 1;
+const MAX_FRAME: usize = 4096;
+const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CLIENT_WORKERS: usize = 16;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: u32,
+    command: String,
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct Response {
+    ok: bool,
+    message: String,
+    data: Option<serde_json::Value>,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub pid: u32,
+    pub state: String,
+    pub config: String,
+    pub plugins: Vec<(String, String)>,
+}
+pub enum Command {
+    Reload(mpsc::Sender<Result<(), String>>),
+    Stop(mpsc::Sender<Result<(), String>>),
+}
+
+pub struct HostRuntime {
+    pub commands: Option<mpsc::Receiver<Command>>,
+    pub snapshot: Arc<RwLock<Snapshot>>,
+    _lock: File,
+    socket_path: PathBuf,
+    stop_server: mpsc::Sender<()>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        let _ = self.stop_server.send(());
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+        if let Ok(meta) = fs::symlink_metadata(&self.socket_path) {
+            if meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() } {
+                let _ = fs::remove_file(&self.socket_path);
+            }
+        }
+    }
+}
+
+impl HostRuntime {
+    pub fn acquire() -> Result<Self, String> {
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        Self::acquire_at(&PathBuf::from(home).join(".config/barman/run"))
+    }
+
+    fn acquire_at(dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("create runtime directory: {e}"))?;
+        let dir_meta =
+            fs::symlink_metadata(dir).map_err(|e| format!("inspect runtime directory: {e}"))?;
+        if !dir_meta.is_dir() || dir_meta.uid() != unsafe { libc::geteuid() } {
+            return Err("runtime directory must be a user-owned directory".into());
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("secure runtime directory: {e}"))?;
+        let socket_path = dir.join("barman.sock");
+        let lock_path = dir.join("barman.lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|e| format!("open host lock: {e}"))?;
+        let lock_meta = lock
+            .metadata()
+            .map_err(|e| format!("inspect host lock: {e}"))?;
+        if !lock_meta.is_file() || lock_meta.uid() != unsafe { libc::geteuid() } {
+            return Err("refusing unsafe host lock file".into());
+        }
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("secure host lock: {e}"))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("Barman is already running".into());
+        }
+        // Stale endpoint cleanup is permitted only while holding the exclusive lock,
+        // and only for a socket owned by this user.
+        if let Ok(meta) = fs::symlink_metadata(&socket_path) {
+            if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+                return Err(
+                    "refusing to remove a non-socket or foreign-owned runtime endpoint".into(),
+                );
+            }
+            fs::remove_file(&socket_path).map_err(|e| format!("remove stale socket: {e}"))?;
+        }
+        let listener =
+            UnixListener::bind(&socket_path).map_err(|e| format!("bind host socket: {e}"))?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("secure host socket: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("configure host socket: {e}"))?;
+        let (command_tx, commands) = mpsc::channel();
+        let (stop_server, stop_rx) = mpsc::channel();
+        let snapshot = Arc::new(RwLock::new(Snapshot {
+            pid: std::process::id(),
+            ..Snapshot::default()
+        }));
+        let server_snapshot = Arc::clone(&snapshot);
+        let uid = unsafe { libc::geteuid() };
+        let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = std::thread::Builder::new()
+            .name("barman-ipc".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                loop {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if !acquire_client_slot(&active_clients) {
+                                // Dropping an over-capacity stream is preferable to making
+                                // the accept loop wait behind a slow or pending client.
+                                drop(stream);
+                                continue;
+                            }
+                            let active = Arc::clone(&active_clients);
+                            let worker_active = Arc::clone(&active_clients);
+                            let commands = command_tx.clone();
+                            let snapshot = Arc::clone(&server_snapshot);
+                            if std::thread::Builder::new()
+                                .name("barman-ipc-client".into())
+                                .spawn(move || {
+                                    serve_client(stream, uid, &commands, &snapshot);
+                                    worker_active.fetch_sub(1, Ordering::AcqRel);
+                                })
+                                .is_err()
+                            {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("start IPC listener: {e}"))?;
+        Ok(Self {
+            commands: Some(commands),
+            snapshot,
+            _lock: lock,
+            socket_path,
+            stop_server,
+            server: Some(server),
+        })
+    }
+}
+
+fn acquire_client_slot(active: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut count = active.load(Ordering::Acquire);
+    loop {
+        if count >= MAX_CLIENT_WORKERS {
+            return false;
+        }
+        match active.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => count = actual,
+        }
+    }
+}
+
+fn serve_client(
+    mut stream: UnixStream,
+    uid: u32,
+    commands: &mpsc::Sender<Command>,
+    snapshot: &Arc<RwLock<Snapshot>>,
+) {
+    let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
+    if peer_uid(&stream) != Some(uid) {
+        let _ = write_response(
+            &mut stream,
+            Response {
+                ok: false,
+                message: "peer user does not match host user".into(),
+                data: None,
+            },
+        );
+        return;
+    }
+    let request = match read_request(&mut stream) {
+        Ok(r) if r.version == PROTOCOL_VERSION => r,
+        Ok(_) => {
+            let _ = write_response(
+                &mut stream,
+                Response {
+                    ok: false,
+                    message: "unsupported protocol version".into(),
+                    data: None,
+                },
+            );
+            return;
+        }
+        Err(e) => {
+            let _ = write_response(
+                &mut stream,
+                Response {
+                    ok: false,
+                    message: e,
+                    data: None,
+                },
+            );
+            return;
+        }
+    };
+    match request.command.as_str() {
+        "status" => {
+            let data = snapshot
+                .read()
+                .ok()
+                .and_then(|s| serde_json::to_value(&*s).ok());
+            let _ = write_response(
+                &mut stream,
+                Response {
+                    ok: true,
+                    message: "host status".into(),
+                    data,
+                },
+            );
+        }
+        "plugins" => {
+            let data = snapshot
+                .read()
+                .ok()
+                .and_then(|s| serde_json::to_value(&s.plugins).ok());
+            let _ = write_response(
+                &mut stream,
+                Response {
+                    ok: true,
+                    message: "loaded plugins".into(),
+                    data,
+                },
+            );
+        }
+        "reload" | "stop" => {
+            let (tx, rx) = mpsc::channel();
+            let command = if request.command == "reload" {
+                Command::Reload(tx)
+            } else {
+                Command::Stop(tx)
+            };
+            if commands.send(command).is_err() {
+                let _ = write_response(
+                    &mut stream,
+                    Response {
+                        ok: false,
+                        message: "host is shutting down".into(),
+                        data: None,
+                    },
+                );
+                return;
+            }
+            match rx.recv_timeout(CLIENT_TIMEOUT) {
+                Ok(Ok(())) => {
+                    let _ = write_response(
+                        &mut stream,
+                        Response {
+                            ok: true,
+                            message: format!("{} completed", request.command),
+                            data: None,
+                        },
+                    );
+                }
+                Ok(Err(e)) => {
+                    let _ = write_response(
+                        &mut stream,
+                        Response {
+                            ok: false,
+                            message: e,
+                            data: None,
+                        },
+                    );
+                }
+                Err(_) => {
+                    let _ = write_response(
+                        &mut stream,
+                        Response {
+                            ok: false,
+                            message: "host did not complete request before timeout".into(),
+                            data: None,
+                        },
+                    );
+                }
+            }
+        }
+        _ => {
+            let _ = write_response(
+                &mut stream,
+                Response {
+                    ok: false,
+                    message: "unknown command".into(),
+                    data: None,
+                },
+            );
+        }
+    }
+}
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // macOS getpeereid authenticates the connecting local user's effective UID.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(uid)
+}
+fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
+    let mut prefix = [0; 4];
+    stream
+        .read_exact(&mut prefix)
+        .map_err(|e| format!("read frame length: {e}"))?;
+    let len = u32::from_be_bytes(prefix) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err("request frame length is outside 1..=4096 bytes".into());
+    }
+    let mut body = vec![0; len];
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| format!("read request frame: {e}"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("invalid request JSON: {e}"))
+}
+fn write_response(stream: &mut UnixStream, response: Response) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(&response)
+        .unwrap_or_else(|_| b"{\"ok\":false,\"message\":\"serialization failure\"}".to_vec());
+    if bytes.len() > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "response exceeds 4096-byte frame limit",
+        ));
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&bytes)
+}
+pub fn request(command: &str) -> Result<serde_json::Value, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    request_at(
+        &PathBuf::from(home).join(".config/barman/run/barman.sock"),
+        command,
+    )
+}
+fn request_at(path: &Path, command: &str) -> Result<serde_json::Value, String> {
+    let mut stream =
+        UnixStream::connect(path).map_err(|e| format!("cannot connect to Barman: {e}"))?;
+    stream
+        .set_read_timeout(Some(CLIENT_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(CLIENT_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec(&Request {
+        version: PROTOCOL_VERSION,
+        command: command.into(),
+    })
+    .map_err(|e| e.to_string())?;
+    stream
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .and_then(|_| stream.write_all(&body))
+        .map_err(|e| format!("send request: {e}"))?;
+    let mut prefix = [0; 4];
+    stream
+        .read_exact(&mut prefix)
+        .map_err(|e| format!("read response length: {e}"))?;
+    let len = u32::from_be_bytes(prefix) as usize;
+    if len > MAX_FRAME {
+        return Err("response frame exceeded size limit".into());
+    }
+    let mut bytes = vec![0; len];
+    stream
+        .read_exact(&mut bytes)
+        .map_err(|e| format!("read response: {e}"))?;
+    let response: Response =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid response: {e}"))?;
+    if !response.ok {
+        return Err(response.message);
+    }
+    Ok(response
+        .data
+        .unwrap_or(serde_json::Value::String(response.message)))
+}
+
+pub fn launch_agent_plist(
+    executable: &Path,
+    config: &Path,
+    log_dir: &Path,
+) -> Result<String, String> {
+    let executable = executable
+        .canonicalize()
+        .map_err(|e| format!("resolve executable: {e}"))?;
+    let config = config
+        .canonicalize()
+        .map_err(|e| format!("resolve config: {e}"))?;
+    if !executable.is_absolute() || !config.is_absolute() {
+        return Err("launch agent paths must be absolute".into());
+    }
+    let label = LAUNCH_AGENT_LABEL;
+    Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>run</string><string>--config</string><string>{}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n<key>StandardOutPath</key><string>{}/barman.log</string>\n<key>StandardErrorPath</key><string>{}/barman.log</string>\n</dict></plist>\n", xml_escape(&executable.to_string_lossy()), xml_escape(&config.to_string_lossy()), xml_escape(&log_dir.to_string_lossy()), xml_escape(&log_dir.to_string_lossy())))
+}
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn request_frames_reject_oversized_and_unknown_fields() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        writer
+            .write_all(&((MAX_FRAME as u32 + 1).to_be_bytes()))
+            .unwrap();
+        assert!(read_request(&mut reader).unwrap_err().contains("outside"));
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let body = br#"{"version":1,"command":"status","extra":1}"#;
+        writer
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        writer.write_all(body).unwrap();
+        assert!(read_request(&mut reader)
+            .unwrap_err()
+            .contains("invalid request JSON"));
+    }
+
+    #[test]
+    fn isolated_host_authenticates_and_routes_status_reload_stop_and_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "barman-test-{}-{}",
+            unsafe { libc::geteuid() },
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let runtime = HostRuntime::acquire_at(&dir).unwrap();
+        let duplicate = match HostRuntime::acquire_at(&dir) {
+            Ok(host) => {
+                drop(host);
+                panic!("duplicate host acquired lock");
+            }
+            Err(error) => error,
+        };
+        assert!(duplicate.contains("already running"));
+        runtime.snapshot.write().unwrap().state = "running".into();
+        runtime.snapshot.write().unwrap().plugins = vec![("clock".into(), "running".into())];
+        let socket = dir.join("barman.sock");
+        assert_eq!(
+            fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(request_at(&socket, "status").unwrap()["state"], "running");
+        assert_eq!(request_at(&socket, "plugins").unwrap()[0][0], "clock");
+
+        let (commands, response) = (runtime.commands.as_ref().unwrap(), "reload");
+        let (result_tx, result_rx) = mpsc::channel();
+        let socket_for_reload = socket.clone();
+        let client =
+            std::thread::spawn(move || result_tx.send(request_at(&socket_for_reload, response)));
+        match commands.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Command::Reload(reply) => {
+                let _ = reply.send(Err("candidate invalid".into()));
+            }
+            Command::Stop(_) => panic!("expected reload"),
+        }
+        assert!(client.join().unwrap().is_ok());
+        assert!(result_rx
+            .recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("candidate invalid"));
+        // A rejected reload does not mutate the active status snapshot.
+        assert_eq!(request_at(&socket, "status").unwrap()["state"], "running");
+
+        let socket_for_success = socket.clone();
+        let client = std::thread::spawn(move || request_at(&socket_for_success, "reload"));
+        match commands.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Command::Reload(reply) => {
+                let _ = reply.send(Ok(()));
+            }
+            Command::Stop(_) => panic!("expected successful reload"),
+        }
+        assert!(client.join().unwrap().is_ok());
+
+        let socket_for_stop = socket.clone();
+        let client = std::thread::spawn(move || request_at(&socket_for_stop, "stop"));
+        match commands.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Command::Stop(reply) => {
+                let _ = reply.send(Ok(()));
+            }
+            Command::Reload(_) => panic!("expected stop"),
+        }
+        assert_eq!(
+            client.join().unwrap().unwrap(),
+            serde_json::Value::String("stop completed".into())
+        );
+        drop(runtime);
+        assert!(!socket.exists());
+        let restarted = HostRuntime::acquire_at(&dir).unwrap();
+        drop(restarted);
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn pending_reload_does_not_block_accepting_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "barman-pending-stop-{}-{}",
+            unsafe { libc::geteuid() },
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let runtime = HostRuntime::acquire_at(&dir).unwrap();
+        let socket = dir.join("barman.sock");
+        let reload_socket = socket.clone();
+        let reload_client = std::thread::spawn(move || request_at(&reload_socket, "reload"));
+        let reload_reply = match runtime
+            .commands
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+        {
+            Command::Reload(reply) => reply,
+            Command::Stop(_) => panic!("expected pending reload"),
+        };
+
+        let stop_socket = socket.clone();
+        let stop_client = std::thread::spawn(move || request_at(&stop_socket, "stop"));
+        let stop_reply = match runtime
+            .commands
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop must be accepted while reload reply is pending")
+        {
+            Command::Stop(reply) => reply,
+            Command::Reload(_) => panic!("expected stop after pending reload"),
+        };
+        stop_reply.send(Ok(())).unwrap();
+        assert!(stop_client.join().unwrap().is_ok());
+        reload_reply
+            .send(Err("test reload rejected".into()))
+            .unwrap();
+        assert!(reload_client
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .contains("test reload rejected"));
+        drop(runtime);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn launch_agent_escapes_paths_and_does_not_keepalive() {
+        let dir = std::env::temp_dir().join(format!("barman plist & {}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let config = executable.clone();
+        let plist = launch_agent_plist(&executable, &config, &dir).unwrap();
+        assert!(plist.contains("<key>KeepAlive</key><false/>"));
+        assert!(plist.contains("ProgramArguments"));
+        assert!(plist.contains("barman plist &amp; "));
+        let _ = fs::remove_dir_all(dir);
+    }
+}

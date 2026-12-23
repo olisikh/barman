@@ -1,6 +1,61 @@
 #![allow(deprecated, unexpected_cfgs)] // cocoa 0.27 remains usable; its replacement is a larger API migration.
 
+use super::daemon::{Command, HostRuntime, Snapshot};
 use barman_core::{BarConfig, Item};
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc, RwLock},
+};
+
+pub struct Session {
+    pub bar: BarConfig,
+    pub groups: [Vec<(String, Item)>; 3],
+    pub plugins: Vec<barman_plugin::PluginHandle>,
+    pub explicit_layout: bool,
+}
+
+type CandidateLoader = Arc<dyn Fn(&std::path::Path) -> Result<Session, String> + Send + Sync>;
+type ReloadResult = (
+    mpsc::Receiver<Result<Session, String>>,
+    Option<mpsc::Sender<Result<(), String>>>,
+    std::time::Instant,
+);
+const RELOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+
+type ReloadWorkerGate = Arc<std::sync::atomic::AtomicBool>;
+struct ReloadWorkerPermit(ReloadWorkerGate);
+impl Drop for ReloadWorkerPermit {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+fn acquire_reload_worker(gate: &ReloadWorkerGate) -> Option<ReloadWorkerPermit> {
+    gate.compare_exchange(
+        false,
+        true,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    )
+    .ok()
+    .map(|_| ReloadWorkerPermit(Arc::clone(gate)))
+}
+fn reload_deadline_expired(started: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(started) >= RELOAD_DEADLINE
+}
+
+fn retire_timed_out_reload(reload_result: &mut Option<ReloadResult>) {
+    if let Some((receiver, reply, _)) = reload_result.take() {
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(
+                "reload exceeded the 45-second host deadline; active configuration unchanged"
+                    .into(),
+            ));
+        }
+        // Dropping the receiver makes any eventual worker result unobservable.
+        drop(receiver);
+    }
+}
+
 use cocoa::{
     appkit::{
         NSApp, NSApplication, NSApplicationActivationPolicyAccessory, NSBackingStoreBuffered,
@@ -34,12 +89,27 @@ impl Drop for PoolGuard {
 
 /// Run AppKit on the main thread while Lua callbacks remain on dedicated workers.
 /// The event loop polls bounded plugin result slots and never waits for Lua.
-pub fn run(
-    bar: &BarConfig,
-    groups: [Vec<(String, Item)>; 3],
-    plugins: Vec<barman_plugin::PluginHandle>,
-    explicit_layout: bool,
+pub fn run_host(
+    session: Session,
+    mut runtime: HostRuntime,
+    config_path: PathBuf,
+    loader: CandidateLoader,
 ) -> Result<(), String> {
+    let Session {
+        mut bar,
+        mut groups,
+        mut plugins,
+        mut explicit_layout,
+    } = session;
+    let commands = runtime
+        .commands
+        .take()
+        .expect("host runtime command receiver");
+    let snapshot = Arc::clone(&runtime.snapshot);
+    let mut reload_result: Option<ReloadResult> = None;
+    let reload_worker_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut failed = std::collections::HashSet::<String>::new();
+    update_snapshot(&snapshot, &config_path, &plugins, "running", &failed);
     unsafe {
         let _pool = PoolGuard(NSAutoreleasePool::new(nil));
         let app = NSApp();
@@ -49,7 +119,7 @@ pub fn run(
             return Err("AppKit did not report a primary screen".into());
         }
         let screen_frame = NSScreen::frame(screen);
-        let height = f64::from(bar.height);
+        let mut height = f64::from(bar.height);
         let window_rect = NSRect::new(
             NSPoint::new(
                 screen_frame.origin.x,
@@ -90,7 +160,7 @@ pub fn run(
                     .map(move |item| (item.qualified_id(&plugin.manifest.id), item.clone()))
             })
             .collect();
-        let item_order: Vec<String> = plugins
+        let mut item_order: Vec<String> = plugins
             .iter()
             .flat_map(|plugin| {
                 plugin
@@ -104,12 +174,11 @@ pub fn run(
         if !explicit_layout {
             group_ids = groups_from_items(&items, &item_order);
         }
-        let mut failed = std::collections::HashSet::<String>::new();
         draw_items(
             window.contentView(),
             screen_frame.size.width,
             height,
-            bar,
+            &bar,
             &items,
             &group_ids,
         );
@@ -121,6 +190,135 @@ pub fn run(
         let _mode_owner = RetainedObject(mode);
         loop {
             let _iteration_pool = PoolGuard(NSAutoreleasePool::new(nil));
+            match commands.try_recv() {
+                Ok(Command::Stop(reply)) => {
+                    let _ = reply.send(Ok(()));
+                    break;
+                }
+                Ok(Command::Reload(reply)) => {
+                    if reload_result.is_some() {
+                        let _ = reply.send(Err("a reload is already in progress".into()));
+                    } else if let Some(permit) = acquire_reload_worker(&reload_worker_gate) {
+                        let (tx, rx) = mpsc::channel();
+                        let path = config_path.clone();
+                        let load = Arc::clone(&loader);
+                        std::thread::Builder::new()
+                            .name("barman-reload".into())
+                            .spawn(move || {
+                                let _permit = permit;
+                                let _ = tx.send(load(&path));
+                            })
+                            .map_err(|e| format!("start reload worker: {e}"))?;
+                        reload_result = Some((rx, Some(reply), std::time::Instant::now()));
+                    } else {
+                        let _ = reply.send(Err(
+                            "reload unavailable: a previous timed-out candidate is still loading; active configuration unchanged".into(),
+                        ));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("IPC command channel closed".into())
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if reload_result.as_ref().is_some_and(|(_, _, started)| {
+                reload_deadline_expired(*started, std::time::Instant::now())
+            }) {
+                retire_timed_out_reload(&mut reload_result);
+            }
+            if let Some((rx, _, _)) = &reload_result {
+                match rx.try_recv() {
+                    Ok(candidate) => {
+                        let (_, reply, started) =
+                            reload_result.take().expect("reload result has owner");
+                        if let Some(reply) = reply {
+                            if reload_deadline_expired(started, std::time::Instant::now()) {
+                                drop(candidate);
+                                let _ = reply.send(Err(
+                                    "reload exceeded the 45-second host deadline; active configuration unchanged".into(),
+                                ));
+                                continue;
+                            }
+                            match candidate {
+                                Ok(candidate) => {
+                                    // Candidate is fully loaded and validated before the UI-thread swap.
+                                    bar = candidate.bar;
+                                    height = f64::from(bar.height);
+                                    groups = candidate.groups;
+                                    plugins = candidate.plugins;
+                                    explicit_layout = candidate.explicit_layout;
+                                    item_order = plugins
+                                        .iter()
+                                        .flat_map(|p| {
+                                            p.items
+                                                .iter()
+                                                .map(move |item| item.qualified_id(&p.manifest.id))
+                                        })
+                                        .collect();
+                                    let frame = NSRect::new(
+                                        NSPoint::new(
+                                            screen_frame.origin.x,
+                                            screen_frame.origin.y + screen_frame.size.height
+                                                - height,
+                                        ),
+                                        NSSize::new(screen_frame.size.width, height),
+                                    );
+                                    window.setFrame_display_(frame, YES);
+                                    window.setOpaque_(if color_alpha(&bar.background) == 255 {
+                                        YES
+                                    } else {
+                                        NO
+                                    });
+                                    window.setBackgroundColor_(color(&bar.background));
+                                    items = plugins
+                                        .iter()
+                                        .flat_map(|p| {
+                                            p.items.iter().map(move |item| {
+                                                (item.qualified_id(&p.manifest.id), item.clone())
+                                            })
+                                        })
+                                        .collect();
+                                    group_ids = std::array::from_fn(|i| {
+                                        groups[i].iter().map(|(id, _)| id.clone()).collect()
+                                    });
+                                    failed.clear();
+                                    draw_items(
+                                        window.contentView(),
+                                        screen_frame.size.width,
+                                        height,
+                                        &bar,
+                                        &items,
+                                        &group_ids,
+                                    );
+                                    update_snapshot(
+                                        &snapshot,
+                                        &config_path,
+                                        &plugins,
+                                        "running",
+                                        &failed,
+                                    );
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(format!(
+                                        "reload rejected; active configuration unchanged: {error}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            // Retired reload receivers are dropped at timeout, so a late
+                            // candidate has no path back to the UI-thread commit point.
+                            drop(candidate);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if let Some((_, Some(reply), _)) = reload_result.take() {
+                            let _ = reply.send(Err("reload worker exited without a candidate; active configuration unchanged".into()));
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
             // Process at most one AppKit event, with a short deadline so plugin
             // completions and timer ticks are applied without a blocking callback.
             let date: id = msg_send![objc::class!(NSDate), dateWithTimeIntervalSinceNow: 0.02_f64];
@@ -153,6 +351,9 @@ pub fn run(
             let now = std::time::Instant::now();
             if now >= next_tick {
                 for plugin in &plugins {
+                    if failed.contains(&plugin.manifest.id) {
+                        continue;
+                    }
                     let _ = plugin.try_event("tick");
                 }
                 next_tick = now + std::time::Duration::from_secs(1);
@@ -193,6 +394,7 @@ pub fn run(
                 }
             }
             if changed {
+                update_snapshot(&snapshot, &config_path, &plugins, "running", &failed);
                 // Default placement follows item position/visibility. Explicit layout
                 // stays authoritative: updates affect appearance, not membership/order.
                 if !explicit_layout {
@@ -206,12 +408,37 @@ pub fn run(
                     window.contentView(),
                     screen_frame.size.width,
                     height,
-                    bar,
+                    &bar,
                     &items,
                     &group_ids,
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn update_snapshot(
+    snapshot: &Arc<RwLock<Snapshot>>,
+    config_path: &std::path::Path,
+    plugins: &[barman_plugin::PluginHandle],
+    state: &str,
+    failed: &std::collections::HashSet<String>,
+) {
+    if let Ok(mut value) = snapshot.write() {
+        value.state = state.into();
+        value.config = config_path.display().to_string();
+        value.plugins = plugins
+            .iter()
+            .map(|p| {
+                let status = if failed.contains(&p.manifest.id) {
+                    "failed"
+                } else {
+                    "running"
+                };
+                (p.manifest.id.clone(), status.to_string())
+            })
+            .collect();
     }
 }
 
@@ -536,6 +763,62 @@ mod tests {
         assert_eq!(hit_test_item(1000.0, 8.0, &items, &groups, 900.0), None);
         items.get_mut("pulse.count").unwrap().visible = false;
         assert_eq!(hit_test_item(1000.0, 8.0, &items, &groups, 20.0), None);
+    }
+
+    #[test]
+    fn timed_out_reload_is_retired_and_late_result_cannot_block_new_reload() {
+        let (old_tx, old_rx) = mpsc::channel();
+        let (old_reply_tx, old_reply_rx) = mpsc::channel();
+        let mut current = Some((old_rx, Some(old_reply_tx), std::time::Instant::now()));
+        let (release_old_tx, release_old_rx) = mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let permit = acquire_reload_worker(&gate).expect("first loader acquires the gate");
+        let old_worker = std::thread::spawn(move || {
+            let _permit = permit;
+            release_old_rx.recv().unwrap();
+            let _ = old_tx.send(Err("late old result".into()));
+        });
+
+        retire_timed_out_reload(&mut current);
+        assert!(
+            current.is_none(),
+            "timed-out result slot is retired immediately"
+        );
+        assert!(old_reply_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap()
+            .unwrap_err()
+            .contains("45-second host deadline"));
+
+        for _ in 0..8 {
+            assert!(
+                acquire_reload_worker(&gate).is_none(),
+                "retries must not create loaders while abandoned worker is stuck"
+            );
+        }
+        release_old_tx.send(()).unwrap();
+        old_worker.join().unwrap();
+        assert!(
+            current.is_none(),
+            "late result must not restore retired reload"
+        );
+        let new_permit = acquire_reload_worker(&gate)
+            .expect("a completed abandoned worker releases the loader gate");
+        drop(new_permit);
+    }
+
+    #[test]
+    fn reload_deadline_is_expired_at_exact_boundary() {
+        let started = std::time::Instant::now();
+        assert!(!reload_deadline_expired(
+            started,
+            started + RELOAD_DEADLINE - std::time::Duration::from_nanos(1)
+        ));
+        assert!(reload_deadline_expired(started, started + RELOAD_DEADLINE));
+        assert!(reload_deadline_expired(
+            started,
+            started + RELOAD_DEADLINE + std::time::Duration::from_nanos(1)
+        ));
     }
 
     #[test]

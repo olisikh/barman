@@ -6,14 +6,7 @@ Barman is a Rust macOS status bar built around trusted Lua item packages. It loa
 
 ```toml
 # ~/.config/barman/config.toml
-packages = ["~/Develop/barman/examples/plugins/clock"]
-
-[plugins.clock]
-format = "%H:%M"
-
-# Optional. Without it, visible package items appear in package and declaration order.
-[layout]
-right = ["clock.time"]
+packages = ["~/Develop/barman/examples/plugins/pulse"]
 ```
 
 ```sh
@@ -37,7 +30,7 @@ barman server install --config ~/.config/barman/config.toml
 
 `server start` works without an installed LaunchAgent by starting a detached per-user host for this session; it does not enable login startup. After `server install`, `server start` loads the LaunchAgent in the current `gui/UID` domain; `server stop` unloads it, and `server restart` stops then starts it. `server run` is the foreground host. The generated plist uses `RunAtLoad` and `KeepAlive=false`. See [server operations](docs/configuration.md#server-and-host-operations).
 
-GitHub packages can be declared as `git:github.com/OWNER/REPOSITORY` in `packages`. Reload installs new declarations and pins their revisions for offline startup. To manage packages and widget placement through the CLI, see [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
+GitHub packages can be declared as `git:github.com/OWNER/REPOSITORY` in `packages`. Reload installs new declarations and pins their revisions for offline startup; private repositories use the authenticated GitHub CLI credential helper. To manage packages and widget placement through the CLI, see [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
 
 ## Docs
 

@@ -36,4 +36,28 @@ Defaults are 26 points high, 8 points of horizontal padding, `#1e1e1e` backgroun
 
 If `[layout]` is absent, visible items are grouped by each item's declared `position` in left/center/right order; within each group, package list order and item declaration order are retained. The headless inspect result is a flattened list in that order. If `[layout]` exists, only listed items are shown, in left/center/right array order. Unknown or repeated references are errors. Empty group arrays are allowed.
 
-Run `barman check` to load and validate packages, `barman inspect [--json]` to show resolved declarations, or `barman run` to open the native macOS bar. The `run` command uses the same package loading and partial-failure path as inspection, reports failures to stderr, suppresses failed package items and continues with healthy packages. Plugin handles are retained while the AppKit event loop runs. A package that does not finish startup within two seconds is reported and suppressed; its thread is detached, not terminated. This does not safely contain a plugin blocked in a native call. Non-macOS `run` is explicitly unsupported. If package loading fails, inspect retains per-path failures, prints layout diagnostics in both output formats, and exits nonzero after printing its report. Items belonging to a package with a known failed manifest/runtime are suppressed from the resolved layout; healthy packages remain. If a manifest is unavailable, an unresolved layout reference may belong to that package, so inspection reports uncertainty rather than inventing an unknown item ID. Check combines package and layout failures into its error output. Both commands execute Lua package code, so use only trusted local packages. Git sources are intentionally unsupported in this milestone.
+Run `barman check` to validate packages, `barman inspect [--json]` to show resolved declarations, or `barman run` / `barman server run` to open the native macOS bar. `run` claims the user's host lock before executing Lua, reports startup package errors to stderr, suppresses failed packages and continues with healthy ones. Foreground run is macOS-only. A package that misses the two-second startup result deadline is suppressed but its worker is detached, not terminated.
+
+## Server and host operations
+
+`barman server` manages the per-user server lifecycle separately from its host IPC commands:
+
+```sh
+barman server status
+barman server plugins
+barman server reload
+barman server start [--config PATH]
+barman server restart
+barman server stop
+barman server install [--config PATH] [--plist PATH]
+```
+
+`server start` **does not require installation**. If no LaunchAgent plist exists, it starts a detached foreground-host child for the current session, using the default config or `--config`; this is not enabled at login. If a plist exists, `start` bootstraps it into the current `gui/UID` domain. If a direct host is already running while an installed plist is unloaded, `start` refuses to create a duplicate and suggests `server restart` to hand over to launchd. `server install` writes the plist only; `server start` loads it. `server restart` unloads/reloads the LaunchAgent when installed, or restarts the direct host otherwise. `server stop` unloads a loaded LaunchAgent (preventing KeepAlive respawn) and waits within a bounded deadline for launchd to report it unloaded and the runtime lock to release, or sends stop over IPC to a directly started host. The next start removes a stale same-user socket left by an abrupt launchd stop. `server run` is the foreground form.
+
+`server status` reports LaunchAgent installed/loaded/running state separately from whether the Barman host answers IPC. Launchctl errors other than the normal not-loaded result are returned to the caller. Commands execute `/bin/launchctl` with argument arrays, not through a shell.
+
+`server plugins` reports each active plugin's current `running`/`failed` state; `server reload` reads the same config path used to start the host. Candidate loading runs off AppKit and is all-or-nothing: any package or layout error leaves the active window, config and plugin set untouched. On success, AppKit swaps state and drops old handles nonblocking. Dropping handles does not kill a callback blocked in native code. Reload has a 45-second deadline; a late candidate is discarded. The runtime endpoint is `~/.config/barman/run/barman.sock` in a mode-0700 directory, and the socket is mode 0600. The host uses a persistent flock, version-1 JSON length-prefixed frames capped at 4096 bytes, macOS `getpeereid` UID verification, and bounded I/O deadlines.
+
+The LaunchAgent path is `~/Library/LaunchAgents/com.barman.agent.plist` by default (or an explicit `--plist`). Existing parent permissions are left untouched; missing directories are created individually with private permissions. Plists are staged mode 0600, synced and atomically renamed. Symlink/non-user targets are rejected and failures before rename preserve the old file. The plist launches `barman run --config ABSOLUTE_PATH`, sets `RunAtLoad=true` and `KeepAlive=false`, and sends stdout/stderr to `~/Library/Logs/Barman/barman.log`. The plist was installed, exercised through the `server` commands, and confirmed by a real logout/login: Barman started automatically and remained functional.
+
+Package code executes with the user's privileges during `check`, `inspect`, `run`, and reload. Trust every configured package. Git sources are still unsupported.

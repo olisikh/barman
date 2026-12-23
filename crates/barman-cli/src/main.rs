@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod bar;
+mod daemon;
+mod server;
 
 use barman_core::{load_config, resolve_path, validate_layout, Config, Error, Item, Manifest};
 use barman_plugin::{load_parallel, PluginHandle};
@@ -7,8 +9,10 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     env,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process,
+    sync::Arc,
 };
 
 #[derive(Serialize)]
@@ -30,6 +34,246 @@ struct Inspection {
     runtimes: Vec<PluginHandle>,
 }
 
+#[cfg(target_os = "macos")]
+fn make_session(
+    config: Config,
+    groups: [Vec<(String, Item)>; 3],
+    plugins: Vec<PluginHandle>,
+) -> bar::Session {
+    bar::Session {
+        bar: config.bar,
+        groups,
+        plugins,
+        explicit_layout: config.layout.is_some(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn load_candidate(path: &Path) -> Result<bar::Session, String> {
+    let config = load_config(path).map_err(|e| e.to_string())?;
+    barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
+    if config.packages.is_empty() {
+        return Err(Error::EmptyPackages.to_string());
+    }
+    let Inspection { report, runtimes } = inspect_config(&config, path);
+    let errors = report_errors(&report);
+    if !errors.is_empty() {
+        for mut runtime in runtimes {
+            let _ = runtime.shutdown();
+        }
+        return Err(errors.join("; "));
+    }
+    let groups = render_groups(&config, &report);
+    Ok(make_session(config, groups, runtimes))
+}
+
+fn install_launch_agent(args: &[String]) -> Result<(), String> {
+    let mut config = None;
+    let mut plist_path = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                config = Some(PathBuf::from(
+                    args.get(i).ok_or("--config requires a path")?,
+                ));
+            }
+            "--plist" => {
+                i += 1;
+                plist_path = Some(PathBuf::from(args.get(i).ok_or("--plist requires a path")?));
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+        i += 1;
+    }
+    let home = env::var_os("HOME").ok_or("HOME is not set")?;
+    let config = config.unwrap_or(default_config()?);
+    let executable = env::current_exe().map_err(|e| format!("resolve barman executable: {e}"))?;
+    let logs = PathBuf::from(&home).join("Library/Logs/Barman");
+    ensure_owned_directory(&logs)?;
+    let plist = daemon::launch_agent_plist(&executable, &config, &logs)?;
+    let destination = plist_path
+        .unwrap_or_else(|| PathBuf::from(home).join("Library/LaunchAgents/com.barman.agent.plist"));
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = prepare_launch_agent_parent(parent)?;
+    let filename = destination
+        .file_name()
+        .ok_or("launch agent destination has no file name")?;
+    let destination = parent.join(filename);
+    write_launch_agent(&destination, plist.as_bytes())?;
+    println!(
+        "wrote {}. Use `barman server start` to load the LaunchAgent.",
+        destination.display()
+    );
+    Ok(())
+}
+
+fn ensure_owned_directory(path: &Path) -> Result<PathBuf, String> {
+    let path = if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(format!("refusing unsafe directory {}", path.display()));
+        }
+        path.to_path_buf()
+    } else {
+        create_missing_directory_path(path)?
+    };
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("inspect directory {}: {e}", path.display()))?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("refusing unsafe directory {}", path.display()));
+    }
+    Ok(path)
+}
+
+fn prepare_launch_agent_parent(path: &Path) -> Result<PathBuf, String> {
+    let resolved = if path.exists() {
+        path.canonicalize()
+            .map_err(|e| format!("resolve launch agent parent {}: {e}", path.display()))?
+    } else {
+        create_missing_directory_path(path)?
+    };
+    let meta = std::fs::symlink_metadata(&resolved)
+        .map_err(|e| format!("inspect launch agent parent {}: {e}", resolved.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "launch agent parent is not a directory: {}",
+            resolved.display()
+        ));
+    }
+    let mode = meta.permissions().mode();
+    let user_owned = meta.uid() == unsafe { libc::geteuid() };
+    let sticky_shared_tmp = meta.uid() == 0 && mode & 0o1000 != 0 && mode & 0o002 != 0;
+    if !(user_owned && (mode & 0o022 == 0 || mode & 0o1000 != 0)) && !sticky_shared_tmp {
+        return Err(format!(
+            "launch agent parent is not a safe user-owned or sticky temporary directory: {}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn create_missing_directory_path(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() {
+        return path
+            .canonicalize()
+            .map_err(|e| format!("resolve directory {}: {e}", path.display()));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let safe_parent = create_missing_directory_path(parent)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("directory path has no name: {}", path.display()))?;
+    let child = safe_parent.join(name);
+    match std::fs::DirBuilder::new().mode(0o700).create(&child) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("create directory {}: {error}", child.display())),
+    }
+    let meta = std::fs::symlink_metadata(&child)
+        .map_err(|e| format!("inspect directory {}: {e}", child.display()))?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("refusing unsafe directory {}", child.display()));
+    }
+    child
+        .canonicalize()
+        .map_err(|e| format!("resolve directory {}: {e}", child.display()))
+}
+
+struct StagedPlist {
+    path: PathBuf,
+    committed: bool,
+}
+impl Drop for StagedPlist {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_launch_agent(destination: &Path, contents: &[u8]) -> Result<(), String> {
+    write_launch_agent_before_replace(destination, contents, || Ok(()))
+}
+
+fn write_launch_agent_before_replace(
+    destination: &Path,
+    contents: &[u8],
+    before_replace: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    validate_plist_target(destination)?;
+    let parent = destination
+        .parent()
+        .ok_or("launch agent destination has no parent")?;
+    let name = destination
+        .file_name()
+        .ok_or("launch agent destination has no file name")?
+        .to_string_lossy();
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (temp_path, mut file) = (0..100)
+        .find_map(|_| {
+            let nonce = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = parent.join(format!(".{name}.barman.{}.{}.tmp", process::id(), nonce));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .transpose()
+        .map_err(|e| format!("create staged launch agent: {e}"))?
+        .ok_or("could not allocate unique staged launch-agent file")?;
+    let mut staged = StagedPlist {
+        path: temp_path,
+        committed: false,
+    };
+    std::io::Write::write_all(&mut file, contents)
+        .map_err(|e| format!("write staged launch agent: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("sync staged launch agent: {e}"))?;
+    drop(file);
+    before_replace()?;
+    validate_plist_target(destination)?;
+    std::fs::rename(&staged.path, destination).map_err(|e| {
+        format!(
+            "atomically replace launch agent {}: {e}",
+            destination.display()
+        )
+    })?;
+    staged.committed = true;
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+fn validate_plist_target(destination: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(destination) {
+        Ok(meta) if meta.is_file() && meta.uid() == unsafe { libc::geteuid() } => Ok(()),
+        Ok(_) => Err(format!(
+            "refusing to overwrite unsafe launch agent path {}",
+            destination.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "inspect launch agent target {}: {error}",
+            destination.display()
+        )),
+    }
+}
+
 fn main() {
     if let Err(message) = run(env::args().skip(1).collect()) {
         eprintln!("barman: {message}");
@@ -38,9 +282,16 @@ fn main() {
 }
 fn run(args: Vec<String>) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: barman <check|inspect|run> [--config PATH] [--json]".into());
+        return Err("usage: barman <check|inspect|run|server> [options]".into());
     }
     let command = &args[0];
+    if command == "server" {
+        let output = server::run(&args[1..])?;
+        if !output.is_empty() {
+            println!("{output}");
+        }
+        return Ok(());
+    }
     if command != "check" && command != "inspect" && command != "run" {
         return Err(format!("unknown command `{command}`"));
     }
@@ -61,6 +312,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
         i += 1;
     }
     let path = path.map(Ok).unwrap_or_else(default_config)?;
+    // Claim the per-user host slot before evaluating any Lua package code.
+    let runtime = if command == "run" {
+        Some(daemon::HostRuntime::acquire()?)
+    } else {
+        None
+    };
     let config = load_config(&path).map_err(|e| e.to_string())?;
     barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
     if config.packages.is_empty() {
@@ -72,17 +329,16 @@ fn run(args: Vec<String>) -> Result<(), String> {
         for error in &errors {
             eprintln!("barman: {error}");
         }
+        let runtime = runtime.expect("run command acquired host runtime");
         let groups = render_groups(&config, &report);
+        let session = make_session(config, groups, runtimes);
         #[cfg(target_os = "macos")]
-        let result = bar::run(&config.bar, groups, runtimes, config.layout.is_some());
+        return bar::run_host(session, runtime, path, Arc::new(load_candidate));
         #[cfg(not(target_os = "macos"))]
-        let result: Result<(), String> =
-            Err("barman run currently requires macOS and AppKit".into());
-        #[cfg(not(target_os = "macos"))]
-        for mut runtime in runtimes {
-            let _ = runtime.shutdown();
+        {
+            let _ = runtime;
+            Err("barman run currently requires macOS and AppKit".into())
         }
-        return result;
     }
     if command == "check" {
         if !errors.is_empty() {
@@ -419,6 +675,112 @@ mod tests {
             padding: 0,
             foreground: None,
             background: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_candidate_accepts_complete_config_and_rejects_any_package_error() {
+        let root = env::temp_dir().join(format!("barman-candidate-{}", process::id()));
+        let package = root.join("clock");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.toml"),
+            "id='clock'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("init.lua"),
+            "return { items = { { id = 'time', text = 'ok' } } }",
+        )
+        .unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(&config_path, "packages=['clock']\n").unwrap();
+        let candidate = load_candidate(&config_path).unwrap();
+        assert_eq!(candidate.groups[2].len(), 1);
+        drop(candidate);
+
+        std::fs::write(
+            package.join("plugin.toml"),
+            "id='clock'\nversion='1'\napi_version=99\n",
+        )
+        .unwrap();
+        let rejected = match load_candidate(&config_path) {
+            Ok(candidate) => {
+                drop(candidate);
+                panic!("invalid candidate accepted");
+            }
+            Err(error) => error,
+        };
+        assert!(rejected.contains("unsupported API version"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selected_plist_parent_permissions_are_never_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = env::temp_dir().join(format!("barman-parent-{}", process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let before = std::fs::metadata(&root).unwrap().permissions().mode() & 0o7777;
+        let resolved = prepare_launch_agent_parent(&root).unwrap();
+        let after = std::fs::metadata(&root).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(resolved, root.canonicalize().unwrap());
+        assert_eq!(before, after);
+        assert_eq!(after, 0o751);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_pre_replace_keeps_existing_plist_and_cleans_staged_file() {
+        let root = env::temp_dir().join(format!("barman-atomic-{}", process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("agent.plist");
+        std::fs::write(&destination, b"original plist").unwrap();
+        let result = write_launch_agent_before_replace(&destination, b"new plist", || {
+            Err("injected pre-replace failure".into())
+        });
+        assert!(result.unwrap_err().contains("injected pre-replace failure"));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"original plist");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn launch_agent_write_is_private_and_refuses_symlink_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = env::temp_dir().join(format!("barman-launch-write-{}", process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("agent.plist");
+        write_launch_agent(&destination, b"plist").unwrap();
+        write_launch_agent(&destination, b"replacement").unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"replacement");
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let link = root.join("link.plist");
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        assert!(write_launch_agent(&link, b"unsafe").is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"replacement");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_top_level_commands_are_rejected() {
+        for command in [
+            "status",
+            "plugins",
+            "reload",
+            "stop",
+            "install-launch-agent",
+        ] {
+            let error = run(vec![command.into()]).unwrap_err();
+            assert_eq!(error, format!("unknown command `{command}`"));
         }
     }
 

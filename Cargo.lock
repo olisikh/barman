@@ -15,6 +15,7 @@ dependencies = [
  "barman-core",
  "barman-plugin",
  "cocoa",
+ "libc",
  "objc",
  "serde",
  "serde_json",

@@ -1,6 +1,6 @@
 # Barman
 
-Barman is a Rust macOS status bar built around trusted Lua item packages. Its headless foundation loads local packages and resolves declarative layouts; the first native AppKit bar renders their initial state on the primary screen.
+Barman is a Rust macOS status bar built around trusted Lua item packages. It loads local and supported Git packages, resolves declarative layouts, and renders live items in a native AppKit bar on the primary screen.
 
 ## Quick start
 
@@ -35,7 +35,9 @@ barman server stop
 barman server install --config ~/.config/barman/config.toml
 ```
 
-`server start` works without an installed LaunchAgent by starting a detached per-user host for this session; it does not enable login startup. After `server install`, `server start` loads the LaunchAgent in the current `gui/UID` domain; `server stop` unloads it, and `server restart` stops then starts it. `server run` is the foreground host. The generated plist uses `RunAtLoad` and `KeepAlive=false`. See [server operations](docs/configuration.md#server-and-host-operations). Package paths are still local directories; Git sources and package installation are deferred.
+`server start` works without an installed LaunchAgent by starting a detached per-user host for this session; it does not enable login startup. After `server install`, `server start` loads the LaunchAgent in the current `gui/UID` domain; `server stop` unloads it, and `server restart` stops then starts it. `server run` is the foreground host. The generated plist uses `RunAtLoad` and `KeepAlive=false`. See [server operations](docs/configuration.md#server-and-host-operations).
+
+GitHub packages can be declared as `git:github.com/OWNER/REPOSITORY` in `packages`. Reload installs new declarations and pins their revisions for offline startup. To manage packages and widget placement through the CLI, see [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
 
 ## Docs
 
@@ -44,4 +46,4 @@ barman server install --config ~/.config/barman/config.toml
 - [Configuration](docs/configuration.md)
 - [Plugin API](docs/plugin-api.md)
 
-Initial platform target: current macOS and newer; minimum OS version is not yet selected or enforced. Git package management remains future work.
+Initial platform target: current macOS and newer; minimum OS version is not yet selected or enforced.

@@ -210,7 +210,13 @@ where
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        // Use the active GitHub CLI account for GitHub HTTPS challenges only.
+        // The helper supplies credentials over Git's credential protocol; no
+        // token is placed in the repository URL, command line, or lockfile.
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "credential.https://github.com.helper")
+        .env("GIT_CONFIG_VALUE_0", "!gh auth git-credential");
     #[cfg(test)]
     let test_rewrite = TEST_REWRITE.with(|value| value.borrow().clone());
     #[cfg(test)]
@@ -222,9 +228,9 @@ where
     if let Some((url, local)) = rewrite {
         let prefix = format!("file://{}", local.display());
         command
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", format!("url.{prefix}.insteadOf"))
-            .env("GIT_CONFIG_VALUE_0", url);
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_1", format!("url.{prefix}.insteadOf"))
+            .env("GIT_CONFIG_VALUE_1", url);
     }
     let deadline = UPDATE_DEADLINE.with(|current| current.get());
     let timeout = match deadline {
@@ -1356,6 +1362,36 @@ mod tests {
             .unwrap_err()
             .contains("deadline"));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn git_uses_only_github_cli_credential_helper() {
+        let github = git(
+            [
+                "config",
+                "--get-urlmatch",
+                "credential.helper",
+                "https://github.com",
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(github.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&github.stdout).trim(),
+            "!gh auth git-credential"
+        );
+        let other = git(
+            [
+                "config",
+                "--get-urlmatch",
+                "credential.helper",
+                "https://example.com",
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(!other.status.success() && other.stdout.is_empty());
     }
 
     #[test]

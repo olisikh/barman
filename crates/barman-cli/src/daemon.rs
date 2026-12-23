@@ -24,6 +24,8 @@ const MAX_CLIENT_WORKERS: usize = 16;
 struct Request {
     version: u32,
     command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    management: Option<crate::management::Request>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct Response {
@@ -40,13 +42,14 @@ pub struct Snapshot {
 }
 pub enum Command {
     Reload(mpsc::Sender<Result<(), String>>),
+    Manage(crate::management::Request, mpsc::Sender<Result<(), String>>),
     Stop(mpsc::Sender<Result<(), String>>),
 }
 
 pub struct HostRuntime {
     pub commands: Option<mpsc::Receiver<Command>>,
     pub snapshot: Arc<RwLock<Snapshot>>,
-    _lock: File,
+    _slot: HostSlot,
     socket_path: PathBuf,
     stop_server: mpsc::Sender<()>,
     server: Option<std::thread::JoinHandle<()>>,
@@ -65,13 +68,25 @@ impl Drop for HostRuntime {
     }
 }
 
-impl HostRuntime {
-    pub fn acquire() -> Result<Self, String> {
+/// Excludes both a running host and a simultaneous host start without creating an IPC endpoint.
+pub struct HostSlot(File);
+
+impl Drop for HostSlot {
+    fn drop(&mut self) {
+        // Explicit unlock also covers a child briefly inheriting the descriptor.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl HostSlot {
+    pub fn try_acquire() -> Result<Option<Self>, String> {
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-        Self::acquire_at(&PathBuf::from(home).join(".config/barman/run"))
+        Self::try_acquire_at(&PathBuf::from(home).join(".config/barman/run"))
     }
 
-    fn acquire_at(dir: &Path) -> Result<Self, String> {
+    fn try_acquire_at(dir: &Path) -> Result<Option<Self>, String> {
         fs::create_dir_all(dir).map_err(|e| format!("create runtime directory: {e}"))?;
         let dir_meta =
             fs::symlink_metadata(dir).map_err(|e| format!("inspect runtime directory: {e}"))?;
@@ -80,14 +95,13 @@ impl HostRuntime {
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("secure runtime directory: {e}"))?;
-        let socket_path = dir.join("barman.sock");
         let lock_path = dir.join("barman.lock");
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)
             .map_err(|e| format!("open host lock: {e}"))?;
         let lock_meta = lock
@@ -99,8 +113,25 @@ impl HostRuntime {
         fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("secure host lock: {e}"))?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("Barman is already running".into());
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(format!("lock host slot: {error}"));
         }
+        Ok(Some(Self(lock)))
+    }
+}
+
+impl HostRuntime {
+    pub fn acquire() -> Result<Self, String> {
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        Self::acquire_at(&PathBuf::from(home).join(".config/barman/run"))
+    }
+
+    fn acquire_at(dir: &Path) -> Result<Self, String> {
+        let slot = HostSlot::try_acquire_at(dir)?.ok_or("Barman is already running")?;
+        let socket_path = dir.join("barman.sock");
         // Stale endpoint cleanup is permitted only while holding the exclusive lock,
         // and only for a socket owned by this user.
         if let Ok(meta) = fs::symlink_metadata(&socket_path) {
@@ -169,7 +200,7 @@ impl HostRuntime {
         Ok(Self {
             commands: Some(commands),
             snapshot,
-            _lock: lock,
+            _slot: slot,
             socket_path,
             stop_server,
             server: Some(server),
@@ -264,12 +295,25 @@ fn serve_client(
                 },
             );
         }
-        "reload" | "stop" => {
+        "reload" | "stop" | "manage" => {
             let (tx, rx) = mpsc::channel();
-            let command = if request.command == "reload" {
-                Command::Reload(tx)
-            } else {
-                Command::Stop(tx)
+            let command = match request.command.as_str() {
+                "reload" => Command::Reload(tx),
+                "stop" => Command::Stop(tx),
+                _ => match request.management {
+                    Some(operation) => Command::Manage(operation, tx),
+                    None => {
+                        let _ = write_response(
+                            &mut stream,
+                            Response {
+                                ok: false,
+                                message: "missing management operation".into(),
+                                data: None,
+                            },
+                        );
+                        return;
+                    }
+                },
             };
             if commands.send(command).is_err() {
                 let _ = write_response(
@@ -308,7 +352,8 @@ fn serve_client(
                         &mut stream,
                         Response {
                             ok: false,
-                            message: "host did not complete request before timeout".into(),
+                            message: "request outcome unknown: host did not respond before timeout"
+                                .into(),
                             data: None,
                         },
                     );
@@ -367,7 +412,26 @@ pub fn request(command: &str) -> Result<serde_json::Value, String> {
         command,
     )
 }
+pub fn request_management(
+    operation: crate::management::Request,
+) -> Result<serde_json::Value, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    request_at_with_management(
+        &PathBuf::from(home).join(".config/barman/run/barman.sock"),
+        "manage",
+        Some(operation),
+    )
+}
+
 fn request_at(path: &Path, command: &str) -> Result<serde_json::Value, String> {
+    request_at_with_management(path, command, None)
+}
+
+fn request_at_with_management(
+    path: &Path,
+    command: &str,
+    management: Option<crate::management::Request>,
+) -> Result<serde_json::Value, String> {
     let mut stream =
         UnixStream::connect(path).map_err(|e| format!("cannot connect to Barman: {e}"))?;
     stream
@@ -379,26 +443,30 @@ fn request_at(path: &Path, command: &str) -> Result<serde_json::Value, String> {
     let body = serde_json::to_vec(&Request {
         version: PROTOCOL_VERSION,
         command: command.into(),
+        management,
     })
     .map_err(|e| e.to_string())?;
+    if body.len() > MAX_FRAME {
+        return Err("request exceeds 4096-byte frame limit".into());
+    }
     stream
         .write_all(&(body.len() as u32).to_be_bytes())
         .and_then(|_| stream.write_all(&body))
-        .map_err(|e| format!("send request: {e}"))?;
+        .map_err(|e| format!("request outcome unknown: cannot send complete request: {e}"))?;
     let mut prefix = [0; 4];
     stream
         .read_exact(&mut prefix)
-        .map_err(|e| format!("read response length: {e}"))?;
+        .map_err(|e| format!("request outcome unknown: cannot read response length: {e}"))?;
     let len = u32::from_be_bytes(prefix) as usize;
     if len > MAX_FRAME {
-        return Err("response frame exceeded size limit".into());
+        return Err("request outcome unknown: response frame exceeded size limit".into());
     }
     let mut bytes = vec![0; len];
     stream
         .read_exact(&mut bytes)
-        .map_err(|e| format!("read response: {e}"))?;
-    let response: Response =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid response: {e}"))?;
+        .map_err(|e| format!("request outcome unknown: cannot read response: {e}"))?;
+    let response: Response = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("request outcome unknown: invalid response: {e}"))?;
     if !response.ok {
         return Err(response.message);
     }
@@ -454,6 +522,88 @@ mod tests {
     }
 
     #[test]
+    fn management_request_reaches_host_and_propagates_rejection() {
+        let dir =
+            std::env::temp_dir().join(format!("barman-management-ipc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let host = HostRuntime::acquire_at(&dir).unwrap();
+        let socket = dir.join("barman.sock");
+        let client = std::thread::spawn(move || {
+            request_at_with_management(
+                &socket,
+                "manage",
+                Some(crate::management::Request {
+                    config_path: "/tmp/config.toml".into(),
+                    operation: crate::management::Operation::Remove { id: "clock".into() },
+                }),
+            )
+        });
+        match host
+            .commands
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+        {
+            Command::Manage(request, reply) => {
+                assert_eq!(request.config_path, "/tmp/config.toml");
+                assert!(
+                    matches!(request.operation, crate::management::Operation::Remove { id } if id == "clock")
+                );
+                reply.send(Err("candidate rejected".into())).unwrap();
+            }
+            _ => panic!("expected management request"),
+        }
+        assert!(client
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .contains("candidate rejected"));
+        drop(host);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_response_after_dispatch_is_unknown() {
+        let dir = std::env::temp_dir().join(format!("barman-bad-response-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let socket = dir.join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_request(&mut stream).unwrap().command, "manage");
+            stream.write_all(&3u32.to_be_bytes()).unwrap();
+            stream.write_all(b"bad").unwrap();
+        });
+        let error = request_at_with_management(
+            &socket,
+            "manage",
+            Some(crate::management::Request {
+                config_path: "/tmp/config.toml".into(),
+                operation: crate::management::Operation::Remove { id: "clock".into() },
+            }),
+        )
+        .unwrap_err();
+        assert!(error.contains("outcome unknown"), "{error}");
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn host_slot_excludes_start_without_binding_an_endpoint() {
+        let dir = std::env::temp_dir().join(format!("barman-slot-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let slot = HostSlot::try_acquire_at(&dir).unwrap().unwrap();
+        assert!(!dir.join("barman.sock").exists());
+        assert!(HostSlot::try_acquire_at(&dir).unwrap().is_none());
+        assert!(HostRuntime::acquire_at(&dir).is_err());
+        drop(slot);
+        drop(HostRuntime::acquire_at(&dir).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn isolated_host_authenticates_and_routes_status_reload_stop_and_restart() {
         let dir = std::env::temp_dir().join(format!(
             "barman-test-{}-{}",
@@ -489,7 +639,7 @@ mod tests {
             Command::Reload(reply) => {
                 let _ = reply.send(Err("candidate invalid".into()));
             }
-            Command::Stop(_) => panic!("expected reload"),
+            _ => panic!("expected reload"),
         }
         assert!(client.join().unwrap().is_ok());
         assert!(result_rx
@@ -506,7 +656,7 @@ mod tests {
             Command::Reload(reply) => {
                 let _ = reply.send(Ok(()));
             }
-            Command::Stop(_) => panic!("expected successful reload"),
+            _ => panic!("expected successful reload"),
         }
         assert!(client.join().unwrap().is_ok());
 
@@ -516,7 +666,7 @@ mod tests {
             Command::Stop(reply) => {
                 let _ = reply.send(Ok(()));
             }
-            Command::Reload(_) => panic!("expected stop"),
+            _ => panic!("expected stop"),
         }
         assert_eq!(
             client.join().unwrap().unwrap(),
@@ -548,7 +698,7 @@ mod tests {
             .unwrap()
         {
             Command::Reload(reply) => reply,
-            Command::Stop(_) => panic!("expected pending reload"),
+            _ => panic!("expected pending reload"),
         };
 
         let stop_socket = socket.clone();
@@ -561,7 +711,7 @@ mod tests {
             .expect("stop must be accepted while reload reply is pending")
         {
             Command::Stop(reply) => reply,
-            Command::Reload(_) => panic!("expected stop after pending reload"),
+            _ => panic!("expected stop after pending reload"),
         };
         stop_reply.send(Ok(())).unwrap();
         assert!(stop_client.join().unwrap().is_ok());

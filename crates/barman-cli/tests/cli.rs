@@ -183,3 +183,94 @@ fn inspect_reports_truly_unknown_reference_when_manifests_are_known() {
         .unwrap()
         .contains("unknown item `typo.unknown`"));
 }
+
+#[test]
+fn stopped_host_plugin_commands_preserve_config_and_sources() {
+    let root = TempDir::new();
+    let home = root.path().join("home");
+    let clock = root.path().join("clock");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&clock).unwrap();
+    fs::write(
+        clock.join("plugin.toml"),
+        "id='clock'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(
+        clock.join("config.toml"),
+        "[plugins.clock]\nformat='suggested'\n[layout]\nright=['clock.time']\n",
+    )
+    .unwrap();
+    fs::write(
+        clock.join("init.lua"),
+        "return {init=function(c) assert(c.format=='user') end,items={{id='time'}}}",
+    )
+    .unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        "# preserve\npackages=[]\n[plugins.clock]\nformat='user' # retain\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_barman"))
+            .env("HOME", &home)
+            .args(args)
+            .args(["--config", config.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+    let add = run(&[
+        "plugin",
+        "add",
+        "clock",
+        "--suggested-layout",
+        "--explicit-layout",
+    ]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let added = fs::read_to_string(&config).unwrap();
+    assert!(added.contains("# preserve") && added.contains("format='user' # retain"));
+    let parsed: toml::Value = toml::from_str(&added).unwrap();
+    assert_eq!(
+        parsed["layout"]["right"].as_array().unwrap()[0].as_str(),
+        Some("clock.time")
+    );
+    let update_all = run(&["plugin", "update"]);
+    assert!(
+        update_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update_all.stderr)
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), added);
+    let invalid = run(&["plugin", "widgets", "clock", "--widget", "missing=left"]);
+    assert!(!invalid.status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), added);
+    let move_widget = run(&["plugin", "widgets", "clock", "--widget", "time=center"]);
+    assert!(
+        move_widget.status.success(),
+        "{}",
+        String::from_utf8_lossy(&move_widget.stderr)
+    );
+    let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        parsed["layout"]["center"].as_array().unwrap()[0].as_str(),
+        Some("clock.time")
+    );
+    let remove = run(&["plugin", "remove", "clock"]);
+    assert!(
+        remove.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remove.stderr)
+    );
+    let check = run(&["check"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(clock.join("plugin.toml").exists());
+}

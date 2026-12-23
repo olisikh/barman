@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod bar;
+
 use barman_core::{load_config, resolve_path, validate_layout, Config, Error, Item, Manifest};
 use barman_plugin::{load_parallel, PluginHandle};
 use serde::Serialize;
@@ -35,10 +38,10 @@ fn main() {
 }
 fn run(args: Vec<String>) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: barman <check|inspect> [--config PATH] [--json]".into());
+        return Err("usage: barman <check|inspect|run> [--config PATH] [--json]".into());
     }
     let command = &args[0];
-    if command != "check" && command != "inspect" {
+    if command != "check" && command != "inspect" && command != "run" {
         return Err(format!("unknown command `{command}`"));
     }
     let mut path = None;
@@ -59,11 +62,27 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     let path = path.map(Ok).unwrap_or_else(default_config)?;
     let config = load_config(&path).map_err(|e| e.to_string())?;
+    barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
     if config.packages.is_empty() {
         return Err(Error::EmptyPackages.to_string());
     }
     let Inspection { report, runtimes } = inspect_config(&config, &path);
     let errors = report_errors(&report);
+    if command == "run" {
+        for error in &errors {
+            eprintln!("barman: {error}");
+        }
+        let groups = render_groups(&config, &report);
+        #[cfg(target_os = "macos")]
+        let result = bar::run(&config.bar, groups);
+        #[cfg(not(target_os = "macos"))]
+        let result: Result<(), String> =
+            Err("barman run currently requires macOS and AppKit".into());
+        for mut runtime in runtimes {
+            let _ = runtime.shutdown();
+        }
+        return result;
+    }
     if command == "check" {
         if !errors.is_empty() {
             return Err(errors.join("; "));
@@ -107,6 +126,46 @@ fn run(args: Vec<String>) -> Result<(), String> {
         let _ = runtime.shutdown();
     }
     Ok(())
+}
+
+fn render_groups(config: &Config, report: &Report) -> [Vec<(String, Item)>; 3] {
+    let selected: HashSet<_> = report.layout.iter().cloned().collect();
+    let mut items = HashMap::new();
+    for package in &report.packages {
+        if let Some(id) = &package.id {
+            for item in &package.items {
+                let qualified = item.qualified_id(id);
+                if selected.contains(&qualified) {
+                    items.insert(qualified, item.clone());
+                }
+            }
+        }
+    }
+    let mut groups: [Vec<(String, Item)>; 3] = std::array::from_fn(|_| Vec::new());
+    if let Some(layout) = &config.layout {
+        for (index, group) in [&layout.left, &layout.center, &layout.right]
+            .into_iter()
+            .enumerate()
+        {
+            for id in group {
+                if let Some(item) = items.remove(id) {
+                    groups[index].push((id.clone(), item));
+                }
+            }
+        }
+    } else {
+        let position_index = |position: &barman_core::Position| match position {
+            barman_core::Position::Left => 0,
+            barman_core::Position::Center => 1,
+            barman_core::Position::Right => 2,
+        };
+        for id in &report.layout {
+            if let Some(item) = items.remove(id) {
+                groups[position_index(&item.position)].push((id.clone(), item));
+            }
+        }
+    }
+    groups
 }
 
 struct PackageSlot {
@@ -340,4 +399,68 @@ fn inspection_layout(
 fn default_config() -> Result<PathBuf, String> {
     let home = env::var_os("HOME").ok_or("HOME is not set; pass --config PATH")?;
     Ok(Path::new(&home).join(".config/barman/config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, position: barman_core::Position) -> Item {
+        Item {
+            id: id.into(),
+            position,
+            text: id.into(),
+            icon: String::new(),
+            visible: true,
+            padding: 0,
+            foreground: None,
+            background: None,
+        }
+    }
+
+    #[test]
+    fn render_groups_apply_explicit_placement_order_and_suppress_failed_package() {
+        let config: Config = toml::from_str(
+            "packages=['p','bad']\n[layout]\nleft=['p.right','bad.missing']\ncenter=['p.left']",
+        )
+        .unwrap();
+        let report = Report {
+            packages: vec![
+                PackageReport {
+                    id: Some("p".into()),
+                    path: "p".into(),
+                    items: vec![
+                        item("right", barman_core::Position::Right),
+                        item("left", barman_core::Position::Left),
+                    ],
+                    error: None,
+                },
+                PackageReport {
+                    id: Some("bad".into()),
+                    path: "bad".into(),
+                    items: Vec::new(),
+                    error: Some("broken package".into()),
+                },
+            ],
+            layout: vec!["p.right".into(), "p.left".into()],
+            layout_error: Some("partial layout".into()),
+            configuration_errors: Vec::new(),
+        };
+        let groups = render_groups(&config, &report);
+        assert_eq!(
+            groups[0]
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["p.right"]
+        );
+        assert_eq!(
+            groups[1]
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["p.left"]
+        );
+        assert!(groups[2].is_empty());
+    }
 }

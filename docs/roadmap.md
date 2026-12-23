@@ -10,13 +10,14 @@ A Rust workspace loads trusted local Lua packages, resolves items and layouts, a
 
 **Evidence:** workspace tests and CLI integration tests; the clock example under `examples/plugins/clock/`; [performance fixture](performance.md). See the [docs index](README.md) for current verification and limitations.
 
-## 2. First visible bar — planned
+## 2. First visible bar — complete
 
-- Before native rendering, inspect SketchyBar's current sources, documentation and license, and record applicable findings and choices.
-- Build the window and renderer in Rust using native AppKit APIs. Keep AppKit operations on the main thread and plugin execution off it.
-- Render the existing clock item on the primary display, with left, center and right groups and basic height, padding and colors.
+- Reviewed and documented SketchyBar's GPLv3 identity, SLS/CGS use, NSScreen use and bar configuration docs. Barman uses independent Rust code with public AppKit APIs; no SketchyBar code or private SkyLight/SLS API was copied.
+- Added `barman run --config PATH` (or default config) with a native primary-screen AppKit window created on the main thread. Plugin workers remain alive while the event loop runs.
+- Renders initial icon/text items in left, center and right groups. Explicit TOML layout groups override declared positions and preserve group order. Failed plugins remain suppressed while healthy plugins render.
+- Added validated height, padding, background/foreground color settings and focused tests.
 
-**Done when:** Barman can run alongside SketchyBar and visibly render the clock item. It may initially be static.
+**Evidence:** `cargo fmt --all -- --check`, all 26 workspace tests and warning-denied Clippy passed. Regression tests cover alpha-aware window opacity and non-overlapping overflow bands/item clipping. Ran Barman with a temporary config while the existing SketchyBar process was still running; a screen capture showed the Barman bar and example clock item. The temporary capture was removed after inspection. This is initial visual proof only, not a responsive or parity test.
 
 ## 3. Live plugins and interaction — planned
 

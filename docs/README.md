@@ -2,11 +2,11 @@
 
 ## Current milestone
 
-**Implemented:** a headless Rust workspace; one global TOML config; local package manifests and Lua entrypoints; trusted Lua execution; package item declarations; explicit/default layout resolution; bounded parallel package initialization; `check` and `inspect` (plain or JSON), including partial reports for failed packages.
+**Implemented:** a Rust workspace; one global TOML config; local package manifests and Lua entrypoints; trusted Lua execution; package item declarations; explicit/default layout resolution; bounded parallel package initialization; `check`, `inspect` (plain or JSON), and macOS `run`. `run` renders initial item text/icon values in left, center and right groups in a public-AppKit window on the primary screen.
 
-**Not implemented:** native macOS rendering, daemon/IPC/launchd, Git sources or installation/update, runtime event dispatch from an operating system, reload/status/plugin-list commands, formal performance budgets, and a selected/enforced macOS minimum version.
+**Not implemented:** item updates from OS events/timers, daemon/IPC/launchd, Git sources or installation/update, reload/status/plugin-list commands, formal performance budgets, and a selected/enforced macOS minimum version.
 
-**Verified locally:** formatting, workspace tests, Clippy, CLI smoke checks, and the repeatable latency fixture on one Mac14,15 / Apple M2 system. No second-macOS-version validation has been run.
+**Verified locally:** formatting, 26 workspace tests, Clippy, CLI checks, and a visual run on the current Mac while SketchyBar remained running. Regression tests cover transparent-window opacity and non-overlapping overflow bands/item clipping. A screenshot confirmed Barman's top-edge bar and clock example item; it was removed after inspection. The earlier repeatable latency fixture remains a headless measurement on one Mac14,15 / Apple M2 system. No second-macOS-version validation has been run.
 
 ## Roadmap and references
 

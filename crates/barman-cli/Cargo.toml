@@ -14,3 +14,7 @@ barman-plugin = { path = "../barman-plugin" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa = "0.27"
+objc = "0.2.7"

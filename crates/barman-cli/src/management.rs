@@ -1,0 +1,1157 @@
+//! Validated package-management candidates. Publication is owned by the host
+//! when running, or by the caller while it holds the host slot when stopped.
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{changeset::Changeset, packages, Config, Inspection};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Operation {
+    Add {
+        source: String,
+        widgets: Vec<Widget>,
+        suggested_layout: bool,
+        explicit_layout: bool,
+    },
+    Remove {
+        id: String,
+    },
+    Update {
+        id: String,
+    },
+    UpdateAll,
+    Widgets {
+        id: String,
+        widgets: Vec<Widget>,
+        explicit_layout: bool,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Widget {
+    pub id: String,
+    pub section: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub config_path: String,
+    pub operation: Operation,
+}
+
+pub struct Candidate {
+    pub config: Config,
+    pub inspection: Inspection,
+    pub publication: packages::Prepared,
+}
+
+pub fn prepare(path: &Path, operation: &Operation) -> Result<Candidate, String> {
+    if matches!(operation, Operation::UpdateAll) {
+        return packages::with_update_deadline(std::time::Duration::from_secs(38), || {
+            prepare_candidate(path, operation)
+        });
+    }
+    prepare_candidate(path, operation)
+}
+
+fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, String> {
+    let original = packages::snapshot(path)?;
+    let text =
+        std::str::from_utf8(&original).map_err(|e| format!("invalid config encoding: {e}"))?;
+    let old_config: Config = toml::from_str(text).map_err(|e| format!("invalid config: {e}"))?;
+    let mut changes = Changeset::parse(text)?;
+    if let Operation::Add { source, .. } = operation {
+        if source.is_empty() {
+            return Err("package source must not be empty".into());
+        }
+        changes.add_package(source)?;
+    }
+    let proposed: Config =
+        toml::from_str(&changes.render()).map_err(|e| format!("invalid candidate config: {e}"))?;
+    let mut publication = packages::prepare(path, &proposed.packages, packages::Mode::Install)?;
+    if !publication.matches_config(&original) {
+        return Err("config changed while the candidate was being prepared".into());
+    }
+    let seed = match operation {
+        Operation::Add { .. } => {
+            let added_path = publication
+                .paths
+                .last()
+                .ok_or("new package path is missing")?;
+            let manifest = barman_core::load_manifest(&added_path.join("plugin.toml"))
+                .map_err(|e| format!("cannot load new plugin manifest: {e}"))?;
+            let seed =
+                barman_plugin::seed::prepare(added_path, old_config.plugins.get(&manifest.id))
+                    .map_err(|e| format!("invalid plugin suggestions: {e}"))?;
+            changes.seed_settings(&seed.plugin_id, &seed.settings)?;
+            Some(seed)
+        }
+        Operation::Widgets { .. } => None,
+        Operation::Update { id } => {
+            let (index, _) = find_manifest(&publication, id)?;
+            publication.update_at(index)?;
+            let manifest =
+                barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
+                    .map_err(|e| format!("cannot load updated plugin manifest: {e}"))?;
+            if manifest.id != *id {
+                return Err(format!(
+                    "updated plugin ID changed from `{id}` to `{}`",
+                    manifest.id
+                ));
+            }
+            None
+        }
+        Operation::UpdateAll => {
+            let manifests = load_manifests(&publication)?;
+            for index in publication.git_indices()? {
+                let expected_id = &manifests[index].id;
+                publication.update_at(index)?;
+                let manifest =
+                    barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
+                        .map_err(|e| {
+                            format!("cannot load updated plugin manifest for `{expected_id}`: {e}")
+                        })?;
+                if manifest.id != *expected_id {
+                    return Err(format!(
+                        "updated plugin ID changed from `{expected_id}` to `{}`",
+                        manifest.id
+                    ));
+                }
+            }
+            None
+        }
+        Operation::Remove { id } => {
+            let (index, manifests) = find_manifest(&publication, id)?;
+            let old_inspection =
+                crate::inspect_config_with_paths(&old_config, path, Some(&publication.paths));
+            let owned = owned_layout_items(id, &old_config, &manifests, &old_inspection)?;
+            changes.remove_plugin(id, &owned)?;
+            changes.remove_package(&old_config.packages[index])?;
+            publication.paths.remove(index);
+            None
+        }
+    };
+    let mut candidate_text = changes.render();
+    let mut config: Config =
+        toml::from_str(&candidate_text).map_err(|e| format!("invalid candidate config: {e}"))?;
+    barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
+    let mut inspection = crate::inspect_config_with_paths(&config, path, Some(&publication.paths));
+    let errors = crate::report_errors(&inspection.report);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    if let Some(seed) = &seed {
+        let runtime = inspection
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.manifest.id == seed.plugin_id)
+            .ok_or("new plugin did not initialize")?;
+        seed.validate_layout(&runtime.items)
+            .map_err(|e| format!("invalid suggested layout: {e}"))?;
+    }
+    let selection = match operation {
+        Operation::Add {
+            widgets,
+            suggested_layout,
+            explicit_layout,
+            ..
+        } if !widgets.is_empty() || *suggested_layout || *explicit_layout => Some((
+            &seed.as_ref().expect("add has seed").plugin_id,
+            widgets,
+            *suggested_layout,
+            *explicit_layout,
+        )),
+        Operation::Widgets {
+            id,
+            widgets,
+            explicit_layout,
+        } => Some((id, widgets, false, *explicit_layout)),
+        _ => None,
+    };
+    if let Some((id, widgets, use_suggestions, explicit_layout)) = selection {
+        apply_widget_selection(
+            &mut changes,
+            &config,
+            &inspection,
+            id,
+            widgets,
+            if use_suggestions {
+                seed.as_ref()
+                    .and_then(|value| value.suggested_layout.as_ref())
+            } else {
+                None
+            },
+            explicit_layout,
+        )?;
+        candidate_text = changes.render();
+        config = toml::from_str(&candidate_text)
+            .map_err(|e| format!("invalid candidate config: {e}"))?;
+        drop(inspection);
+        inspection = crate::inspect_config_with_paths(&config, path, Some(&publication.paths));
+        let errors = crate::report_errors(&inspection.report);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        if let Some(seed) = &seed {
+            let runtime = inspection
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.manifest.id == seed.plugin_id)
+                .ok_or("new plugin did not initialize")?;
+            seed.validate_layout(&runtime.items)
+                .map_err(|e| format!("invalid suggested layout: {e}"))?;
+        }
+    }
+    if !matches!(operation, Operation::Update { .. } | Operation::UpdateAll) {
+        publication.set_config(candidate_text.into_bytes());
+    }
+    Ok(Candidate {
+        config,
+        inspection,
+        publication,
+    })
+}
+
+fn load_manifests(publication: &packages::Prepared) -> Result<Vec<barman_core::Manifest>, String> {
+    let manifests: Vec<_> = publication
+        .paths
+        .iter()
+        .map(|directory| {
+            barman_core::load_manifest(&directory.join("plugin.toml")).map_err(|e| {
+                format!(
+                    "cannot resolve package manifest {}: {e}",
+                    directory.display()
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let mut ids = std::collections::HashSet::new();
+    for manifest in &manifests {
+        if !ids.insert(manifest.id.as_str()) {
+            return Err(format!(
+                "duplicate plugin ID `{}` prevents safe package management",
+                manifest.id
+            ));
+        }
+    }
+    Ok(manifests)
+}
+
+fn find_manifest(
+    publication: &packages::Prepared,
+    id: &str,
+) -> Result<(usize, Vec<barman_core::Manifest>), String> {
+    let manifests = load_manifests(publication)?;
+    let index = manifests
+        .iter()
+        .position(|manifest| manifest.id == id)
+        .ok_or_else(|| format!("plugin `{id}` is not declared"))?;
+    Ok((index, manifests))
+}
+
+fn apply_widget_selection(
+    changes: &mut Changeset,
+    config: &Config,
+    inspection: &Inspection,
+    id: &str,
+    widgets: &[Widget],
+    suggestions: Option<&barman_core::Layout>,
+    explicit_layout: bool,
+) -> Result<(), String> {
+    let target = inspection
+        .runtimes
+        .iter()
+        .find(|runtime| runtime.manifest.id == id)
+        .ok_or_else(|| format!("plugin `{id}` is not declared or did not initialize"))?;
+    let owned: Vec<_> = target
+        .items
+        .iter()
+        .map(|item| item.qualified_id(id))
+        .collect();
+    let owned_set: std::collections::HashSet<_> = owned.iter().map(String::as_str).collect();
+    for other in inspection
+        .runtimes
+        .iter()
+        .filter(|runtime| runtime.manifest.id != id)
+    {
+        if let Some(collision) = other
+            .items
+            .iter()
+            .map(|item| item.qualified_id(&other.manifest.id))
+            .find(|item| owned_set.contains(item.as_str()))
+        {
+            return Err(format!(
+                "layout item `{collision}` has ambiguous plugin ownership"
+            ));
+        }
+    }
+    if config.layout.is_none() && !explicit_layout {
+        return Err("changing an implicit layout requires --explicit-layout; this freezes current visible widgets".into());
+    }
+    let mut placements = Vec::new();
+    if let Some(layout) = suggestions {
+        for (section, items) in [
+            ("left", &layout.left),
+            ("center", &layout.center),
+            ("right", &layout.right),
+        ] {
+            placements.extend(
+                items
+                    .iter()
+                    .cloned()
+                    .map(|item| (item, section.to_string())),
+            );
+        }
+    }
+    let prefix = format!("{id}.");
+    for widget in widgets {
+        if widget.id.is_empty() {
+            return Err("widget ID must not be empty".into());
+        }
+        let qualified = if widget.id.starts_with(&prefix) {
+            widget.id.clone()
+        } else {
+            format!("{prefix}{}", widget.id)
+        };
+        placements.push((qualified, widget.section.clone()));
+    }
+    let base = if config.layout.is_none() {
+        let groups = crate::render_groups(config, &inspection.report);
+        Some(groups.map(|group| {
+            group
+                .into_iter()
+                .map(|(item, _)| item)
+                .filter(|item| !owned_set.contains(item.as_str()))
+                .collect()
+        }))
+    } else {
+        None
+    };
+    changes.replace_layout(&owned, &placements, base.as_ref())
+}
+
+fn owned_layout_items(
+    id: &str,
+    config: &Config,
+    manifests: &[barman_core::Manifest],
+    inspection: &Inspection,
+) -> Result<Vec<String>, String> {
+    let Some(layout) = &config.layout else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{id}.");
+    let mut owned = Vec::new();
+    for item in layout
+        .left
+        .iter()
+        .chain(&layout.center)
+        .chain(&layout.right)
+    {
+        if !item.starts_with(&prefix) {
+            continue;
+        }
+        let owners: Vec<_> = inspection
+            .runtimes
+            .iter()
+            .filter(|runtime| {
+                runtime
+                    .items
+                    .iter()
+                    .any(|declared| declared.qualified_id(&runtime.manifest.id) == *item)
+            })
+            .map(|runtime| runtime.manifest.id.as_str())
+            .collect();
+        if owners.contains(&id) && owners.iter().any(|owner| *owner != id) {
+            return Err(format!(
+                "layout item `{item}` has ambiguous plugin ownership"
+            ));
+        }
+        if owners.contains(&id) {
+            owned.push(item.clone());
+        } else if owners.is_empty() {
+            if manifests
+                .iter()
+                .any(|manifest| manifest.id != id && item.starts_with(&format!("{}.", manifest.id)))
+            {
+                return Err(format!(
+                    "cannot safely determine ownership of layout item `{item}`"
+                ));
+            }
+            owned.push(item.clone());
+        }
+    }
+    Ok(owned)
+}
+
+pub fn canonical_config(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("inspect config {}: {e}", path.display()))?;
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "refusing non-regular, symlink, or foreign-owned config {}",
+            path.display()
+        ));
+    }
+    path.canonicalize()
+        .map_err(|e| format!("resolve config {}: {e}", path.display()))
+}
+
+pub fn run(args: &[String]) -> Result<String, String> {
+    let action = args
+        .first()
+        .ok_or("usage: barman plugin <add SOURCE|remove ID|widgets ID|update [ID]> [options]")?;
+    let argument = args
+        .get(1)
+        .filter(|value| !(action == "update" && value.starts_with('-')))
+        .cloned();
+    if argument.is_none() && action != "update" {
+        return Err("plugin command requires a source or ID".into());
+    }
+    let mut config = None;
+    let mut widgets = Vec::new();
+    let mut suggested_layout = false;
+    let mut explicit_layout = false;
+    let mut index = if argument.is_some() { 2 } else { 1 };
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" | "-c" => {
+                index += 1;
+                config = Some(PathBuf::from(
+                    args.get(index).ok_or("--config requires a path")?,
+                ));
+            }
+            "--widget" => {
+                index += 1;
+                let value = args.get(index).ok_or("--widget requires ITEM=SECTION")?;
+                let (id, section) = value
+                    .rsplit_once('=')
+                    .ok_or("--widget requires ITEM=SECTION")?;
+                if id.is_empty() || !matches!(section, "left" | "center" | "right") {
+                    return Err(
+                        "--widget requires a nonempty ITEM and left, center, or right SECTION"
+                            .into(),
+                    );
+                }
+                widgets.push(Widget {
+                    id: id.into(),
+                    section: section.into(),
+                });
+            }
+            "--suggested-layout" => suggested_layout = true,
+            "--explicit-layout" => explicit_layout = true,
+            value => return Err(format!("unknown argument `{value}`")),
+        }
+        index += 1;
+    }
+    let (operation, verb) = match action.as_str() {
+        "add" => (
+            Operation::Add {
+                source: argument.ok_or("plugin command requires a source or ID")?,
+                widgets,
+                suggested_layout,
+                explicit_layout,
+            },
+            "added",
+        ),
+        "remove" if widgets.is_empty() && !suggested_layout && !explicit_layout => (
+            Operation::Remove {
+                id: argument.ok_or("plugin command requires a source or ID")?,
+            },
+            "removed",
+        ),
+        "update" if widgets.is_empty() && !suggested_layout && !explicit_layout => (
+            argument.map_or(Operation::UpdateAll, |id| Operation::Update { id }),
+            "updated",
+        ),
+        "widgets" if !suggested_layout => (
+            Operation::Widgets {
+                id: argument.ok_or("plugin command requires a source or ID")?,
+                widgets,
+                explicit_layout,
+            },
+            "widgets updated",
+        ),
+        _ => return Err("invalid plugin action or options".into()),
+    };
+    let message = if matches!(operation, Operation::UpdateAll) {
+        "plugin update sweep completed".to_string()
+    } else {
+        format!("plugin {verb}")
+    };
+    let path = canonical_config(&config.map(Ok).unwrap_or_else(crate::default_config)?)?;
+    match crate::daemon::HostSlot::try_acquire()? {
+        Some(_slot) => {
+            let candidate = prepare(&path, &operation)?;
+            candidate.publication.commit()?;
+            Ok(format!("{message}; Barman is not running"))
+        }
+        None => {
+            let request = Request {
+                config_path: path.to_str().ok_or("config path is not UTF-8")?.into(),
+                operation,
+            };
+            crate::daemon::request_management(request)?;
+            Ok(format!("{message} and active host reloaded"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "barman-management-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            fs::write(
+                path.join("config.toml"),
+                "# retain\npackages = [] # packages\n",
+            )
+            .unwrap();
+            let plugin = path.join("clock");
+            fs::create_dir(&plugin).unwrap();
+            fs::write(
+                plugin.join("plugin.toml"),
+                "id='clock'\nversion='1'\napi_version=1\n[defaults]\nformat='base'\n",
+            )
+            .unwrap();
+            fs::write(
+                plugin.join("config.toml"),
+                "[plugins.clock]\nformat='suggested'\n[layout]\nright=['clock.time']\n",
+            )
+            .unwrap();
+            fs::write(
+                plugin.join("init.lua"),
+                "return {init=function(c) assert(c.format=='suggested') end,items={{id='time'}}}",
+            )
+            .unwrap();
+            Self(path)
+        }
+        fn config(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+        fn operation(&self) -> Operation {
+            Operation::Add {
+                source: "clock".into(),
+                widgets: Vec::new(),
+                suggested_layout: false,
+                explicit_layout: false,
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+w"])
+                .arg(&self.0)
+                .status();
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn add_validates_then_seeds_without_writing_until_publication() {
+        let fixture = Fixture::new();
+        let path = fixture.config();
+        let before = fs::read(&path).unwrap();
+        let candidate = prepare(&path, &fixture.operation()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(candidate.config.layout.is_none());
+        candidate.publication.commit().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# retain"));
+        assert!(text.contains("# packages"));
+        let config: Config = toml::from_str(&text).unwrap();
+        assert_eq!(config.packages, ["clock"]);
+        assert_eq!(
+            config.plugins["clock"]["format"].as_str(),
+            Some("suggested")
+        );
+        assert!(config.layout.is_none());
+    }
+    #[test]
+    fn selection_requires_opt_in_and_preserves_implicit_other_widgets() {
+        let fixture = Fixture::new();
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join("plugin.toml"),
+            "id='other'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(
+            other.join("init.lua"),
+            "return {items={{id='one',position='left'}}}",
+        )
+        .unwrap();
+        let original = "# preserve\npackages=['other']\n";
+        fs::write(fixture.config(), original).unwrap();
+        let make_add = |explicit_layout| Operation::Add {
+            source: "clock".into(),
+            widgets: vec![Widget {
+                id: "time".into(),
+                section: "right".into(),
+            }],
+            suggested_layout: false,
+            explicit_layout,
+        };
+        let error = match prepare(&fixture.config(), &make_add(false)) {
+            Err(error) => error,
+            Ok(_) => panic!("implicit layout changed"),
+        };
+        assert!(error.contains("--explicit-layout"));
+        assert_eq!(fs::read_to_string(fixture.config()).unwrap(), original);
+        let candidate = prepare(&fixture.config(), &make_add(true)).unwrap();
+        let layout = candidate.config.layout.as_ref().unwrap();
+        assert_eq!(layout.left, ["other.one"]);
+        assert_eq!(layout.right, ["clock.time"]);
+        candidate.publication.commit().unwrap();
+        let candidate = prepare(
+            &fixture.config(),
+            &Operation::Widgets {
+                id: "clock".into(),
+                widgets: vec![Widget {
+                    id: "time".into(),
+                    section: "center".into(),
+                }],
+                explicit_layout: false,
+            },
+        )
+        .unwrap();
+        let layout = candidate.config.layout.as_ref().unwrap();
+        assert_eq!(layout.left, ["other.one"]);
+        assert_eq!(layout.center, ["clock.time"]);
+        assert!(layout.right.is_empty());
+        candidate.publication.commit().unwrap();
+        let candidate = prepare(
+            &fixture.config(),
+            &Operation::Widgets {
+                id: "clock".into(),
+                widgets: Vec::new(),
+                explicit_layout: false,
+            },
+        )
+        .unwrap();
+        let layout = candidate.config.layout.as_ref().unwrap();
+        assert_eq!(layout.left, ["other.one"]);
+        assert!(layout.center.is_empty());
+    }
+
+    #[test]
+    fn suggested_layout_is_opt_in_and_preserves_explicit_other_widgets() {
+        let fixture = Fixture::new();
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join("plugin.toml"),
+            "id='other'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(other.join("init.lua"), "return {items={{id='one'}}}").unwrap();
+        fs::write(
+            fixture.config(),
+            "packages=['other']\n[layout]\nleft=['other.one'] # unrelated\nright=[]\n",
+        )
+        .unwrap();
+        let candidate = prepare(
+            &fixture.config(),
+            &Operation::Add {
+                source: "clock".into(),
+                widgets: Vec::new(),
+                suggested_layout: true,
+                explicit_layout: false,
+            },
+        )
+        .unwrap();
+        let layout = candidate.config.layout.as_ref().unwrap();
+        assert_eq!(layout.left, ["other.one"]);
+        assert_eq!(layout.right, ["clock.time"]);
+        candidate.publication.commit().unwrap();
+        assert!(fs::read_to_string(fixture.config())
+            .unwrap()
+            .contains("# unrelated"));
+        let error = match prepare(
+            &fixture.config(),
+            &Operation::Widgets {
+                id: "clock".into(),
+                widgets: vec![Widget {
+                    id: "missing".into(),
+                    section: "left".into(),
+                }],
+                explicit_layout: false,
+            },
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("accepted unknown widget"),
+        };
+        assert!(error.contains("does not belong"));
+    }
+
+    #[test]
+    fn removal_preserves_other_plugin_and_overlapping_names() {
+        let fixture = Fixture::new();
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join("plugin.toml"),
+            "id='clock.extra'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(other.join("init.lua"), "return {items={{id='widget'}}}").unwrap();
+        fs::write(fixture.config(), "# keep\npackages=['clock', 'other']\n[plugins.clock]\nformat='suggested'\n[plugins.\"clock.extra\"]\nkeep=true\n[layout]\nleft=['clock.time','clock.extra.widget']\n").unwrap();
+        let candidate =
+            prepare(&fixture.config(), &Operation::Remove { id: "clock".into() }).unwrap();
+        candidate.publication.commit().unwrap();
+        let output = fs::read_to_string(fixture.config()).unwrap();
+        let parsed: Config = toml::from_str(&output).unwrap();
+        assert_eq!(parsed.packages, ["other"]);
+        assert!(!parsed.plugins.contains_key("clock"));
+        assert_eq!(parsed.plugins["clock.extra"]["keep"].as_bool(), Some(true));
+        assert_eq!(parsed.layout.unwrap().left, ["clock.extra.widget"]);
+        assert!(output.contains("# keep"));
+        assert!(fixture.0.join("clock/plugin.toml").exists());
+    }
+
+    #[test]
+    fn removal_rejects_ambiguous_widget_ownership() {
+        let fixture = Fixture::new();
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join("plugin.toml"),
+            "id='clock.extra'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(other.join("init.lua"), "return {items={{id='widget'}}}").unwrap();
+        fs::write(
+            fixture.0.join("clock/init.lua"),
+            "return {items={{id='extra.widget'}}}",
+        )
+        .unwrap();
+        let config = "packages=['clock', 'other']\n[layout]\nleft=['clock.extra.widget']\n";
+        fs::write(fixture.config(), config).unwrap();
+        let result = prepare(&fixture.config(), &Operation::Remove { id: "clock".into() });
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("accepted ambiguous ownership"),
+        };
+        assert!(error.contains("ambiguous"));
+        assert_eq!(fs::read_to_string(fixture.config()).unwrap(), config);
+    }
+
+    #[test]
+    fn removing_last_even_broken_plugin_leaves_valid_empty_config() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.config(),
+            "packages=['clock']\n[layout]\nright=['clock.time']\n",
+        )
+        .unwrap();
+        fs::write(fixture.0.join("clock/init.lua"), "error('broken')").unwrap();
+        let candidate =
+            prepare(&fixture.config(), &Operation::Remove { id: "clock".into() }).unwrap();
+        candidate.publication.commit().unwrap();
+        let (config, _) =
+            crate::load_resolved_config(&fixture.config(), packages::Mode::ReadOnly).unwrap();
+        assert!(config.packages.is_empty());
+        assert!(config.layout.unwrap().right.is_empty());
+        assert!(fixture.0.join("clock/plugin.toml").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn git_update_is_staged_validated_and_preserves_user_settings() {
+        use std::process::Command;
+        let fixture = Fixture::new();
+        let repo = fixture.0.join("remote.git");
+        let work = fixture.0.join("work");
+        fs::create_dir(&work).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&fixture.0, &["init", "--bare", repo.to_str().unwrap()]);
+        run(&work, &["init"]);
+        run(&work, &["config", "user.email", "test@example.com"]);
+        run(&work, &["config", "user.name", "Test"]);
+        run(&work, &["branch", "-M", "main"]);
+        run(&work, &["remote", "add", "origin", repo.to_str().unwrap()]);
+        fs::write(
+            work.join("plugin.toml"),
+            "id='gitclock'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(
+            work.join("config.toml"),
+            "[plugins.gitclock]\nlabel='first'\n",
+        )
+        .unwrap();
+        fs::write(
+            work.join("init.lua"),
+            "return {items={{id='time',text='v1'}}}",
+        )
+        .unwrap();
+        let push = |message: &str| {
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", message]);
+            run(&work, &["push", "-u", "origin", "main"]);
+        };
+        push("v1");
+        run(
+            &fixture.0,
+            &[
+                "--git-dir",
+                repo.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ],
+        );
+        packages::with_test_rewrite("https://github.com/test/package.git", &repo, || {
+            let source = "git:github.com/test/package";
+            let add = Operation::Add {
+                source: source.into(),
+                widgets: vec![Widget {
+                    id: "time".into(),
+                    section: "left".into(),
+                }],
+                suggested_layout: false,
+                explicit_layout: true,
+            };
+            prepare(&fixture.config(), &add)
+                .unwrap()
+                .publication
+                .commit()
+                .unwrap();
+            let config = fs::read(fixture.config()).unwrap();
+            let lock_path = fixture.0.join(".config.toml.barman.lock");
+            let lock_v1 = fs::read(&lock_path).unwrap();
+            fs::write(
+                work.join("config.toml"),
+                "[plugins.gitclock]\nlabel='second'\n",
+            )
+            .unwrap();
+            fs::write(
+                work.join("init.lua"),
+                "return {items={{id='time',text='v2'}}}",
+            )
+            .unwrap();
+            push("v2");
+            let candidate = prepare(
+                &fixture.config(),
+                &Operation::Update {
+                    id: "gitclock".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(candidate.inspection.report.packages[0].items[0].text, "v2");
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_v1);
+            candidate.publication.commit().unwrap();
+            assert_eq!(fs::read(fixture.config()).unwrap(), config);
+            let lock_v2 = fs::read(&lock_path).unwrap();
+            assert_ne!(lock_v2, lock_v1);
+            assert_eq!(
+                toml::from_str::<Config>(std::str::from_utf8(&config).unwrap())
+                    .unwrap()
+                    .plugins["gitclock"]["label"]
+                    .as_str(),
+                Some("first")
+            );
+            fs::write(work.join("init.lua"), "return {items={{id='wrong'}}}").unwrap();
+            push("v3-bad-layout");
+            let error = match prepare(
+                &fixture.config(),
+                &Operation::Update {
+                    id: "gitclock".into(),
+                },
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("accepted broken update"),
+            };
+            assert!(error.contains("gitclock.time"), "{error}");
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_v2);
+            assert_eq!(fs::read(fixture.config()).unwrap(), config);
+            fs::write(
+                work.join("plugin.toml"),
+                "id='renamed'\nversion='1'\napi_version=1\n",
+            )
+            .unwrap();
+            fs::write(work.join("init.lua"), "return {items={{id='time'}}}").unwrap();
+            push("v4-changed-id");
+            let error = match prepare(
+                &fixture.config(),
+                &Operation::Update {
+                    id: "gitclock".into(),
+                },
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("accepted changed plugin ID"),
+            };
+            assert!(error.contains("ID changed"), "{error}");
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_v2);
+            fs::rename(&repo, fixture.0.join("offline.git")).unwrap();
+            let (_, locked) =
+                crate::load_resolved_config(&fixture.config(), packages::Mode::ReadOnly).unwrap();
+            assert!(
+                fs::read_to_string(locked.unwrap().paths[0].join("init.lua"))
+                    .unwrap()
+                    .contains("v2")
+            );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_all_stages_multiple_git_plugins_as_one_candidate() {
+        use std::process::Command;
+        let fixture = Fixture::new();
+        let remotes = fixture.0.join("remotes");
+        fs::create_dir(&remotes).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let result = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        for name in ["one", "two"] {
+            let remote = remotes.join(format!("{name}.git"));
+            let work = fixture.0.join(format!("work-{name}"));
+            fs::create_dir(&work).unwrap();
+            run(&fixture.0, &["init", "--bare", remote.to_str().unwrap()]);
+            run(&work, &["init"]);
+            run(&work, &["config", "user.email", "test@example.com"]);
+            run(&work, &["config", "user.name", "Test"]);
+            run(&work, &["branch", "-M", "main"]);
+            run(
+                &work,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            fs::write(
+                work.join("plugin.toml"),
+                format!("id='{name}'\nversion='1'\napi_version=1\n"),
+            )
+            .unwrap();
+            fs::write(
+                work.join("init.lua"),
+                "return {items={{id='item',text='v1'}}}",
+            )
+            .unwrap();
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", "v1"]);
+            run(&work, &["push", "-u", "origin", "main"]);
+            run(
+                &fixture.0,
+                &[
+                    "--git-dir",
+                    remote.to_str().unwrap(),
+                    "symbolic-ref",
+                    "HEAD",
+                    "refs/heads/main",
+                ],
+            );
+        }
+        fs::write(fixture.config(), "# keep\npackages=['clock','git:github.com/test/one','git:github.com/test/two']\n[plugins.clock]\nformat='suggested' # user\n[layout]\nleft=['one.item','two.item','clock.time']\n").unwrap();
+        let rewrite_path = PathBuf::from(format!("{}/", remotes.display()));
+        packages::with_test_rewrite("https://github.com/test/", &rewrite_path, || {
+            let initial = prepare(&fixture.config(), &Operation::UpdateAll).unwrap();
+            initial.publication.commit().unwrap();
+            let config = fs::read(fixture.config()).unwrap();
+            let lock_path = fixture.0.join(".config.toml.barman.lock");
+            let lock_v1 = fs::read(&lock_path).unwrap();
+            for name in ["one", "two"] {
+                let work = fixture.0.join(format!("work-{name}"));
+                fs::write(
+                    work.join("init.lua"),
+                    "return {items={{id='item',text='v2'}}}",
+                )
+                .unwrap();
+                run(&work, &["add", "."]);
+                run(&work, &["commit", "-m", "v2"]);
+                run(&work, &["push"]);
+            }
+            let candidate = prepare(&fixture.config(), &Operation::UpdateAll).unwrap();
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_v1);
+            for name in ["one", "two"] {
+                let package = candidate
+                    .inspection
+                    .report
+                    .packages
+                    .iter()
+                    .find(|p| p.id.as_deref() == Some(name))
+                    .unwrap();
+                assert_eq!(package.items[0].text, "v2");
+            }
+            candidate.publication.commit().unwrap();
+            let lock_v2 = fs::read(&lock_path).unwrap();
+            assert_ne!(lock_v2, lock_v1);
+            assert_eq!(fs::read(fixture.config()).unwrap(), config);
+            for (name, body) in [
+                ("one", "return {items={{id='item',text='v3'}}}"),
+                ("two", "return {items={{id='wrong'}}}"),
+            ] {
+                let work = fixture.0.join(format!("work-{name}"));
+                fs::write(work.join("init.lua"), body).unwrap();
+                run(&work, &["add", "."]);
+                run(&work, &["commit", "-m", "v3"]);
+                run(&work, &["push"]);
+            }
+            let error = match prepare(&fixture.config(), &Operation::UpdateAll) {
+                Ok(_) => panic!("accepted invalid multi-plugin update"),
+                Err(error) => error,
+            };
+            assert!(error.contains("two.item"), "{error}");
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_v2);
+            assert_eq!(fs::read(fixture.config()).unwrap(), config);
+            assert!(fixture.0.join("clock/plugin.toml").exists());
+
+            let work = fixture.0.join("work-two");
+            fs::write(
+                work.join("plugin.toml"),
+                "id='renamed'\nversion='1'\napi_version=1\n",
+            )
+            .unwrap();
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", "renamed"]);
+            run(&work, &["push"]);
+            let error = match prepare(&fixture.config(), &Operation::UpdateAll) {
+                Ok(_) => panic!("accepted changed plugin ID"),
+                Err(error) => error,
+            };
+            assert!(error.contains("ID changed"), "{error}");
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_v2);
+            fs::rename(remotes.join("two.git"), remotes.join("offline.git")).unwrap();
+            let error = match prepare(&fixture.config(), &Operation::UpdateAll) {
+                Ok(_) => panic!("accepted missing remote"),
+                Err(error) => error,
+            };
+            assert!(error.contains("fetch"), "{error}");
+            assert_eq!(fs::read(&lock_path).unwrap(), lock_v2);
+            let (_, locked) =
+                crate::load_resolved_config(&fixture.config(), packages::Mode::ReadOnly).unwrap();
+            for path in &locked.unwrap().paths[1..] {
+                assert!(fs::read_to_string(path.join("init.lua"))
+                    .unwrap()
+                    .contains("v2"));
+            }
+        });
+    }
+
+    #[test]
+    fn update_all_keeps_absent_or_unchanged_lock_for_local_packages() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.config(),
+            "packages=['clock']\n[plugins.clock]\nformat='suggested'\n",
+        )
+        .unwrap();
+        let original = fs::read(fixture.config()).unwrap();
+        let lock = fixture.0.join(".config.toml.barman.lock");
+        prepare(&fixture.config(), &Operation::UpdateAll)
+            .unwrap()
+            .publication
+            .commit()
+            .unwrap();
+        assert!(!lock.exists());
+        assert_eq!(fs::read(fixture.config()).unwrap(), original);
+        let lock_bytes = b"version=1\n[packages]\n# retain formatting\n";
+        fs::write(&lock, lock_bytes).unwrap();
+        prepare(&fixture.config(), &Operation::UpdateAll)
+            .unwrap()
+            .publication
+            .commit()
+            .unwrap();
+        assert_eq!(fs::read(&lock).unwrap(), lock_bytes);
+    }
+
+    #[test]
+    fn update_rejects_local_source() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.config(),
+            "packages=['clock']\n[plugins.clock]\nformat='suggested'\n",
+        )
+        .unwrap();
+        let error = match prepare(&fixture.config(), &Operation::Update { id: "clock".into() }) {
+            Err(error) => error,
+            Ok(_) => panic!("updated local source"),
+        };
+        assert!(error.contains("local"));
+    }
+
+    #[test]
+    fn add_preserves_existing_user_values_when_seeding() {
+        let fixture = Fixture::new();
+        fs::write(fixture.config(), "packages=[]\n[plugins.clock]\nformat='user' # keep\n[plugins.clock.nested]\nchosen=9\n").unwrap();
+        fs::write(
+            fixture.0.join("clock/config.toml"),
+            "[plugins.clock]\nformat='suggested'\n[plugins.clock.nested]\nchosen=1\nadded=true\n",
+        )
+        .unwrap();
+        fs::write(fixture.0.join("clock/init.lua"), "return {init=function(c) assert(c.format=='user' and c.nested.chosen==9 and c.nested.added==true) end,items={{id='time'}}}").unwrap();
+        let candidate = prepare(&fixture.config(), &fixture.operation()).unwrap();
+        candidate.publication.commit().unwrap();
+        let text = fs::read_to_string(fixture.config()).unwrap();
+        assert!(text.contains("format='user' # keep"));
+        let config: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            config.plugins["clock"]["nested"]["chosen"].as_integer(),
+            Some(9)
+        );
+        assert_eq!(
+            config.plugins["clock"]["nested"]["added"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn add_rejects_bad_suggested_layout_without_publication() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.0.join("clock/config.toml"),
+            "[layout]\nright=['clock.missing']\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.0.join("clock/init.lua"),
+            "return {items={{id='time'}}}",
+        )
+        .unwrap();
+        let before = fs::read(fixture.config()).unwrap();
+        let error = match prepare(&fixture.config(), &fixture.operation()) {
+            Ok(_) => panic!("accepted invalid layout"),
+            Err(error) => error,
+        };
+        assert!(error.contains("clock.missing"), "{error}");
+        assert_eq!(fs::read(fixture.config()).unwrap(), before);
+        assert!(!fixture.0.join(".config.toml.barman.lock").exists());
+    }
+}

@@ -1,9 +1,14 @@
 #[cfg(target_os = "macos")]
 mod bar;
+mod changeset;
 mod daemon;
+mod management;
+mod packages;
 mod server;
 
-use barman_core::{load_config, resolve_path, validate_layout, Config, Error, Item, Manifest};
+#[cfg(test)]
+use barman_core::load_config;
+use barman_core::{resolve_path, validate_layout, Config, Error, Item, Manifest};
 use barman_plugin::{load_parallel, PluginHandle};
 use serde::Serialize;
 use std::{
@@ -45,17 +50,46 @@ fn make_session(
         groups,
         plugins,
         explicit_layout: config.layout.is_some(),
+        publication: None,
     }
+}
+
+fn load_resolved_config(
+    path: &Path,
+    mode: packages::Mode,
+) -> Result<(Config, Option<packages::Prepared>), String> {
+    let bytes = packages::snapshot(path)?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|error| format!("invalid config encoding: {error}"))?;
+    let config: Config = toml::from_str(text)
+        .map_err(|error| format!("invalid config {}: {error}", path.display()))?;
+    barman_core::validate_bar_config(&config.bar).map_err(|error| error.to_string())?;
+    let prepared = if config
+        .packages
+        .iter()
+        .any(|source| source.starts_with("git:"))
+    {
+        let prepared = packages::prepare(path, &config.packages, mode)?;
+        if !prepared.matches_config(&bytes) {
+            return Err("config changed while packages were being prepared".into());
+        }
+        Some(prepared)
+    } else {
+        None
+    };
+    Ok((config, prepared))
 }
 
 #[cfg(target_os = "macos")]
 fn load_candidate(path: &Path) -> Result<bar::Session, String> {
-    let config = load_config(path).map_err(|e| e.to_string())?;
-    barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
-    if config.packages.is_empty() {
-        return Err(Error::EmptyPackages.to_string());
-    }
-    let Inspection { report, runtimes } = inspect_config(&config, path);
+    let (config, prepared) = load_resolved_config(path, packages::Mode::Install)?;
+    let Inspection { report, runtimes } = inspect_config_with_paths(
+        &config,
+        path,
+        prepared
+            .as_ref()
+            .map(|candidate| candidate.paths.as_slice()),
+    );
     let errors = report_errors(&report);
     if !errors.is_empty() {
         for mut runtime in runtimes {
@@ -64,7 +98,27 @@ fn load_candidate(path: &Path) -> Result<bar::Session, String> {
         return Err(errors.join("; "));
     }
     let groups = render_groups(&config, &report);
-    Ok(make_session(config, groups, runtimes))
+    let mut session = make_session(config, groups, runtimes);
+    session.publication = prepared;
+    Ok(session)
+}
+
+#[cfg(target_os = "macos")]
+fn load_host_candidate(
+    path: &Path,
+    request: Option<management::Request>,
+) -> Result<bar::Session, String> {
+    let Some(request) = request else {
+        return load_candidate(path);
+    };
+    if management::canonical_config(path)?.as_path() != Path::new(&request.config_path) {
+        return Err("running host uses a different config path".into());
+    }
+    let candidate = management::prepare(path, &request.operation)?;
+    let groups = render_groups(&candidate.config, &candidate.inspection.report);
+    let mut session = make_session(candidate.config, groups, candidate.inspection.runtimes);
+    session.publication = Some(candidate.publication);
+    Ok(session)
 }
 
 fn install_launch_agent(args: &[String]) -> Result<(), String> {
@@ -282,9 +336,13 @@ fn main() {
 }
 fn run(args: Vec<String>) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: barman <check|inspect|run|server> [options]".into());
+        return Err("usage: barman <check|inspect|run|server|plugin> [options]".into());
     }
     let command = &args[0];
+    if command == "plugin" {
+        println!("{}", management::run(&args[1..])?);
+        return Ok(());
+    }
     if command == "server" {
         let output = server::run(&args[1..])?;
         if !output.is_empty() {
@@ -294,6 +352,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     if command != "check" && command != "inspect" && command != "run" {
         return Err(format!("unknown command `{command}`"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    if command == "run" {
+        return Err("barman run currently requires macOS and AppKit".into());
     }
     let mut path = None;
     let mut json = false;
@@ -318,14 +380,27 @@ fn run(args: Vec<String>) -> Result<(), String> {
     } else {
         None
     };
-    let config = load_config(&path).map_err(|e| e.to_string())?;
-    barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
-    if config.packages.is_empty() {
-        return Err(Error::EmptyPackages.to_string());
-    }
-    let Inspection { report, runtimes } = inspect_config(&config, &path);
+    let mode = if command == "run" {
+        packages::Mode::Install
+    } else {
+        packages::Mode::ReadOnly
+    };
+    let (config, mut prepared) = load_resolved_config(&path, mode)?;
+    let Inspection { report, runtimes } = inspect_config_with_paths(
+        &config,
+        &path,
+        prepared
+            .as_ref()
+            .map(|candidate| candidate.paths.as_slice()),
+    );
     let errors = report_errors(&report);
     if command == "run" {
+        if prepared.is_some() && !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        if let Some(candidate) = prepared.take() {
+            candidate.commit()?;
+        }
         for error in &errors {
             eprintln!("barman: {error}");
         }
@@ -333,7 +408,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         let groups = render_groups(&config, &report);
         let session = make_session(config, groups, runtimes);
         #[cfg(target_os = "macos")]
-        return bar::run_host(session, runtime, path, Arc::new(load_candidate));
+        return bar::run_host(session, runtime, path, Arc::new(load_host_candidate));
         #[cfg(not(target_os = "macos"))]
         {
             let _ = runtime;
@@ -434,18 +509,35 @@ struct PackageSlot {
     items: Vec<Item>,
 }
 
+#[cfg(test)]
 fn inspect_config(config: &Config, config_path: &Path) -> Inspection {
+    inspect_config_with_paths(config, config_path, None)
+}
+
+fn inspect_config_with_paths(
+    config: &Config,
+    config_path: &Path,
+    package_paths: Option<&[PathBuf]>,
+) -> Inspection {
     let mut slots: Vec<_> = config
         .packages
         .iter()
-        .map(
-            |configured_path| match resolve_path(config_path, configured_path) {
+        .enumerate()
+        .map(|(index, configured_path)| {
+            match match package_paths {
+                Some(paths) => paths.get(index).cloned().ok_or_else(|| {
+                    format!("missing resolved path for package `{configured_path}`")
+                }),
+                None => {
+                    resolve_path(config_path, configured_path).map_err(|error| error.to_string())
+                }
+            } {
                 Err(error) => PackageSlot {
                     id: None,
                     path: configured_path.clone(),
                     local_path: None,
                     manifest: None,
-                    error: Some(error.to_string()),
+                    error: Some(error),
                     items: Vec::new(),
                 },
                 Ok(local_path) => match barman_core::load_manifest(&local_path.join("plugin.toml"))
@@ -473,8 +565,8 @@ fn inspect_config(config: &Config, config_path: &Path) -> Inspection {
                         }
                     }
                 },
-            },
-        )
+            }
+        })
         .collect();
 
     let mut by_id = HashMap::<String, Vec<usize>>::new();
@@ -676,6 +768,150 @@ mod tests {
             foreground: None,
             background: None,
         }
+    }
+
+    #[test]
+    fn inspection_resolves_local_paths_and_preserves_supplied_path_order() {
+        let root = env::temp_dir().join(format!("barman-resolved-paths-{}", process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["first", "second"] {
+            let package = root.join(name);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("plugin.toml"),
+                format!("id='{name}'\nversion='1'\napi_version=1\n"),
+            )
+            .unwrap();
+            std::fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+        }
+        let path = root.join("config.toml");
+        std::fs::write(&path, "packages=['first','second']\n").unwrap();
+        let config = load_config(&path).unwrap();
+        let local = inspect_config(&config, &path);
+        assert_eq!(
+            local
+                .report
+                .packages
+                .iter()
+                .map(|p| p.id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("first"), Some("second")]
+        );
+        drop(local);
+        let supplied = inspect_config_with_paths(
+            &config,
+            &path,
+            Some(&[root.join("second"), root.join("first")]),
+        );
+        assert_eq!(
+            supplied
+                .report
+                .packages
+                .iter()
+                .map(|p| p.id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("second"), Some("first")]
+        );
+        drop(supplied);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn git_candidate_installs_only_on_commit_and_restarts_from_locked_copy() {
+        use std::{fs, process::Command, time::SystemTime};
+        let root = env::temp_dir().join(format!(
+            "barman-git-candidate-{}-{:?}",
+            process::id(),
+            SystemTime::now()
+        ));
+        fs::create_dir(&root).unwrap();
+        let repo = root.join("repo.git");
+        let work = root.join("work");
+        fs::create_dir(&work).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&root, &["init", "--bare", repo.to_str().unwrap()]);
+        run(&work, &["init"]);
+        run(&work, &["config", "user.name", "Barman Test"]);
+        run(&work, &["config", "user.email", "test@example.invalid"]);
+        fs::write(
+            work.join("plugin.toml"),
+            "id='fixture'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(
+            work.join("init.lua"),
+            "return {items={{id='alpha'},{id='beta'}}}",
+        )
+        .unwrap();
+        run(&work, &["add", "."]);
+        run(&work, &["commit", "-m", "initial"]);
+        run(&work, &["branch", "-M", "main"]);
+        run(&work, &["push", repo.to_str().unwrap(), "main"]);
+        run(
+            &root,
+            &[
+                "--git-dir",
+                repo.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ],
+        );
+        let config_path = root.join("config.toml");
+        let config = "packages=['git:github.com/test/package']\n";
+        fs::write(&config_path, config).unwrap();
+        packages::with_test_rewrite("https://github.com/test/package.git", &repo, || {
+            let mut candidate = load_candidate(&config_path).unwrap();
+            assert_eq!(candidate.groups[2].len(), 2);
+            let lock = root.join(".config.toml.barman.lock");
+            assert!(!lock.exists());
+            candidate.publication.take().unwrap().commit().unwrap();
+            let original_lock = fs::read(&lock).unwrap();
+            drop(candidate);
+
+            fs::write(
+                &config_path,
+                format!("{config}[layout]\nright=['fixture.alpha']\n"),
+            )
+            .unwrap();
+            let explicit = load_candidate(&config_path).unwrap();
+            assert_eq!(explicit.groups[2].len(), 1);
+            assert_eq!(explicit.groups[2][0].0, "fixture.alpha");
+            drop(explicit);
+            assert_eq!(fs::read(&lock).unwrap(), original_lock);
+
+            fs::write(
+                &config_path,
+                format!("{config}[layout]\nright=['missing.item']\n"),
+            )
+            .unwrap();
+            assert!(load_candidate(&config_path)
+                .err()
+                .unwrap()
+                .contains("unknown item"));
+            assert_eq!(fs::read(&lock).unwrap(), original_lock);
+            fs::write(&config_path, config).unwrap();
+            fs::rename(&repo, root.join("offline.git")).unwrap();
+            let offline = load_candidate(&config_path).unwrap();
+            assert_eq!(offline.groups[2].len(), 2);
+            drop(offline);
+        });
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w", root.to_str().unwrap()])
+            .status();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "macos")]

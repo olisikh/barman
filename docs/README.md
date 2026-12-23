@@ -6,11 +6,15 @@
 
 **Still unverified or incomplete:** a blocked plugin native call cannot be killed; dropping/retiring its worker is nonblocking, not termination. Milestone 5 package-management acceptance was verified against the private hosted `olisikh/clock.barman` plugin and isolated hosts; minimum macOS version selection remains future work. Milestone 4's login startup, server controls, staged reload, and recovery paths were verified, including a real logout/login.
 
+**Next planned milestone:** milestone 6, widget styling and interaction. The user-owned theme, typed item style, custom font/icon, and rich event design is recorded in [ADR 0001](adr/0001-widget-styling-and-interaction.md); implementation units are listed in the [roadmap](roadmap.md).
+
 ## Roadmap and references
 
 - [Roadmap to MVP](roadmap.md): milestone status, scope and completion criteria.
 - [Implementation learnings](learnings.md): evidence-backed discoveries and unresolved issues from milestone work.
 - [Architecture and decisions](architecture.md): trust model, API boundaries, current choices and deferred choices.
+- [ADR 0001: Widget styling and interaction](adr/0001-widget-styling-and-interaction.md): planned user themes, item style contract, fonts/icons, and event/handler model.
+- [Glossary](../GLOSSARY.md): canonical terms for items, themes, styles, states, events, and handlers.
 - [Configuration reference](configuration.md): actual TOML shape and resolution rules, plus operational commands.
 - [Plugin API](plugin-api.md): manifest and Lua entrypoint contract.
 - [Performance fixture](performance.md): repeatable startup and callback measurements, including the recorded machine and fixture size.

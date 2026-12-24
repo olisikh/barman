@@ -474,3 +474,109 @@ fn layered_defaults_apply_beneath_user_config_and_cli_edits_materialize_layout()
     assert!(updated.contains("right"), "{updated}");
     assert!(updated.contains("healthy.item"), "{updated}");
 }
+
+#[test]
+fn missing_config_uses_defaults_and_cli_creates_the_user_config() {
+    let root = TempDir::new();
+    let home = root.path().join("home");
+    let plugin = root.path().join("demo");
+    fs::create_dir_all(home.join(".config/barman")).unwrap();
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        plugin.join("plugin.toml"),
+        "id='demo'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("init.lua"),
+        "return {items={{id='one', content={type='text', text='hello'}}}}",
+    )
+    .unwrap();
+    fs::write(
+        home.join(".config/barman/default.toml"),
+        format!(
+            "packages=[{:?}]\n[bar]\nheight=30\n[layout]\nright=['demo.one']\n",
+            plugin.display().to_string()
+        ),
+    )
+    .unwrap();
+    let config = home.join(".config/barman/config.toml");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &home)
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 package(s), 1 visible item(s)"));
+    assert!(!config.exists());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &home)
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &home)
+        .args(["config", "layout", "move", "demo.one", "left"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let created = fs::read_to_string(&config).unwrap();
+    assert!(created.contains("demo.one"), "{created}");
+    assert!(created.contains("left"), "{created}");
+    assert!(fs::read_to_string(home.join(".config/barman/default.toml"))
+        .unwrap()
+        .contains("right"));
+}
+
+#[test]
+fn empty_environment_without_any_config_is_valid() {
+    let root = TempDir::new();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &home)
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("0 package(s), 0 visible item(s)"));
+    assert!(!home.join(".config").exists());
+    for action in [
+        &["config", "show"][..],
+        &["config", "layout", "show"][..],
+        &["config", "view", "--json"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+            .env("HOME", &home)
+            .args(action)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}{}",
+            action,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

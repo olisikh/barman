@@ -54,7 +54,7 @@ The repository is a Nix flake with the `barman` package and a nix-darwin module 
 }
 ```
 
-The package is available as `packages.<system>.default` (and `barman`) and through `overlays.default`. The darwin module owns the package installation and the `com.barman.agent` LaunchAgent; `services.barman.configFile` defaults to `~/.config/barman/config.toml` and remains user-managed so `barman plugin` can continue editing it.
+The package is available as `packages.<system>.default` (and `barman`) and through `overlays.default`. The darwin module owns the package installation and the `com.barman.agent` LaunchAgent; `services.barman.configFile` defaults to `~/.config/barman/config.toml` and remains user-managed so `barman plugin` can continue editing it. The user config does not need to exist for Barman to start: a missing file is an empty user layer over `default.toml` or built-in defaults, and the first CLI mutation creates it.
 
 For Nix-first defaults, set `services.barman.defaults` to a TOML attrset. The module generates a read-only `default.toml` and installs it beside `config.toml`; Barman merges `config.toml` over that seed, while CLI changes still write only to the writable user config. `defaults` is empty by default, which preserves single-file configuration.
 

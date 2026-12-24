@@ -51,7 +51,7 @@ pub struct Prepared {
     original_lock: LockFile,
     lock_path: PathBuf,
     config_path: PathBuf,
-    config_snapshot: Vec<u8>,
+    config_snapshot: Option<Vec<u8>>,
     defaults_snapshot: Option<Vec<u8>>,
     lock_snapshot: Option<Vec<u8>>,
     _writer_lock: Option<StateLock>,
@@ -658,8 +658,7 @@ fn prepare_after_lock(
         }
         recover_locked(config_path, &lock_path, &journal)?;
     }
-    let config_snapshot =
-        fs::read(config_path).map_err(|e| format!("read config {}: {e}", config_path.display()))?;
+    let config_snapshot = read_optional_config(config_path)?;
     let defaults_snapshot = crate::layers::read_defaults(config_path)?;
     let lock_snapshot = read_optional(&lock_path)?;
     if mode == Mode::ReadOnly && writer_lock.is_none() && file_exists(&writer_lock_path)? {
@@ -754,8 +753,8 @@ fn prepare_after_lock(
 }
 
 impl Prepared {
-    pub fn matches_config(&self, bytes: &[u8], defaults: Option<&[u8]>) -> bool {
-        self.config_snapshot == bytes && self.defaults_snapshot.as_deref() == defaults
+    pub fn matches_config(&self, config: Option<&[u8]>, defaults: Option<&[u8]>) -> bool {
+        self.config_snapshot.as_deref() == config && self.defaults_snapshot.as_deref() == defaults
     }
 
     /// Return indices of Git declarations, excluding local packages.
@@ -804,8 +803,7 @@ impl Prepared {
         if !self.writable {
             return Err("cannot commit a read-only package preparation".into());
         }
-        let current_config =
-            fs::read(&self.config_path).map_err(|e| format!("recheck config: {e}"))?;
+        let current_config = read_optional_config(&self.config_path)?;
         let current_defaults = crate::layers::read_defaults(&self.config_path)?;
         let current_lock = read_optional(&self.lock_path)?;
         if current_config != self.config_snapshot
@@ -862,7 +860,7 @@ impl Prepared {
 #[derive(Deserialize, Serialize)]
 struct Journal {
     version: u32,
-    config_before: Vec<u8>,
+    config_before: Option<Vec<u8>>,
     config_after: Vec<u8>,
     lock_before: Option<Vec<u8>>,
     lock_after: Vec<u8>,
@@ -889,14 +887,39 @@ fn file_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Read a config while excluding a cooperating publication. A missing writer
-/// lock is checked again after the read because writers never remove that file.
-/// This retains read-only behavior for configs that have never been managed.
-pub fn snapshot(config_path: &Path) -> Result<Vec<u8>, String> {
-    snapshot_after_read(config_path, || {})
+/// Read a config file, distinguishing a missing file from an existing empty file.
+/// A dangling symlink is an error rather than an absent configuration.
+fn read_optional_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(path) {
+                Ok(_) => Err(format!("read config {}: {error}", path.display())),
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(None)
+                }
+                Err(metadata_error) => Err(format!(
+                    "inspect config {}: {metadata_error}",
+                    path.display()
+                )),
+            }
+        }
+        Err(error) => Err(format!("read config {}: {error}", path.display())),
+    }
 }
 
-fn snapshot_after_read(config_path: &Path, after_read: impl FnOnce()) -> Result<Vec<u8>, String> {
+/// Read the optional user config while excluding a cooperating publication. A
+/// missing writer lock is checked again after the read because writers never
+/// remove that file. This retains read-only behavior for configs that have never
+/// been managed, and returns `None` when the user has not created a config yet.
+pub(crate) fn snapshot_optional(config_path: &Path) -> Result<Option<Vec<u8>>, String> {
+    snapshot_optional_after_read(config_path, || {})
+}
+
+fn snapshot_optional_after_read(
+    config_path: &Path,
+    after_read: impl FnOnce(),
+) -> Result<Option<Vec<u8>>, String> {
     let mut after_read = Some(after_read);
     let parent = config_path
         .parent()
@@ -915,8 +938,7 @@ fn snapshot_after_read(config_path: &Path, after_read: impl FnOnce()) -> Result<
             recover(config_path)?;
             continue;
         }
-        let bytes = fs::read(config_path)
-            .map_err(|e| format!("read config {}: {e}", config_path.display()))?;
+        let bytes = read_optional_config(config_path)?;
         if let Some(after_read) = after_read.take() {
             after_read();
         }
@@ -926,6 +948,16 @@ fn snapshot_after_read(config_path: &Path, after_read: impl FnOnce()) -> Result<
         return Ok(bytes);
     }
     Err("config changed repeatedly while acquiring a consistent snapshot".into())
+}
+
+/// Read the user config as bytes, treating an absent file as an empty user layer.
+pub fn snapshot(config_path: &Path) -> Result<Vec<u8>, String> {
+    snapshot_optional(config_path).map(|bytes| bytes.unwrap_or_default())
+}
+
+#[cfg(test)]
+fn snapshot_after_read(config_path: &Path, after_read: impl FnOnce()) -> Result<Vec<u8>, String> {
+    snapshot_optional_after_read(config_path, after_read).map(|bytes| bytes.unwrap_or_default())
 }
 
 /// Finish an authorized interrupted config/lock publication, if one exists.
@@ -984,10 +1016,6 @@ fn sync_parent(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("sync transaction directory {}: {e}", parent.display()))
 }
 
-fn read_safe_config(path: &Path) -> Result<Vec<u8>, String> {
-    read_optional(path)?.ok_or_else(|| format!("config disappeared: {}", path.display()))
-}
-
 fn recover_locked(config_path: &Path, lock_path: &Path, journal_path: &Path) -> Result<(), String> {
     let Some(bytes) = read_optional(journal_path)? else {
         return Ok(());
@@ -998,12 +1026,13 @@ fn recover_locked(config_path: &Path, lock_path: &Path, journal_path: &Path) -> 
             journal_path.display()
         )
     })?;
-    if journal.version != 1 {
+    if journal.version != 2 {
         return Err("unsupported transaction journal version".into());
     }
-    let config = read_safe_config(config_path)?;
+    let config = read_optional_config(config_path)?;
     let lock = read_optional(lock_path)?;
-    if (config != journal.config_before && config != journal.config_after)
+    if (config != journal.config_before
+        && config.as_deref() != Some(journal.config_after.as_slice()))
         || (lock != journal.lock_before && lock.as_deref() != Some(journal.lock_after.as_slice()))
     {
         return Err("transaction recovery stopped: config or lock was changed externally; preserve the journal and resolve the conflict manually".into());
@@ -1013,19 +1042,23 @@ fn recover_locked(config_path: &Path, lock_path: &Path, journal_path: &Path) -> 
         atomic_write(lock_path, &journal.lock_after, 0o600)?;
     }
     inject_transaction_failure("after_lock")?;
-    if config != journal.config_after {
+    if config.as_deref() != Some(journal.config_after.as_slice()) {
         // If a user tightened permissions after the interruption, recovery
-        // must not restore a broader mode recorded before that change.
+        // must not restore a broader mode recorded before that change. A config
+        // that did not exist before the transaction is created with the
+        // transaction's private mode.
         use std::os::unix::fs::PermissionsExt;
-        let current_mode = fs::symlink_metadata(config_path)
-            .map_err(|e| format!("inspect config permissions during recovery: {e}"))?
-            .permissions()
-            .mode();
-        atomic_write(
-            config_path,
-            &journal.config_after,
-            journal.config_mode & current_mode & 0o777,
-        )?;
+        let mode = match &config {
+            Some(_) => {
+                let current_mode = fs::symlink_metadata(config_path)
+                    .map_err(|e| format!("inspect config permissions during recovery: {e}"))?
+                    .permissions()
+                    .mode();
+                journal.config_mode & current_mode & 0o777
+            }
+            None => journal.config_mode,
+        };
+        atomic_write(config_path, &journal.config_after, mode)?;
     }
     inject_transaction_failure("after_config")?;
     sync_parent(config_path)?;
@@ -1037,7 +1070,7 @@ fn recover_locked(config_path: &Path, lock_path: &Path, journal_path: &Path) -> 
 
 fn commit_config_and_lock(prepared: &Prepared, config: &[u8], lock: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let current = read_safe_config(&prepared.config_path)?;
+    let current = read_optional_config(&prepared.config_path)?;
     let current_defaults = crate::layers::read_defaults(&prepared.config_path)?;
     let current_lock = read_optional(&prepared.lock_path)?;
     if current != prepared.config_snapshot
@@ -1046,22 +1079,28 @@ fn commit_config_and_lock(prepared: &Prepared, config: &[u8], lock: &[u8]) -> Re
     {
         return Err("config or package lock changed while packages were being prepared".into());
     }
-    let metadata =
-        fs::symlink_metadata(&prepared.config_path).map_err(|e| format!("inspect config: {e}"))?;
-    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
-        return Err("refusing unsafe config path".into());
-    }
+    let config_mode = match &current {
+        Some(_) => {
+            let metadata = fs::symlink_metadata(&prepared.config_path)
+                .map_err(|e| format!("inspect config: {e}"))?;
+            if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err("refusing unsafe config path".into());
+            }
+            metadata.permissions().mode() & 0o777
+        }
+        None => 0o600,
+    };
     let journal_path = journal_path(&prepared.config_path)?;
     if read_optional(&journal_path)?.is_some() {
         return Err("a previous package transaction needs recovery".into());
     }
     let journal = Journal {
-        version: 1,
+        version: 2,
         config_before: current,
         config_after: config.to_vec(),
         lock_before: current_lock,
         lock_after: lock.to_vec(),
-        config_mode: metadata.permissions().mode() & 0o777,
+        config_mode,
     };
     let bytes = serde_json::to_vec(&journal).map_err(|e| format!("serialize transaction: {e}"))?;
     inject_transaction_failure("before_journal")?;
@@ -1197,6 +1236,65 @@ mod tests {
     }
 
     #[test]
+    fn missing_config_is_an_empty_user_layer_and_can_be_created_by_a_transaction() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        fs::remove_file(&config).unwrap();
+        assert_eq!(snapshot_optional(&config).unwrap(), None);
+        assert_eq!(snapshot(&config).unwrap(), b"");
+        let read_only = prepare(&config, &[], Mode::ReadOnly).unwrap();
+        assert!(read_only.matches_config(None, None));
+
+        let desired = b"packages=[]\n# created\n";
+        let mut prepared = prepare(&config, &[], Mode::Install).unwrap();
+        prepared.set_config(desired.to_vec());
+        prepared.commit().unwrap();
+        assert_eq!(fs::read(&config).unwrap(), desired);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn transaction_creating_missing_config_recovers_each_failpoint() {
+        for step in [
+            "before_journal",
+            "intent_sync",
+            "before_lock",
+            "after_lock",
+            "after_config",
+            "after_journal_removal",
+        ] {
+            let fixture = Fixture::new();
+            let config = fixture.config();
+            fs::remove_file(&config).unwrap();
+            let desired = b"packages=[]\n# create transaction\n";
+            let mut prepared = prepare(&config, &[], Mode::Install).unwrap();
+            prepared.set_config(desired.to_vec());
+            TEST_TRANSACTION_FAILURE.with(|failure| *failure.borrow_mut() = Some(step.into()));
+            let error = prepared.commit().unwrap_err();
+            TEST_TRANSACTION_FAILURE.with(|failure| *failure.borrow_mut() = None);
+            let journal = journal_path(&config).unwrap();
+            if step == "before_journal" {
+                assert!(!error.contains("unknown"), "{step}: {error}");
+                assert!(!config.exists());
+                assert!(!journal.exists());
+            } else {
+                assert!(error.contains("outcome unknown"), "{step}: {error}");
+                assert_eq!(snapshot(&config).unwrap(), desired, "recovery after {step}");
+                assert!(!journal.exists(), "journal remained after {step}");
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[test]
     fn snapshot_retries_if_first_writer_appears_during_read() {
         let fixture = Fixture::new();
         let config = fixture.config();
@@ -1253,8 +1351,8 @@ mod tests {
         let (lock_path, _, _) = paths_for_config(&config).unwrap();
         let lock_before = read_optional(&lock_path).unwrap();
         let journal = Journal {
-            version: 1,
-            config_before: candidate.clone(),
+            version: 2,
+            config_before: Some(candidate.clone()),
             config_after: original.clone(),
             lock_before,
             lock_after: b"version = 1\n[packages]\n".to_vec(),
@@ -1312,8 +1410,8 @@ mod tests {
         let fixture = Fixture::new();
         let config = fixture.config();
         let journal = Journal {
-            version: 1,
-            config_before: fs::read(&config).unwrap(),
+            version: 2,
+            config_before: Some(fs::read(&config).unwrap()),
             config_after: b"packages=['new']\n".to_vec(),
             lock_before: None,
             lock_after: b"version=1\n[packages]\n".to_vec(),

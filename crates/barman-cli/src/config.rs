@@ -61,7 +61,9 @@ fn config_path(args: &[String]) -> Result<String, String> {
 
 fn config_show(args: &[String]) -> Result<String, String> {
     let path = config_argument(args)?;
-    let bytes = packages::snapshot(&path)?;
+    let Some(bytes) = packages::snapshot_optional(&path)? else {
+        return Ok(String::new());
+    };
     let mut text =
         String::from_utf8(bytes).map_err(|error| format!("invalid config encoding: {error}"))?;
     if !text.ends_with('\n') {

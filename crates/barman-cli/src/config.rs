@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::{
     management::{self, LayoutMoveTarget, Operation, Widget},
-    packages, Config,
+    packages,
 };
 
 #[derive(Clone, Copy)]
@@ -192,11 +192,7 @@ fn layout_command(args: &[String]) -> Result<String, String> {
 
 fn layout_show(args: &[String]) -> Result<String, String> {
     let path = config_argument(args)?;
-    let bytes = packages::snapshot(&path)?;
-    let text =
-        std::str::from_utf8(&bytes).map_err(|error| format!("invalid config encoding: {error}"))?;
-    let config: Config =
-        toml::from_str(text).map_err(|error| format!("invalid config: {error}"))?;
+    let config = crate::layers::load(&path)?;
     let mut output = String::new();
     for (name, items) in [
         ("left", &config.layout.left),

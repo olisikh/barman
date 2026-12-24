@@ -62,26 +62,37 @@ pub fn prepare(path: &Path, operation: &Operation) -> Result<Candidate, String> 
 
 fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, String> {
     let original = packages::snapshot(path)?;
+    let defaults = crate::layers::read_defaults(path)?;
+    let old_config = crate::layers::merge(&original, defaults.as_deref(), path)?;
     let text =
         std::str::from_utf8(&original).map_err(|e| format!("invalid config encoding: {e}"))?;
-    let old_config: Config = toml::from_str(text).map_err(|e| format!("invalid config: {e}"))?;
     let mut changes = Changeset::parse(text)?;
     match operation {
         Operation::Install { source, .. } => {
             if source.is_empty() {
                 return Err("package source must not be empty".into());
             }
+            changes.set_packages(&old_config.packages)?;
+            changes.set_layout(&old_config.layout)?;
             changes.add_package(source)?;
         }
         Operation::LayoutMove { item, target } => {
+            changes.set_layout(&old_config.layout)?;
             changes.move_layout_item(&old_config.layout, item, target)?;
+        }
+        Operation::Select { .. } => {
+            changes.set_layout(&old_config.layout)?;
+        }
+        Operation::Remove { .. } => {
+            changes.set_packages(&old_config.packages)?;
+            changes.set_layout(&old_config.layout)?;
         }
         _ => {}
     }
-    let proposed: Config =
-        toml::from_str(&changes.render()).map_err(|e| format!("invalid candidate config: {e}"))?;
+    let proposed_text = changes.render();
+    let proposed = crate::layers::merge(proposed_text.as_bytes(), defaults.as_deref(), path)?;
     let mut publication = packages::prepare(path, &proposed.packages, packages::Mode::Install)?;
-    if !publication.matches_config(&original) {
+    if !publication.matches_config(&original, defaults.as_deref()) {
         return Err("config changed while the candidate was being prepared".into());
     }
     let seed = match operation {
@@ -144,8 +155,7 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         }
     };
     let mut candidate_text = changes.render();
-    let mut config: Config =
-        toml::from_str(&candidate_text).map_err(|e| format!("invalid candidate config: {e}"))?;
+    let mut config = crate::layers::merge(candidate_text.as_bytes(), defaults.as_deref(), path)?;
     barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
     let mut inspection = crate::inspect_config_with_paths(&config, path, Some(&publication.paths));
     let errors = crate::report_errors(&inspection.report);
@@ -175,8 +185,7 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         let placements = compute_placements(&inspection, id, widgets, suggestions)?;
         apply_widget_selection(&mut changes, &inspection, id, &placements)?;
         candidate_text = changes.render();
-        config = toml::from_str(&candidate_text)
-            .map_err(|e| format!("invalid candidate config: {e}"))?;
+        config = crate::layers::merge(candidate_text.as_bytes(), defaults.as_deref(), path)?;
         drop(inspection);
         inspection = crate::inspect_config_with_paths(&config, path, Some(&publication.paths));
         let errors = crate::report_errors(&inspection.report);
@@ -771,6 +780,94 @@ mod tests {
             Ok(_) => panic!("accepted self-relative move"),
         };
         assert!(error.contains("itself"));
+    }
+
+    #[test]
+    fn layered_defaults_materialize_for_cli_mutations_and_removal() {
+        let fixture = Fixture::new();
+        let path = fixture.config();
+        let defaults = fixture.0.join("default.toml");
+        std::fs::write(
+            &defaults,
+            "packages = ['clock']\n[plugins.clock]\nformat = 'suggested'\n[style.'clock.time']\nforeground = '#ffffff'\n[layout]\nleft = ['clock.time']\n",
+        )
+        .unwrap();
+        std::fs::write(&path, "# retain\n").unwrap();
+
+        let inherited = crate::layers::load(&path).unwrap();
+        assert_eq!(inherited.packages, ["clock"]);
+        assert_eq!(inherited.layout.left, ["clock.time"]);
+        assert!(inherited.layered_defaults.style.contains("clock.time"));
+
+        let moved = prepare(
+            &path,
+            &Operation::LayoutMove {
+                item: "clock.time".into(),
+                target: LayoutMoveTarget::Section {
+                    section: "right".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.config.packages, ["clock"]);
+        assert_eq!(moved.config.layout.left, Vec::<String>::new());
+        assert_eq!(moved.config.layout.right, ["clock.time"]);
+        moved.publication.commit().unwrap();
+        let user = std::fs::read_to_string(&path).unwrap();
+        assert!(user.contains("# retain"));
+        assert!(std::fs::read_to_string(&defaults)
+            .unwrap()
+            .contains("left = ['clock.time']"));
+
+        let other = fixture.0.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(
+            other.join("plugin.toml"),
+            "id='other'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        std::fs::write(other.join("init.lua"), "return {items={{id='one'}}}").unwrap();
+        let installed = prepare(
+            &path,
+            &Operation::Install {
+                source: "other".into(),
+                widgets: vec![Widget {
+                    id: "one".into(),
+                    section: "left".into(),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(installed.config.packages, ["clock", "other"]);
+        assert_eq!(installed.config.layout.left, ["other.one"]);
+        assert_eq!(installed.config.layout.right, ["clock.time"]);
+        installed.publication.commit().unwrap();
+        let user_value: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let packages: Vec<_> = user_value["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(packages, ["clock", "other"]);
+
+        let removed = prepare(&path, &Operation::Remove { id: "clock".into() }).unwrap();
+        assert_eq!(removed.config.packages, ["other"]);
+        assert_eq!(removed.config.layout.left, ["other.one"]);
+        assert!(removed.config.layout.right.is_empty());
+        removed.publication.commit().unwrap();
+
+        let (config, prepared) =
+            crate::load_resolved_config(&path, packages::Mode::ReadOnly).unwrap();
+        let inspection = crate::inspect_config_with_paths(
+            &config,
+            &path,
+            prepared
+                .as_ref()
+                .map(|candidate| candidate.paths.as_slice()),
+        );
+        assert!(crate::report_errors(&inspection.report).is_empty());
     }
 
     #[test]

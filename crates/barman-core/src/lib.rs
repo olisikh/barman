@@ -9,6 +9,15 @@ use thiserror::Error;
 pub mod style;
 pub use style::*;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayeredDefaults {
+    /// Plugin settings that came from a lower-priority defaults file and
+    /// therefore may be ignored if the user overrides packages to remove them.
+    pub plugins: HashSet<String>,
+    /// Style overrides that came from a lower-priority defaults file.
+    pub style: HashSet<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -24,6 +33,8 @@ pub struct Config {
     pub style: BTreeMap<String, ItemStyleOverride>,
     #[serde(default)]
     pub bar: BarConfig,
+    #[serde(skip)]
+    pub layered_defaults: LayeredDefaults,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

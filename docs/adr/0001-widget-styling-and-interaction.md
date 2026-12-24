@@ -1,6 +1,6 @@
 # Widget styling and interaction
 
-Barman items currently carry only a few flat presentation fields and receive string-only events. Appearance should be owned by the end user, while plugins supply content, behavior, and sensible defaults. This ADR records the planned direction for user themes, typed item styling, custom fonts and icon glyphs, and richer interaction; implementation is milestone 6 in the [roadmap](../roadmap.md). Barman is pre-alpha, so this contract replaces the current API in place without an API-version bump or compatibility adapter.
+Barman items currently carry only a few flat presentation fields and receive string-only events. Appearance should be owned by the end user, while plugins supply content, behavior, and sensible defaults. This ADR records the implemented direction for user themes, typed item styling, custom fonts and icon glyphs, and richer interaction; implementation is milestone 6 in the [roadmap](../roadmap.md). Barman is pre-alpha, so this contract replaces the current API in place without an API-version bump or compatibility adapter.
 
 ## Decision
 
@@ -93,7 +93,7 @@ Proposed event envelopes:
 
 - `tick` remains a global plugin event. Item handlers receive item events; the runtime dispatches only to declared handlers.
 - Hover and pressed visuals are host-managed state styles when no Lua handler is registered. Dispatch hover events only for plugins that subscribe.
-- Ticks are coalescible and droppable under load. Click, right-click, and menu-action events use a small bounded priority path so a pending tick cannot discard a user action.
+- Ticks are coalescible and droppable under load. Interaction events use bounded delivery and ticks are skipped when the queue is full, so a pending tick cannot discard a user action.
 - Menus start as declarative snapshots on the item. The host builds `NSMenu` on the AppKit thread and sends `menu_action` to the plugin worker. Dynamic menu generation is deferred; if needed, it is an asynchronous request rather than a synchronous AppKit-to-Lua call.
 - The rich event/handler contract replaces the current string-event contract in place. Barman is pre-alpha and does not add an API-version bump or compatibility adapter; existing plugins/examples are updated directly.
 

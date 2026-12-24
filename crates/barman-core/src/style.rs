@@ -98,6 +98,14 @@ pub enum TextAlign {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContentAlign {
+    Start,
+    Center,
+    End,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
@@ -110,7 +118,6 @@ pub struct Style {
     pub border: Option<Border>,
     pub width: Option<u32>,
     pub align: Option<TextAlign>,
-    pub row_gap: Option<u32>,
 }
 
 impl Style {
@@ -124,7 +131,6 @@ impl Style {
             && self.border.is_none()
             && self.width.is_none()
             && self.align.is_none()
-            && self.row_gap.is_none()
     }
 
     pub fn merge(&mut self, patch: &Style) {
@@ -163,9 +169,6 @@ impl Style {
         }
         if patch.align.is_some() {
             self.align = patch.align;
-        }
-        if patch.row_gap.is_some() {
-            self.row_gap = patch.row_gap;
         }
     }
 }
@@ -255,29 +258,157 @@ pub struct IconSpec {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct RowStyle {
+pub struct ContentStyle {
     pub font: Option<FontSpec>,
     pub icon: Option<IconStyle>,
     pub foreground: Option<String>,
 }
 
-impl RowStyle {
+impl ContentStyle {
     pub fn is_empty(&self) -> bool {
         self.font.is_none() && self.icon.is_none() && self.foreground.is_none()
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Content {
+    Row {
+        #[serde(default)]
+        gap: Option<u32>,
+        #[serde(default)]
+        align: Option<ContentAlign>,
+        #[serde(default)]
+        children: Vec<Content>,
+    },
+    Column {
+        #[serde(default)]
+        gap: Option<u32>,
+        #[serde(default)]
+        align: Option<ContentAlign>,
+        #[serde(default)]
+        children: Vec<Content>,
+    },
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "ContentStyle::is_empty")]
+        style: ContentStyle,
+    },
+    Icon {
+        icon: Icon,
+        #[serde(default, skip_serializing_if = "ContentStyle::is_empty")]
+        style: ContentStyle,
+    },
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Self::Row {
+            gap: None,
+            align: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+impl Content {
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            Self::Row { children, .. } | Self::Column { children, .. } => {
+                children.iter().map(Self::leaf_count).sum()
+            }
+            Self::Text { .. } | Self::Icon { .. } => 1,
+        }
+    }
+}
+
+fn content_missing<E: serde::de::Error>(kind: &str, field: &str) -> E {
+    E::custom(format!("content `{kind}` requires `{field}`"))
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Row {
+struct RawContent {
+    #[serde(rename = "type")]
+    kind: String,
     #[serde(default)]
-    pub icon: Icon,
+    gap: Option<u32>,
     #[serde(default)]
-    pub text: String,
-    #[serde(default, skip_serializing_if = "RowStyle::is_empty")]
-    pub style: RowStyle,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub align: Option<TextAlign>,
+    align: Option<ContentAlign>,
+    #[serde(default)]
+    children: Vec<Content>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    icon: Option<Icon>,
+    #[serde(default)]
+    style: ContentStyle,
+}
+
+impl<'de> Deserialize<'de> for Content {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let raw = RawContent::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "row" | "column" => {
+                if raw.text.is_some() || raw.icon.is_some() || !raw.style.is_empty() {
+                    return Err(D::Error::custom(format!(
+                        "content `{}` only accepts gap, align and children",
+                        raw.kind
+                    )));
+                }
+                if raw.kind == "row" {
+                    Ok(Content::Row {
+                        gap: raw.gap,
+                        align: raw.align,
+                        children: raw.children,
+                    })
+                } else {
+                    Ok(Content::Column {
+                        gap: raw.gap,
+                        align: raw.align,
+                        children: raw.children,
+                    })
+                }
+            }
+            "text" => {
+                if raw.gap.is_some()
+                    || raw.align.is_some()
+                    || !raw.children.is_empty()
+                    || raw.icon.is_some()
+                {
+                    return Err(D::Error::custom(
+                        "content `text` only accepts text and style",
+                    ));
+                }
+                Ok(Content::Text {
+                    text: raw.text.ok_or_else(|| content_missing("text", "text"))?,
+                    style: raw.style,
+                })
+            }
+            "icon" => {
+                if raw.gap.is_some()
+                    || raw.align.is_some()
+                    || !raw.children.is_empty()
+                    || raw.text.is_some()
+                {
+                    return Err(D::Error::custom(
+                        "content `icon` only accepts icon and style",
+                    ));
+                }
+                Ok(Content::Icon {
+                    icon: raw.icon.ok_or_else(|| content_missing("icon", "icon"))?,
+                    style: raw.style,
+                })
+            }
+            other => Err(D::Error::custom(format!(
+                "unknown content type `{other}`; expected row, column, text or icon"
+            ))),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,28 +441,26 @@ pub struct ResolvedStyle {
     pub item_spacing: u32,
     pub width: Option<u32>,
     pub align: TextAlign,
-    pub row_gap: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedRowStyle {
+pub struct ResolvedContentStyle {
     pub font: Option<FontSpec>,
     pub icon_font: Option<FontSpec>,
     pub icon_color: Option<String>,
     pub icon_size: Option<u32>,
     pub foreground: String,
-    pub align: TextAlign,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RowMetrics {
+pub struct ContentMetrics {
     pub width: f64,
     pub height: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RowPlacement {
-    pub index: usize,
+pub struct LeafPlacement {
+    pub leaf: usize,
     pub x: f64,
     pub top: f64,
     pub width: f64,
@@ -379,7 +508,6 @@ pub fn resolve_style_with(
         item_spacing: 0,
         width: None,
         align: TextAlign::Left,
-        row_gap: 0,
     };
     if let Some(foreground) = &item.foreground {
         resolved.foreground = foreground.clone();
@@ -412,36 +540,23 @@ pub fn resolve_style_with(
     Ok(resolved)
 }
 
-pub fn resolve_row_style(
+pub fn resolve_content_style(
     item_style: &ResolvedStyle,
-    row: Option<&Row>,
-) -> Result<ResolvedRowStyle, Error> {
-    resolve_row_style_with(
-        item_style,
-        row.map(|row| &row.style),
-        row.and_then(|row| row.align),
-    )
-}
-
-pub fn resolve_row_style_with(
-    item_style: &ResolvedStyle,
-    row_style: Option<&RowStyle>,
-    align: Option<TextAlign>,
-) -> Result<ResolvedRowStyle, Error> {
-    let mut resolved = ResolvedRowStyle {
+    style: Option<&ContentStyle>,
+) -> Result<ResolvedContentStyle, Error> {
+    let mut resolved = ResolvedContentStyle {
         font: item_style.font.clone(),
         icon_font: item_style.icon_font.clone(),
         icon_color: item_style.icon_color.clone(),
         icon_size: item_style.icon_size,
         foreground: item_style.foreground.clone(),
-        align: align.unwrap_or(item_style.align),
     };
-    if let Some(row_style) = row_style {
-        validate_row_style(row_style)?;
-        if row_style.font.is_some() {
-            resolved.font = row_style.font.clone();
+    if let Some(style) = style {
+        validate_content_style(style)?;
+        if style.font.is_some() {
+            resolved.font = style.font.clone();
         }
-        if let Some(icon) = &row_style.icon {
+        if let Some(icon) = &style.icon {
             if icon.color.is_some() {
                 resolved.icon_color = icon.color.clone();
             }
@@ -452,11 +567,11 @@ pub fn resolve_row_style_with(
                 resolved.icon_size = icon.size;
             }
         }
-        if let Some(foreground) = &row_style.foreground {
+        if let Some(foreground) = &style.foreground {
             resolved.foreground = foreground.clone();
         }
     }
-    validate_resolved_row(&resolved)?;
+    validate_resolved_content(&resolved)?;
     Ok(resolved)
 }
 
@@ -501,9 +616,6 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
     if style.align.is_some() {
         resolved.align = style.align.unwrap_or_default();
     }
-    if style.row_gap.is_some() {
-        resolved.row_gap = style.row_gap.unwrap_or_default();
-    }
 }
 
 fn apply_theme(resolved: &mut ResolvedStyle, theme: &Theme) {
@@ -544,6 +656,52 @@ fn apply_theme(resolved: &mut ResolvedStyle, theme: &Theme) {
     }
 }
 
+pub const MAX_CONTENT_DEPTH: usize = 8;
+pub const MAX_CONTENT_LEAVES: usize = 64;
+
+pub fn validate_content(content: &Content) -> Result<(), Error> {
+    validate_content_node(content, 1, &mut 0)
+}
+
+fn validate_content_node(node: &Content, depth: usize, leaves: &mut usize) -> Result<(), Error> {
+    if depth > MAX_CONTENT_DEPTH {
+        return Err(Error::Style(format!(
+            "content nesting exceeds maximum depth {MAX_CONTENT_DEPTH}"
+        )));
+    }
+    match node {
+        Content::Row { children, .. } | Content::Column { children, .. } => {
+            for child in children {
+                validate_content_node(child, depth + 1, leaves)?;
+            }
+        }
+        Content::Text { style, .. } => {
+            *leaves += 1;
+            if *leaves > MAX_CONTENT_LEAVES {
+                return Err(Error::Style(format!(
+                    "content has more than {MAX_CONTENT_LEAVES} leaves"
+                )));
+            }
+            validate_content_style(style)?;
+        }
+        Content::Icon { icon, style } => {
+            *leaves += 1;
+            if *leaves > MAX_CONTENT_LEAVES {
+                return Err(Error::Style(format!(
+                    "content has more than {MAX_CONTENT_LEAVES} leaves"
+                )));
+            }
+            validate_content_style(style)?;
+            if let Icon::Structured(spec) = icon {
+                if spec.value.is_empty() {
+                    return Err(Error::Style("content icon value is empty".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_style(style: &Style) -> Result<(), Error> {
     for (name, color) in [
         ("foreground", style.foreground.as_deref()),
@@ -582,7 +740,7 @@ pub fn validate_style(style: &Style) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn validate_row_style(style: &RowStyle) -> Result<(), Error> {
+pub fn validate_content_style(style: &ContentStyle) -> Result<(), Error> {
     for (name, color) in [
         ("foreground", style.foreground.as_deref()),
         (
@@ -607,7 +765,7 @@ pub fn validate_row_style(style: &RowStyle) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_resolved_row(style: &ResolvedRowStyle) -> Result<(), Error> {
+fn validate_resolved_content(style: &ResolvedContentStyle) -> Result<(), Error> {
     for (name, color) in [
         ("foreground", Some(style.foreground.as_str())),
         ("icon.color", style.icon_color.as_deref()),
@@ -659,56 +817,186 @@ fn validate_resolved(style: &ResolvedStyle) -> Result<(), Error> {
     Ok(())
 }
 
-/// Lay out measured rows inside an item's inner content box using top-left
-/// local coordinates. When content fits it is vertically centered; when it
-/// overflows, rows are anchored to the top and clipped at the bottom.
-pub fn layout_rows(
-    metrics: &[RowMetrics],
+fn measure_node(content: &Content, leaves: &[ContentMetrics], leaf: &mut usize) -> ContentMetrics {
+    match content {
+        Content::Text { .. } | Content::Icon { .. } => {
+            let metrics = leaves.get(*leaf).copied().unwrap_or(ContentMetrics {
+                width: 0.0,
+                height: 0.0,
+            });
+            *leaf += 1;
+            ContentMetrics {
+                width: metrics.width.max(0.0),
+                height: metrics.height.max(0.0),
+            }
+        }
+        Content::Row { gap, children, .. } => {
+            let gap = f64::from(gap.unwrap_or(0));
+            let mut width = 0.0;
+            let mut height = 0.0_f64;
+            for (index, child) in children.iter().enumerate() {
+                let size = measure_node(child, leaves, leaf);
+                width += size.width;
+                if index + 1 < children.len() {
+                    width += gap;
+                }
+                height = height.max(size.height);
+            }
+            ContentMetrics { width, height }
+        }
+        Content::Column { gap, children, .. } => {
+            let gap = f64::from(gap.unwrap_or(0));
+            let mut width = 0.0_f64;
+            let mut height = 0.0;
+            for (index, child) in children.iter().enumerate() {
+                let size = measure_node(child, leaves, leaf);
+                width = width.max(size.width);
+                height += size.height;
+                if index + 1 < children.len() {
+                    height += gap;
+                }
+            }
+            ContentMetrics { width, height }
+        }
+    }
+}
+
+/// Natural size of a content tree given leaf sizes in traversal order.
+pub fn measure_content(content: &Content, leaves: &[ContentMetrics]) -> ContentMetrics {
+    let mut leaf = 0;
+    measure_node(content, leaves, &mut leaf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_node(
+    content: &Content,
+    leaves: &[ContentMetrics],
+    leaf_cursor: &mut usize,
+    x: f64,
+    top: f64,
     inner_width: f64,
     inner_height: f64,
-    row_gap: f64,
+    placements: &mut Vec<LeafPlacement>,
+) -> ContentMetrics {
+    let start = *leaf_cursor;
+    let size = measure_node(content, leaves, leaf_cursor);
+    match content {
+        Content::Text { .. } | Content::Icon { .. } => {
+            if top < inner_height && x < inner_width {
+                let width = size.width.min((inner_width - x).max(0.0));
+                let height = size.height.min((inner_height - top).max(0.0));
+                if width > 0.0 && height > 0.0 {
+                    placements.push(LeafPlacement {
+                        leaf: start,
+                        x,
+                        top,
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
+        Content::Row {
+            gap,
+            align,
+            children,
+        } => {
+            let gap = f64::from(gap.unwrap_or(0));
+            let align = align.unwrap_or(ContentAlign::Center);
+            let mut cursor = start;
+            let mut child_x = x;
+            for child in children {
+                let mut probe = cursor;
+                let child_size = measure_node(child, leaves, &mut probe);
+                let child_top = top
+                    + match align {
+                        ContentAlign::Start => 0.0,
+                        ContentAlign::Center => (size.height - child_size.height) / 2.0,
+                        ContentAlign::End => size.height - child_size.height,
+                    };
+                place_node(
+                    child,
+                    leaves,
+                    &mut cursor,
+                    child_x,
+                    child_top,
+                    inner_width,
+                    inner_height,
+                    placements,
+                );
+                child_x += child_size.width + gap;
+            }
+        }
+        Content::Column {
+            gap,
+            align,
+            children,
+        } => {
+            let gap = f64::from(gap.unwrap_or(0));
+            let align = align.unwrap_or(ContentAlign::Start);
+            let mut cursor = start;
+            let mut child_top = top;
+            for child in children {
+                let mut probe = cursor;
+                let child_size = measure_node(child, leaves, &mut probe);
+                let child_x = x + match align {
+                    ContentAlign::Start => 0.0,
+                    ContentAlign::Center => (size.width - child_size.width) / 2.0,
+                    ContentAlign::End => size.width - child_size.width,
+                };
+                place_node(
+                    child,
+                    leaves,
+                    &mut cursor,
+                    child_x,
+                    child_top,
+                    inner_width,
+                    inner_height,
+                    placements,
+                );
+                child_top += child_size.height + gap;
+            }
+        }
+    }
+    size
+}
+
+/// Lay out a content tree inside an item's inner content box using top-left
+/// local coordinates. The root is horizontally aligned by item style and
+/// vertically centered when it fits; overflowing content is clipped at the
+/// right/bottom edges.
+pub fn layout_content(
+    content: &Content,
+    leaves: &[ContentMetrics],
+    inner_width: f64,
+    inner_height: f64,
     item_align: TextAlign,
-    row_aligns: &[TextAlign],
-) -> Vec<RowPlacement> {
+) -> Vec<LeafPlacement> {
     let inner_width = inner_width.max(0.0);
     let inner_height = inner_height.max(0.0);
-    let row_gap = row_gap.max(0.0);
-    let heights: Vec<f64> = metrics.iter().map(|row| row.height.max(0.0)).collect();
-    let total_height =
-        heights.iter().sum::<f64>() + row_gap * metrics.len().saturating_sub(1) as f64;
-    let mut cursor = if total_height <= inner_height {
-        (inner_height - total_height) / 2.0
+    let root = measure_content(content, leaves);
+    let root_x = match item_align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => ((inner_width - root.width) / 2.0).max(0.0),
+        TextAlign::Right => (inner_width - root.width).max(0.0),
+    };
+    let root_top = if root.height <= inner_height {
+        (inner_height - root.height) / 2.0
     } else {
         0.0
     };
     let mut placements = Vec::new();
-    for (index, row) in metrics.iter().enumerate() {
-        if cursor >= inner_height {
-            break;
-        }
-        let row_height = heights[index];
-        let visible_height = row_height.min(inner_height - cursor);
-        if visible_height > 0.0 {
-            let width = row.width.max(0.0).min(inner_width);
-            let align = row_aligns.get(index).copied().unwrap_or(item_align);
-            let x = match align {
-                TextAlign::Left => 0.0,
-                TextAlign::Center => (inner_width - width) / 2.0,
-                TextAlign::Right => inner_width - width,
-            };
-            placements.push(RowPlacement {
-                index,
-                x,
-                top: cursor,
-                width,
-                height: visible_height,
-            });
-        }
-        cursor += row_height;
-        if index + 1 < metrics.len() {
-            cursor += row_gap;
-        }
-    }
+    let mut leaf = 0;
+    place_node(
+        content,
+        leaves,
+        &mut leaf,
+        root_x,
+        root_top,
+        inner_width,
+        inner_height,
+        &mut placements,
+    );
     placements
 }
 
@@ -721,8 +1009,7 @@ mod tests {
         Item {
             id: "time".into(),
             position: Position::Right,
-            text: "12:00".into(),
-            icon: "◷".into(),
+            content: Content::default(),
             visible: true,
             padding: 2,
             foreground: Some("#111111".into()),
@@ -734,7 +1021,6 @@ mod tests {
             states: BTreeMap::new(),
             state: None,
             menu: Vec::new(),
-            rows: None,
         }
     }
 
@@ -773,28 +1059,23 @@ mod tests {
     }
 
     #[test]
-    fn row_style_inherits_item_and_overrides_only_explicit_fields() {
+    fn content_style_inherits_item_and_overrides_only_explicit_fields() {
         let config: Config = toml::from_str(
             "packages=[]\n[theme]\nforeground='#aaaaaa'\n[theme.font]\nfamily='Menlo'\nsize=12\n",
         )
         .unwrap();
         let item = item();
         let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        let row = Row {
-            icon: "x".into(),
-            text: "73%".into(),
-            style: RowStyle {
-                foreground: Some("#ff0000".into()),
-                icon: Some(IconStyle {
-                    color: Some("#00ff00".into()),
-                    font: None,
-                    size: Some(11),
-                }),
-                ..Default::default()
-            },
-            align: Some(TextAlign::Right),
+        let style = ContentStyle {
+            foreground: Some("#ff0000".into()),
+            icon: Some(IconStyle {
+                color: Some("#00ff00".into()),
+                font: None,
+                size: Some(11),
+            }),
+            ..Default::default()
         };
-        let resolved = resolve_row_style(&base, Some(&row)).unwrap();
+        let resolved = resolve_content_style(&base, Some(&style)).unwrap();
         assert_eq!(resolved.foreground, "#ff0000");
         assert_eq!(resolved.icon_color.as_deref(), Some("#00ff00"));
         assert_eq!(resolved.icon_size, Some(11));
@@ -802,99 +1083,188 @@ mod tests {
             resolved.font.as_ref().and_then(FontSpec::name),
             Some("Menlo")
         );
-        assert_eq!(resolved.align, TextAlign::Right);
-        let inherited = resolve_row_style(&base, None).unwrap();
-        assert_eq!(inherited.align, TextAlign::Left);
+        let inherited = resolve_content_style(&base, None).unwrap();
+        assert_eq!(inherited.foreground, "#aaaaaa");
     }
 
     #[test]
-    fn invalid_row_style_color_is_reported() {
+    fn invalid_content_style_color_is_reported() {
         let config: Config = toml::from_str("packages=[]").unwrap();
         let item = item();
         let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        let row = Row {
-            style: RowStyle {
-                foreground: Some("red".into()),
-                ..Default::default()
-            },
+        let style = ContentStyle {
+            foreground: Some("red".into()),
             ..Default::default()
         };
         assert!(matches!(
-            resolve_row_style(&base, Some(&row)),
+            resolve_content_style(&base, Some(&style)),
             Err(Error::Style(_))
         ));
     }
 
     #[test]
-    fn row_layout_centers_stacks_and_supports_alignment_and_gap() {
-        let metrics = [
-            RowMetrics {
+    fn column_layout_centers_stacks_and_supports_child_alignment_and_gap() {
+        let content = Content::Column {
+            gap: Some(2),
+            align: Some(ContentAlign::Center),
+            children: vec![
+                Content::Text {
+                    text: "a".into(),
+                    style: ContentStyle::default(),
+                },
+                Content::Text {
+                    text: "b".into(),
+                    style: ContentStyle::default(),
+                },
+                Content::Text {
+                    text: "c".into(),
+                    style: ContentStyle::default(),
+                },
+            ],
+        };
+        let leaves = [
+            ContentMetrics {
                 width: 20.0,
                 height: 10.0,
             },
-            RowMetrics {
+            ContentMetrics {
                 width: 40.0,
                 height: 10.0,
             },
-            RowMetrics {
+            ContentMetrics {
                 width: 30.0,
                 height: 10.0,
             },
         ];
-        let placements = layout_rows(
-            &metrics,
-            100.0,
-            40.0,
-            2.0,
-            TextAlign::Left,
-            &[TextAlign::Left, TextAlign::Center, TextAlign::Right],
-        );
+        let placements = layout_content(&content, &leaves, 100.0, 40.0, TextAlign::Left);
         assert_eq!(placements.len(), 3);
         assert_eq!(placements[0].top, 3.0);
-        assert_eq!(placements[0].x, 0.0);
+        assert_eq!(placements[0].x, 10.0);
         assert_eq!(placements[1].top, 15.0);
-        assert_eq!(placements[1].x, 30.0);
+        assert_eq!(placements[1].x, 0.0);
         assert_eq!(placements[2].top, 27.0);
-        assert_eq!(placements[2].x, 70.0);
+        assert_eq!(placements[2].x, 5.0);
         assert_eq!(placements[2].width, 30.0);
         assert_eq!(placements[2].height, 10.0);
     }
 
     #[test]
-    fn row_layout_clips_overflow_from_the_bottom() {
-        let metrics = [
-            RowMetrics {
+    fn nested_rows_columns_keep_shared_icon_beside_stacked_text() {
+        let content = Content::Row {
+            gap: Some(4),
+            align: Some(ContentAlign::Center),
+            children: vec![
+                Content::Icon {
+                    icon: "I".into(),
+                    style: ContentStyle::default(),
+                },
+                Content::Column {
+                    gap: Some(1),
+                    align: Some(ContentAlign::Start),
+                    children: vec![
+                        Content::Text {
+                            text: "up".into(),
+                            style: ContentStyle::default(),
+                        },
+                        Content::Text {
+                            text: "down".into(),
+                            style: ContentStyle::default(),
+                        },
+                    ],
+                },
+            ],
+        };
+        let leaves = [
+            ContentMetrics {
+                width: 10.0,
+                height: 10.0,
+            },
+            ContentMetrics {
+                width: 30.0,
+                height: 10.0,
+            },
+            ContentMetrics {
+                width: 20.0,
+                height: 10.0,
+            },
+        ];
+        let size = measure_content(&content, &leaves);
+        assert_eq!(
+            size,
+            ContentMetrics {
+                width: 44.0,
+                height: 21.0
+            }
+        );
+        let placements = layout_content(&content, &leaves, 100.0, 40.0, TextAlign::Center);
+        assert_eq!(placements.len(), 3);
+        assert_eq!(placements[0].x, 28.0);
+        assert_eq!(placements[0].top, 15.0);
+        assert_eq!(placements[1].x, 42.0);
+        assert_eq!(placements[1].top, 9.5);
+        assert_eq!(placements[2].x, 42.0);
+        assert_eq!(placements[2].top, 20.5);
+    }
+
+    #[test]
+    fn content_layout_clips_overflow_at_right_and_bottom() {
+        let content = Content::Column {
+            gap: Some(2),
+            align: None,
+            children: vec![
+                Content::Text {
+                    text: "a".into(),
+                    style: ContentStyle::default(),
+                },
+                Content::Text {
+                    text: "b".into(),
+                    style: ContentStyle::default(),
+                },
+                Content::Text {
+                    text: "c".into(),
+                    style: ContentStyle::default(),
+                },
+                Content::Text {
+                    text: "d".into(),
+                    style: ContentStyle::default(),
+                },
+            ],
+        };
+        let leaves = [
+            ContentMetrics {
                 width: 50.0,
                 height: 12.0,
             },
-            RowMetrics {
+            ContentMetrics {
                 width: 50.0,
                 height: 12.0,
             },
-            RowMetrics {
+            ContentMetrics {
                 width: 50.0,
                 height: 12.0,
             },
-            RowMetrics {
+            ContentMetrics {
                 width: 50.0,
                 height: 12.0,
             },
         ];
-        let placements = layout_rows(&metrics, 60.0, 30.0, 2.0, TextAlign::Left, &[]);
+        let placements = layout_content(&content, &leaves, 60.0, 30.0, TextAlign::Left);
         assert_eq!(placements.len(), 3);
         assert_eq!(placements[0].top, 0.0);
         assert_eq!(placements[2].top, 28.0);
         assert_eq!(placements[2].height, 2.0);
-        let narrow = layout_rows(
-            &[RowMetrics {
+        let narrow = layout_content(
+            &Content::Text {
+                text: "long".into(),
+                style: ContentStyle::default(),
+            },
+            &[ContentMetrics {
                 width: 100.0,
                 height: 10.0,
             }],
             60.0,
             20.0,
-            0.0,
             TextAlign::Right,
-            &[],
         );
         assert_eq!(narrow[0].width, 60.0);
         assert_eq!(narrow[0].x, 0.0);

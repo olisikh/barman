@@ -519,6 +519,13 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    fn item_text(item: &barman_core::Item) -> &str {
+        match &item.content {
+            barman_core::Content::Text { text, .. } => text,
+            other => panic!("expected text content, got {other:?}"),
+        }
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -875,7 +882,7 @@ mod tests {
         .unwrap();
         fs::write(
             work.join("init.lua"),
-            "return {items={{id='time',text='v1'}}}",
+            "return {items={{id='time',content={type='text',text='v1'}}}}",
         )
         .unwrap();
         let push = |message: &str| {
@@ -918,7 +925,7 @@ mod tests {
             .unwrap();
             fs::write(
                 work.join("init.lua"),
-                "return {items={{id='time',text='v2'}}}",
+                "return {items={{id='time',content={type='text',text='v2'}}}}",
             )
             .unwrap();
             push("v2");
@@ -929,7 +936,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(candidate.inspection.report.packages[0].items[0].text, "v2");
+            assert_eq!(
+                item_text(&candidate.inspection.report.packages[0].items[0]),
+                "v2"
+            );
             assert_eq!(fs::read(&lock_path).unwrap(), lock_v1);
             candidate.publication.commit().unwrap();
             assert_eq!(fs::read(fixture.config()).unwrap(), config);
@@ -1024,7 +1034,7 @@ mod tests {
             .unwrap();
             fs::write(
                 work.join("init.lua"),
-                "return {items={{id='item',text='v1'}}}",
+                "return {items={{id='item',content={type='text',text='v1'}}}}",
             )
             .unwrap();
             run(&work, &["add", "."]);
@@ -1053,7 +1063,7 @@ mod tests {
                 let work = fixture.0.join(format!("work-{name}"));
                 fs::write(
                     work.join("init.lua"),
-                    "return {items={{id='item',text='v2'}}}",
+                    "return {items={{id='item',content={type='text',text='v2'}}}}",
                 )
                 .unwrap();
                 run(&work, &["add", "."]);
@@ -1070,14 +1080,17 @@ mod tests {
                     .iter()
                     .find(|p| p.id.as_deref() == Some(name))
                     .unwrap();
-                assert_eq!(package.items[0].text, "v2");
+                assert_eq!(item_text(&package.items[0]), "v2");
             }
             candidate.publication.commit().unwrap();
             let lock_v2 = fs::read(&lock_path).unwrap();
             assert_ne!(lock_v2, lock_v1);
             assert_eq!(fs::read(fixture.config()).unwrap(), config);
             for (name, body) in [
-                ("one", "return {items={{id='item',text='v3'}}}"),
+                (
+                    "one",
+                    "return {items={{id='item',content={type='text',text='v3'}}}}",
+                ),
                 ("two", "return {items={{id='wrong'}}}"),
             ] {
                 let work = fixture.0.join(format!("work-{name}"));

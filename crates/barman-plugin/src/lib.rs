@@ -11,6 +11,7 @@ use thiserror::Error;
 
 pub const API_VERSION: u32 = 1;
 const MAX_OUTSTANDING_STARTUPS: usize = 16;
+const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const EVENT_QUEUE_CAPACITY: usize = 8;
 
 type StartupGate = std::sync::Arc<std::sync::atomic::AtomicUsize>;
@@ -795,7 +796,7 @@ pub fn load_parallel_with_cache_root(
                 Ok((ready_rx, command_tx, event_result, worker))
             })
             .collect();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for started in started {
             let (ready, commands, event_result, worker) = match started {
                 Ok(started) => started,
@@ -824,9 +825,10 @@ pub fn load_parallel_with_cache_root(
                     drop(worker);
                     output.push(Err(PluginError::Declaration {
                         package: "<startup>".into(),
-                        message:
-                            "plugin startup exceeded 2 seconds; worker detached (not terminated)"
-                                .into(),
+                        message: format!(
+                            "plugin startup exceeded {} seconds; worker detached (not terminated)",
+                            STARTUP_TIMEOUT.as_secs()
+                        ),
                     }));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

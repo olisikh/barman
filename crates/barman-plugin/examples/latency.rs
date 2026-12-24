@@ -54,7 +54,7 @@ return {
     let callback_started = Instant::now();
     for iteration in 0..callback_iterations {
         for handle in &handles {
-            let updates = handle.event(&iteration.to_string())?;
+            let updates = handle.event(iteration.to_string())?;
             assert_eq!(updates.len(), 1);
         }
     }

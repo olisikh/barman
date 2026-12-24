@@ -6,6 +6,9 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod style;
+pub use style::*;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -15,6 +18,10 @@ pub struct Config {
     pub plugins: BTreeMap<String, toml::Value>,
     #[serde(default)]
     pub layout: Layout,
+    #[serde(default)]
+    pub theme: Theme,
+    #[serde(default)]
+    pub style: BTreeMap<String, ItemStyleOverride>,
     #[serde(default)]
     pub bar: BarConfig,
 }
@@ -118,7 +125,7 @@ pub enum Position {
     Right,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
     pub id: String,
@@ -127,7 +134,7 @@ pub struct Item {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
-    pub icon: String,
+    pub icon: Icon,
     #[serde(default = "yes")]
     pub visible: bool,
     #[serde(default)]
@@ -136,6 +143,14 @@ pub struct Item {
     pub foreground: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Style::is_empty")]
+    pub style: Style,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub states: BTreeMap<String, Style>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menu: Vec<MenuItemSpec>,
 }
 fn yes() -> bool {
     true
@@ -146,7 +161,7 @@ impl Item {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemUpdate {
     pub id: String,
@@ -155,7 +170,7 @@ pub struct ItemUpdate {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
-    pub icon: Option<String>,
+    pub icon: Option<Icon>,
     #[serde(default)]
     pub visible: Option<bool>,
     #[serde(default)]
@@ -164,6 +179,78 @@ pub struct ItemUpdate {
     pub foreground: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<Style>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub states: Option<BTreeMap<String, Style>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu: Option<Vec<MenuItemSpec>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+impl From<&str> for PluginEvent {
+    fn from(value: &str) -> Self {
+        if value == "tick" {
+            Self::tick()
+        } else {
+            Self {
+                kind: value.into(),
+                item: None,
+                button: None,
+                modifiers: Vec::new(),
+                action: None,
+            }
+        }
+    }
+}
+
+impl From<&String> for PluginEvent {
+    fn from(value: &String) -> Self {
+        value.as_str().into()
+    }
+}
+
+impl From<String> for PluginEvent {
+    fn from(value: String) -> Self {
+        value.as_str().into()
+    }
+}
+
+impl PluginEvent {
+    pub fn tick() -> Self {
+        Self {
+            kind: "tick".into(),
+            item: None,
+            button: None,
+            modifiers: Vec::new(),
+            action: None,
+        }
+    }
+    pub fn item(kind: &str, item: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            item: Some(item.into()),
+            button: None,
+            modifiers: Vec::new(),
+            action: None,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -198,6 +285,8 @@ pub enum Error {
     Plugin(String),
     #[error("invalid bar configuration: {0}")]
     Bar(String),
+    #[error("invalid style: {0}")]
+    Style(String),
     #[error("layout references unknown item `{0}`")]
     UnknownItem(String),
     #[error("layout contains duplicate item `{0}`")]
@@ -284,11 +373,15 @@ mod tests {
             id: id.into(),
             position: Position::Right,
             text: String::new(),
-            icon: String::new(),
+            icon: Icon::default(),
             visible: true,
             padding: 0,
             foreground: None,
             background: None,
+            style: Style::default(),
+            states: BTreeMap::new(),
+            state: None,
+            menu: Vec::new(),
         }
     }
     #[test]

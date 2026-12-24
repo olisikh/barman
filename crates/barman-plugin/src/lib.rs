@@ -1,6 +1,6 @@
 pub mod seed;
 
-use barman_core::{load_manifest, Item, ItemUpdate, Manifest};
+use barman_core::{load_manifest, IconSpec, Item, ItemUpdate, Manifest, PluginEvent};
 use mlua::{Function, HookTriggers, Lua, LuaSerdeExt, Value, VmState};
 use std::{
     fs,
@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub const API_VERSION: u32 = 1;
 const MAX_OUTSTANDING_STARTUPS: usize = 16;
+const EVENT_QUEUE_CAPACITY: usize = 8;
 
 type StartupGate = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 struct StartupPermit(StartupGate);
@@ -52,6 +53,7 @@ pub struct PluginRuntime {
     pub items: Vec<Item>,
     lua: Lua,
     on_event: Option<Function>,
+    handlers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Function>>,
     on_shutdown: Option<Function>,
     instruction_counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -123,6 +125,44 @@ pub fn load(path: &Path, settings: Option<&toml::Value>) -> Result<PluginRuntime
     let on_event = exported
         .raw_get::<Option<Function>>("on_event")
         .map_err(|e| decl(&manifest.id, e))?;
+    let raw_handlers: Option<Value> = exported
+        .raw_get("handlers")
+        .map_err(|e| decl(&manifest.id, e))?;
+    let mut handlers = std::collections::BTreeMap::new();
+    if let Some(raw_handlers) = raw_handlers {
+        let table = match raw_handlers {
+            Value::Table(table) => table,
+            _ => return Err(decl(&manifest.id, "`handlers` must be a table")),
+        };
+        for pair in table.pairs::<String, Value>() {
+            let (item_id, value) = pair.map_err(|e| decl(&manifest.id, e))?;
+            if !items.iter().any(|item| item.id == item_id) {
+                return Err(decl(
+                    &manifest.id,
+                    format!("handlers reference undeclared item `{item_id}`"),
+                ));
+            }
+            let event_table = match value {
+                Value::Table(table) => table,
+                _ => return Err(decl(&manifest.id, "item handlers must be a table")),
+            };
+            let mut event_handlers = std::collections::BTreeMap::new();
+            for event_pair in event_table.pairs::<String, Value>() {
+                let (kind, callback) = event_pair.map_err(|e| decl(&manifest.id, e))?;
+                let callback = match callback {
+                    Value::Function(function) => function,
+                    _ => {
+                        return Err(decl(
+                            &manifest.id,
+                            format!("handler `{item_id}.{kind}` must be a function"),
+                        ))
+                    }
+                };
+                event_handlers.insert(kind, callback);
+            }
+            handlers.insert(item_id, event_handlers);
+        }
+    }
     let on_shutdown = exported
         .raw_get::<Option<Function>>("shutdown")
         .map_err(|e| decl(&manifest.id, e))?;
@@ -131,6 +171,7 @@ pub fn load(path: &Path, settings: Option<&toml::Value>) -> Result<PluginRuntime
         items,
         lua,
         on_event,
+        handlers,
         on_shutdown,
         instruction_counter: instructions,
     })
@@ -167,13 +208,24 @@ fn merge_setting_values(base: &mut toml::Value, overrides: &toml::Value) {
     }
 }
 impl PluginRuntime {
-    pub fn event(&mut self, event: &str) -> Result<Vec<ItemUpdate>, PluginError> {
+    pub fn event(&mut self, event: &PluginEvent) -> Result<Vec<ItemUpdate>, PluginError> {
         self.instruction_counter
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        let Some(callback) = &self.on_event else {
+        let callback = if let Some(item_id) = &event.item {
+            self.handlers
+                .get(item_id)
+                .and_then(|handlers| handlers.get(&event.kind))
+        } else {
+            self.on_event.as_ref()
+        };
+        let Some(callback) = callback else {
             return Ok(Vec::new());
         };
-        let result: Value = callback.call(event).map_err(|e| PluginError::Lua {
+        let event_value = self
+            .lua
+            .to_value(event)
+            .map_err(|e| decl(&self.manifest.id, e))?;
+        let result: Value = callback.call(event_value).map_err(|e| PluginError::Lua {
             package: self.manifest.id.clone(),
             message: e.to_string(),
         })?;
@@ -201,6 +253,13 @@ impl Drop for PluginRuntime {
         let _ = self.shutdown();
     }
 }
+fn missing_text(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => value.is_empty(),
+        None => true,
+    }
+}
+
 fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
     let mut ids = std::collections::HashSet::new();
     for item in items {
@@ -223,6 +282,44 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
                     ),
                 ));
             }
+        }
+        if let Err(error) = barman_core::validate_style(&item.style) {
+            return Err(decl(package, format!("item `{}` {error}", item.id)));
+        }
+        for (state, style) in &item.states {
+            if let Err(error) = barman_core::validate_style(style) {
+                return Err(decl(
+                    package,
+                    format!("item `{}` state `{state}` {error}", item.id),
+                ));
+            }
+        }
+        for menu in &item.menu {
+            if menu.separator {
+                if menu.id.is_some() || menu.title.is_some() {
+                    return Err(decl(
+                        package,
+                        format!("item `{}` separator must not have an id or title", item.id),
+                    ));
+                }
+            } else if missing_text(menu.id.as_deref()) || missing_text(menu.title.as_deref()) {
+                return Err(decl(
+                    package,
+                    format!("item `{}` menu entries need id and title", item.id),
+                ));
+            }
+        }
+        if let Some(IconSpec { kind, value }) = match &item.icon {
+            barman_core::Icon::Structured(spec) => Some(spec),
+            barman_core::Icon::Text(_) => None,
+        } {
+            if value.is_empty() {
+                return Err(decl(
+                    package,
+                    format!("item `{}` icon value is empty", item.id),
+                ));
+            }
+            let _ = kind;
         }
     }
     Ok(())
@@ -259,6 +356,39 @@ fn validate_updates(
                 ));
             }
         }
+        if let Some(style) = &item.style {
+            if let Err(error) = barman_core::validate_style(style) {
+                return Err(decl(package, format!("event update `{}` {error}", item.id)));
+            }
+        }
+        if let Some(states) = &item.states {
+            for style in states.values() {
+                if let Err(error) = barman_core::validate_style(style) {
+                    return Err(decl(package, format!("event update `{}` {error}", item.id)));
+                }
+            }
+        }
+        if let Some(menu) = &item.menu {
+            for entry in menu {
+                if entry.separator && (entry.id.is_some() || entry.title.is_some()) {
+                    return Err(decl(
+                        package,
+                        format!(
+                            "event update `{}` separator must not have id or title",
+                            item.id
+                        ),
+                    ));
+                }
+                if !entry.separator
+                    && (missing_text(entry.id.as_deref()) || missing_text(entry.title.as_deref()))
+                {
+                    return Err(decl(
+                        package,
+                        format!("event update `{}` menu entries need id and title", item.id),
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -287,6 +417,22 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
             if update.background.is_some() {
                 existing.background = update.background;
             }
+            if let Some(style) = &update.style {
+                let target = existing.style.get_or_insert_with(Default::default);
+                target.merge(style);
+            }
+            if let Some(states) = &update.states {
+                let target = existing.states.get_or_insert_with(Default::default);
+                for (state, style) in states {
+                    target.entry(state.clone()).or_default().merge(style);
+                }
+            }
+            if update.state.is_some() {
+                existing.state = update.state;
+            }
+            if update.menu.is_some() {
+                existing.menu = update.menu;
+            }
         } else {
             previous.push(update);
         }
@@ -295,7 +441,7 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
 }
 
 enum Command {
-    Event(String),
+    Event(PluginEvent),
     Shutdown(Option<std::sync::mpsc::Sender<Result<(), String>>>),
 }
 
@@ -314,7 +460,7 @@ pub struct PluginHandle {
 impl PluginHandle {
     /// Queue at most one event. Returns false when a prior event is still queued;
     /// callers should treat this as intentional backpressure, not a plugin fault.
-    pub fn try_event(&self, event: &str) -> Result<bool, String> {
+    pub fn try_event(&self, event: impl Into<PluginEvent>) -> Result<bool, String> {
         match self.commands.try_send(Command::Event(event.into())) {
             Ok(()) => Ok(true),
             Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(false),
@@ -330,7 +476,7 @@ impl PluginHandle {
     }
 
     /// Synchronous convenience for headless callers/tests; never use on the UI thread.
-    pub fn event(&self, event: &str) -> Result<Vec<ItemUpdate>, String> {
+    pub fn event(&self, event: impl Into<PluginEvent>) -> Result<Vec<ItemUpdate>, String> {
         if !self.try_event(event)? {
             return Err(format!("plugin `{}` event queue is full", self.manifest.id));
         }
@@ -395,7 +541,7 @@ pub fn load_parallel(
                 let path = path.clone();
                 let settings = settings.clone();
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-                let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
+                let (command_tx, command_rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
                 let event_result: EventResult = std::sync::Arc::default();
                 let worker_result = event_result.clone();
                 let worker = std::thread::spawn(move || {
@@ -628,11 +774,30 @@ mod tests {
     }
 
     #[test]
-    fn load_items_and_event_updates() {
-        let p=package("return {items={{id='x', text='hello'}}, on_event=function(e) return {{id='x', text=e}} end}");
+    fn load_items_structured_events_and_handlers() {
+        let p = package(
+            r#"return {
+            items={{id='x', text='hello'}, {id='y', text='world'}},
+            on_event=function(e) if e.type == 'tick' then return {{id='x', text='tick'}} end return {} end,
+            handlers={ x={ click=function(e) return {{id='x', text=e.type}} end } }
+        }"#,
+        );
         let mut r = load(&p, None).unwrap();
         assert_eq!(r.items[0].text, "hello");
-        assert_eq!(r.event("tick").unwrap()[0].text.as_deref(), Some("tick"));
+        assert_eq!(
+            r.event(&PluginEvent::tick()).unwrap()[0].text.as_deref(),
+            Some("tick")
+        );
+        assert_eq!(
+            r.event(&PluginEvent::item("click", "x")).unwrap()[0]
+                .text
+                .as_deref(),
+            Some("click")
+        );
+        assert!(r
+            .event(&PluginEvent::item("click", "y"))
+            .unwrap()
+            .is_empty());
         let _ = fs::remove_dir_all(p);
     }
     #[test]
@@ -658,7 +823,10 @@ mod tests {
         );
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text.as_deref(), Some("first"));
-        assert_eq!(merged[0].icon.as_deref(), Some("!"));
+        assert_eq!(
+            merged[0].icon.as_ref().and_then(|icon| icon.text()),
+            Some("!")
+        );
         assert_eq!(merged[1].visible, Some(false));
     }
 
@@ -672,12 +840,16 @@ mod tests {
             padding: None,
             foreground: None,
             background: None,
+            style: None,
+            states: None,
+            state: None,
+            menu: None,
         }
     }
 
     #[test]
     fn bounded_async_event_delivery_returns_updates_without_blocking_callers() {
-        let p = package("return {items={{id='x', text='start'}}, on_event=function(e) return {{id='x', text=e}} end}");
+        let p = package("return {items={{id='x', text='start'}}, on_event=function(e) return {{id='x', text=e.type}} end}");
         let mut handles = load_parallel(vec![(p.clone(), None)], 1);
         let handle = handles.pop().unwrap().unwrap();
         assert!(handle.try_event("tick").unwrap());
@@ -698,11 +870,18 @@ mod tests {
     }
 
     #[test]
-    fn click_string_event_returns_item_update() {
-        let p = package("return {items={{id='count', text='click me'}}, on_event=function(e) if e == 'click' then return {{id='count', text='clicks 1'}} end return {} end}");
+    fn item_handler_dispatches_structured_event() {
+        let p = package("return {items={{id='count', text='click me'}}, handlers={count={click=function(e) return {{id='count', text='clicks ' .. e.button}} end}}}");
         let mut handles = load_parallel(vec![(p.clone(), None)], 1);
         let handle = handles.pop().unwrap().unwrap();
-        assert!(handle.try_event("click").unwrap());
+        let event = PluginEvent {
+            kind: "click".into(),
+            item: Some("count".into()),
+            button: Some(1),
+            modifiers: Vec::new(),
+            action: None,
+        };
+        assert!(handle.try_event(event).unwrap());
         let updates = wait_event(&handle).unwrap();
         assert_eq!(updates[0].text.as_deref(), Some("clicks 1"));
         drop(handle);
@@ -836,7 +1015,7 @@ mod tests {
     #[test]
     fn worker_owns_runtime_and_dispatches_event() {
         let p = package(
-            "return {items={{id='x'}}, on_event=function(e) return {{id='x', text=e}} end}",
+            "return {items={{id='x'}}, on_event=function(e) return {{id='x', text=e.type}} end}",
         );
         let mut results = load_parallel(vec![(p.clone(), None)], 1);
         let mut handle = results.remove(0).unwrap();

@@ -87,7 +87,133 @@ Design direction is recorded in [ADR 0001](adr/0001-widget-styling-and-interacti
 - **6.8 Declarative context menus** — Translate item menu snapshots into `NSMenu` with separators and disabled/checked state; send `menu_action` to plugin workers and apply resulting updates; validate malformed menus. Acceptance: unit tests plus an isolated live smoke selecting a menu action and observing plugin-driven state. Depends on: 6.2, 6.5, 6.7.
 - **6.9 End-to-end styling integration, docs, and verification** — Integrate the theme/cascade with the renderer, update plugin/config/API docs and examples, resolve open ADR details, run visual and host lifecycle checks, and measure redraw/startup impact. Acceptance: end-to-end theme, custom font/icon, hover, click, menu, reload, and updated plugin/example checks pass; milestone acceptance above is evidenced.
 
-## 7. MVP hardening and daily-use trial — planned
+<a id="milestone-7-multiline-rows"></a>
+
+## 7. Multi-line rows — complete
+
+This milestone adds arbitrary multi-row item content. It unblocks multi-line widgets such as Wi-Fi rates and CPU/memory stats. Plugin resources/cache/audio support is a separate following milestone, and existing right-click context menus remain unchanged; new menu triggers and custom dropdown/popup panels are explicitly deferred.
+
+**Scope**
+
+- Arbitrary vertical rows inside one item, each with independent icon, text, style, alignment, and optional width.
+- Measured row layout for any row count, with deterministic clipping inside the bar height.
+- Row support through the core model, plugin runtime, AppKit renderer, configuration/inspection output, tests, and documentation.
+
+**Status:** implemented. `barman-core` now has typed `Row`/`RowStyle`/`TextAlign`, mutual-exclusivity and mode-locked update validation, row style inheritance, width/align/row-gap style fields, and AppKit-free row stacking/clipping geometry. `barman-plugin` parses validated row declarations, serializes rows for inspection, replaces full row lists in updates, and rejects mixed/flat/rows updates. The AppKit renderer keeps stable keyed row views under each item, measures every row with AppKit fonts/icons, centers or clips the stack deterministically, and preserves item-level hover/click/menu hit-testing. Documentation and config-view serialization cover rows.
+
+**Validation:** 131 workspace tests pass (core row validation/style/geometry incl. 3+ rows and overflow clipping; plugin row declaration/update rejection; renderer update replacement; config view TOML/JSON serialization). Formatting and warning-denied Clippy pass (`only existing block 0.1.6 future-incompat notice`). An isolated debug host with a three-row fixture rendered left/center/right aligned rows at 60-point bar height without errors and clipped the bottom row deterministically at 44-point height; a flat-item host smoke also started cleanly. No specific SketchyBar widget was ported in this milestone.
+
+**Not in scope**
+
+- Plugin resource/cache context, downloads, and audio workflows (milestone 8).
+- New context-menu triggers (left-click/hover), nested or dynamic menus, and custom popup/dropdown panels. Those are recorded under future interaction work below.
+- Porting specific SketchyBar widgets (Wi-Fi, CPU/memory, CodexBar, Pomodoro); those are follow-up work after rows and cache exist. Pomodoro additionally needs popup/menu support.
+
+### Item row contract
+
+An item may declare `rows` instead of flat `text`/`icon`:
+
+```lua
+{
+  id = "cpu_memory",
+  rows = {
+    {
+      icon = { kind = "glyph", value = "" },
+      text = "73.5%",
+      style = { foreground = "#f9e2af", font = { name = "JetBrainsMonoNF-Bold", size = 10 } },
+    },
+    {
+      icon = { kind = "glyph", value = "󰘚" },
+      text = "77.2%",
+      style = { foreground = "#fab387", font = { name = "JetBrainsMonoNF-Bold", size = 10 } },
+    },
+  },
+  style = {
+    width = 58,
+    align = "left",
+    row_gap = 0,
+    padding = { x = 6, y = 2 },
+  },
+}
+```
+
+Expected semantics:
+
+- `rows` is an ordered array of any length. Each row has `icon`, `text`, and optional `style` overriding the item's resolved style for that row (font, icon color/font/size, foreground). Rows inherit item defaults, theme values, and per-item overrides unless the row explicitly sets a property.
+- `rows` and flat `text`/`icon` are mutually exclusive in declarations and updates; validation rejects combining them. Existing single-line items are unchanged.
+- New style fields: optional outer `width` (points, including horizontal padding), `align` (`left`, `center`, `right`; default left), and `row_gap` (points between rows; default 0). Per-row `align` overrides item alignment. Width defaults to the measured widest row plus horizontal padding.
+- Rows are measured with AppKit fonts/icons and stacked vertically. The item's background/padding wraps the full stack; content is centered vertically in the available item height. If rows exceed available bar height, rows are clipped deterministically from the bottom; no content may draw outside the item/bar bounds. Users can increase `bar.height` for more rows.
+- An `ItemUpdate.rows` replaces the full row list; partial row updates and per-row user style overrides are deferred. Updates to `rows` and flat content remain mutually exclusive. `config view`/inspection output includes rows.
+- Hover/pressed/menu/click hit-testing remains item-level; per-row handlers are not required.
+
+### Work units
+
+- **7.1 Core row contract and style/layout model** — Add AppKit-free row types, validation, row style inheritance, item width/alignment/row-gap fields, measurement abstraction, and update semantics in `barman-core`. Acceptance: headless tests cover arbitrary row counts (including 3+ rows), style inheritance, mutual exclusivity, width/alignment, clipping rules, invalid shapes, and row replacement. Depends on: none.
+- **7.2 Plugin runtime row support** — Parse and validate `rows` in Lua declarations and updates, preserve existing flat items, and serialize rows in inspection output. Acceptance: plugin tests cover declaration/update validation, arbitrary rows, and unchanged single-row plugins. Depends on: 7.1.
+- **7.3 AppKit measured multi-row renderer** — Render arbitrary rows with stable keyed item/row views, measured row heights/widths, per-row fonts/icons/colors, outer width/alignment/row gap, background wrapping, and deterministic clipping. Acceptance: geometry tests and an isolated visual host prove 1/2/3+ rows, alignment, width, clipping, hover/click hitboxes, and reload behavior. Depends on: 7.1, 7.2.
+- **7.4 End-to-end rows integration and milestone verification** — Combine rows with themes and per-item overrides, update examples and docs, run full workspace tests, formatting, warning-denied Clippy and an isolated multi-row visual host. Acceptance: all milestone acceptance criteria have concrete evidence; existing flat plugins and milestone 6 styling/interaction behavior remain working. Depends on: 7.1–7.3.
+
+**Done when:** plugins can declare and update arbitrary multi-row items with per-row styling, measured widths/alignments and safe clipping; existing single-line items, themes, handlers and right-click menus still work; and the limitations and deferred work are documented. **Evidence:** met by the workspace tests, formatting/Clippy gates, and isolated multi-row and flat-item host checks recorded above.
+
+<a id="milestone-8-plugin-resources-and-cache"></a>
+
+## 8. Plugin resource and cache directories — planned
+
+This milestone gives trusted plugins a portable way to ship assets, download files, and play audio through normal process execution. It is independent of multi-line rows and does not add menu/popup behavior.
+
+**Scope**
+
+- Plugin execution context with a read-only package directory and a private writable per-plugin cache directory in every execution mode.
+- Safe cache directory resolution, ownership/mode checks, and persistence across reloads, updates, and removal.
+- A verified trusted-plugin workflow for bundled assets, downloads, and nonblocking commands such as `afplay`, with documentation.
+
+**Not in scope**
+
+- Multi-line rows (milestone 7) and new menu/popup interaction (future).
+- Automatic cache cleanup, host-managed downloads, host audio APIs, and sandboxing.
+
+### Plugin context and cache contract
+
+`init` receives a second `context` argument:
+
+```lua
+init = function(settings, context)
+  -- context.plugin_id
+  -- context.package_dir: absolute package directory (read-only for Git checkouts)
+  -- context.cache_dir: absolute writable per-plugin cache directory
+end
+```
+
+Expected semantics:
+
+- `context` is also available to handlers and `on_event` through the closure captured in `init`; event payloads do not need additional path fields.
+- `package_dir` resolves to the local package directory or the pinned read-only Git checkout. Plugins may read bundled assets (`assets/...`) but must not rely on writing there; Git checkout integrity checks reject modified tracked files.
+- `cache_dir` is a user-owned private directory for the plugin, created with mode 0700 before `init`, under `$XDG_CACHE_HOME/barman/<plugin-id>` when `XDG_CACHE_HOME` is absolute, otherwise `~/.cache/barman/<plugin-id>`. Unsafe manifest IDs (path separators/traversal) and symlink or foreign-owned cache paths are rejected with a diagnostic.
+- Cache directories survive reloads, updates, and plugin removal; cleanup is the plugin's responsibility and automatic cleanup is out of scope. Cached downloads may be reused offline by the plugin.
+- The same context and cache lifecycle applies in `config check`, `config view`, host startup, and reload candidates. Plugin loading validates paths before executing plugin code.
+
+### Audio and downloads
+
+Barman does not need a special audio API. Plugins are trusted code and can spawn normal macOS commands. The milestone must document and verify the pattern:
+
+```lua
+os.execute("nohup /usr/bin/afplay " .. path .. " >/dev/null 2>&1 &")
+```
+
+- Plugins can ship read-only audio/resource files in `package_dir` or download files into `cache_dir` using normal commands/network access available to the user.
+- Playback/download commands must be launched nonblocking from the plugin worker; failures and missing tools are handled by the plugin.
+- Barman does not manage downloads, media playback, retries, or cache deletion, and does not sandbox plugin code or child processes.
+
+### Work units
+
+- **8.1 Plugin context and path resolution** — Pass `init(settings, context)` with canonical `package_dir` and `cache_dir` in local/Git modes and throughout `config check`, `config view`, host startup, and reload candidates. Acceptance: tests prove the same absolute paths are available in every execution mode and that local and pinned Git package directories resolve correctly. Depends on: none.
+- **8.2 Cache directory security and lifecycle** — Implement XDG/home cache resolution, safe plugin-ID path derivation, creation with mode 0700, user-ownership and symlink rejection, and persistence across update/removal without automatic deletion. Acceptance: tests cover path traversal/unsafe IDs, tampered symlink/ownership cases, permissions, reload/update persistence, and safe rejection diagnostics. Depends on: 8.1.
+- **8.3 Asset, download, and audio workflow verification** — Add a fixture plugin that reads a bundled resource from `package_dir`, writes/downloads a file to `cache_dir`, verifies cache reuse after reload/update, and launches a nonblocking command/audio pattern (`afplay` or a stub command). Update plugin API/configuration/trust docs. Acceptance: fixture test passes and documentation clearly separates Barman host responsibilities from trusted-plugin behavior; package checkouts remain unmodified. Depends on: 8.1, 8.2.
+- **8.4 End-to-end cache integration and milestone verification** — Exercise the context/cache contract through check/view/start/reload/update/remove, verify existing plugins are unaffected, and run full workspace tests, formatting and warning-denied Clippy. Acceptance: all milestone acceptance criteria have concrete evidence and deferred menu/popup or audio-manager behavior is documented as absent. Depends on: 8.1–8.3.
+
+**Done when:** `init` receives safe canonical package and per-plugin cache directories in every execution path; bundled resources, cached downloads and nonblocking audio commands are verified; cache persists safely across lifecycle operations; and host-versus-plugin responsibilities and limitations are documented.
+
+## 9. MVP hardening and daily-use trial — planned
 
 - Test display changes, sleep/wake, full-screen applications and spaces; decide the multi-display behavior required for MVP.
 - Measure startup, idle resource use and visible update latency with realistic plugins.
@@ -98,4 +224,5 @@ Design direction is recorded in [ADR 0001](adr/0001-widget-styling-and-interacti
 
 ## Later possibilities
 
-An optional bar error item could surface plugin failure details. It is not implemented and is not required for the MVP unless explicitly adopted.
+- **Future interaction work (not scheduled):** additional native menu triggers (left-click or hover), nested and dynamic menus, and custom popup/dropdown panels. Existing right-click declarative menus remain supported; these extensions are intentionally outside milestones 7 and 8.
+- An optional bar error item could surface plugin failure details. It is not implemented and is not required for the MVP unless explicitly adopted.

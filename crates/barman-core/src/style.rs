@@ -89,6 +89,15 @@ pub struct IconStyle {
     pub size: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
@@ -99,6 +108,9 @@ pub struct Style {
     pub padding: Option<Insets>,
     pub corner_radius: Option<u32>,
     pub border: Option<Border>,
+    pub width: Option<u32>,
+    pub align: Option<TextAlign>,
+    pub row_gap: Option<u32>,
 }
 
 impl Style {
@@ -110,6 +122,9 @@ impl Style {
             && self.padding.is_none()
             && self.corner_radius.is_none()
             && self.border.is_none()
+            && self.width.is_none()
+            && self.align.is_none()
+            && self.row_gap.is_none()
     }
 
     pub fn merge(&mut self, patch: &Style) {
@@ -142,6 +157,15 @@ impl Style {
         }
         if patch.border.is_some() {
             self.border = patch.border.clone();
+        }
+        if patch.width.is_some() {
+            self.width = patch.width;
+        }
+        if patch.align.is_some() {
+            self.align = patch.align;
+        }
+        if patch.row_gap.is_some() {
+            self.row_gap = patch.row_gap;
         }
     }
 }
@@ -230,6 +254,33 @@ pub struct IconSpec {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RowStyle {
+    pub font: Option<FontSpec>,
+    pub icon: Option<IconStyle>,
+    pub foreground: Option<String>,
+}
+
+impl RowStyle {
+    pub fn is_empty(&self) -> bool {
+        self.font.is_none() && self.icon.is_none() && self.foreground.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Row {
+    #[serde(default)]
+    pub icon: Icon,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "RowStyle::is_empty")]
+    pub style: RowStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<TextAlign>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MenuItemSpec {
     #[serde(default)]
@@ -257,6 +308,34 @@ pub struct ResolvedStyle {
     pub corner_radius: u32,
     pub border: Option<Border>,
     pub item_spacing: u32,
+    pub width: Option<u32>,
+    pub align: TextAlign,
+    pub row_gap: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRowStyle {
+    pub font: Option<FontSpec>,
+    pub icon_font: Option<FontSpec>,
+    pub icon_color: Option<String>,
+    pub icon_size: Option<u32>,
+    pub foreground: String,
+    pub align: TextAlign,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowMetrics {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowPlacement {
+    pub index: usize,
+    pub x: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Resolve the visual style for one item using the documented cascade:
@@ -298,6 +377,9 @@ pub fn resolve_style_with(
         corner_radius: 0,
         border: None,
         item_spacing: 0,
+        width: None,
+        align: TextAlign::Left,
+        row_gap: 0,
     };
     if let Some(foreground) = &item.foreground {
         resolved.foreground = foreground.clone();
@@ -327,6 +409,54 @@ pub fn resolve_style_with(
         }
     }
     validate_resolved(&resolved)?;
+    Ok(resolved)
+}
+
+pub fn resolve_row_style(
+    item_style: &ResolvedStyle,
+    row: Option<&Row>,
+) -> Result<ResolvedRowStyle, Error> {
+    resolve_row_style_with(
+        item_style,
+        row.map(|row| &row.style),
+        row.and_then(|row| row.align),
+    )
+}
+
+pub fn resolve_row_style_with(
+    item_style: &ResolvedStyle,
+    row_style: Option<&RowStyle>,
+    align: Option<TextAlign>,
+) -> Result<ResolvedRowStyle, Error> {
+    let mut resolved = ResolvedRowStyle {
+        font: item_style.font.clone(),
+        icon_font: item_style.icon_font.clone(),
+        icon_color: item_style.icon_color.clone(),
+        icon_size: item_style.icon_size,
+        foreground: item_style.foreground.clone(),
+        align: align.unwrap_or(item_style.align),
+    };
+    if let Some(row_style) = row_style {
+        validate_row_style(row_style)?;
+        if row_style.font.is_some() {
+            resolved.font = row_style.font.clone();
+        }
+        if let Some(icon) = &row_style.icon {
+            if icon.color.is_some() {
+                resolved.icon_color = icon.color.clone();
+            }
+            if icon.font.is_some() {
+                resolved.icon_font = icon.font.clone();
+            }
+            if icon.size.is_some() {
+                resolved.icon_size = icon.size;
+            }
+        }
+        if let Some(foreground) = &row_style.foreground {
+            resolved.foreground = foreground.clone();
+        }
+    }
+    validate_resolved_row(&resolved)?;
     Ok(resolved)
 }
 
@@ -364,6 +494,15 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
     }
     if style.border.is_some() {
         resolved.border = style.border.clone();
+    }
+    if style.width.is_some() {
+        resolved.width = style.width;
+    }
+    if style.align.is_some() {
+        resolved.align = style.align.unwrap_or_default();
+    }
+    if style.row_gap.is_some() {
+        resolved.row_gap = style.row_gap.unwrap_or_default();
     }
 }
 
@@ -437,6 +576,56 @@ pub fn validate_style(style: &Style) -> Result<(), Error> {
             return Err(Error::Style("border.width must be greater than 0".into()));
         }
     }
+    if style.width == Some(0) {
+        return Err(Error::Style("width must be greater than 0".into()));
+    }
+    Ok(())
+}
+
+pub fn validate_row_style(style: &RowStyle) -> Result<(), Error> {
+    for (name, color) in [
+        ("foreground", style.foreground.as_deref()),
+        (
+            "icon.color",
+            style.icon.as_ref().and_then(|icon| icon.color.as_deref()),
+        ),
+    ] {
+        if let Some(color) = color {
+            if !valid_color(color) {
+                return Err(Error::Style(format!(
+                    "{name} must be a #RRGGBB or #RRGGBBAA color"
+                )));
+            }
+        }
+    }
+    if style.font.as_ref().and_then(FontSpec::size) == Some(0) {
+        return Err(Error::Style("font.size must be greater than 0".into()));
+    }
+    if style.icon.as_ref().and_then(|icon| icon.size) == Some(0) {
+        return Err(Error::Style("icon.size must be greater than 0".into()));
+    }
+    Ok(())
+}
+
+fn validate_resolved_row(style: &ResolvedRowStyle) -> Result<(), Error> {
+    for (name, color) in [
+        ("foreground", Some(style.foreground.as_str())),
+        ("icon.color", style.icon_color.as_deref()),
+    ] {
+        if let Some(color) = color {
+            if !valid_color(color) {
+                return Err(Error::Style(format!(
+                    "{name} must be a #RRGGBB or #RRGGBBAA color"
+                )));
+            }
+        }
+    }
+    if style.font.as_ref().and_then(FontSpec::size) == Some(0) {
+        return Err(Error::Style("font.size must be greater than 0".into()));
+    }
+    if style.icon_size == Some(0) {
+        return Err(Error::Style("icon.size must be greater than 0".into()));
+    }
     Ok(())
 }
 
@@ -464,7 +653,63 @@ fn validate_resolved(style: &ResolvedStyle) -> Result<(), Error> {
     if style.icon_size == Some(0) {
         return Err(Error::Style("icon.size must be greater than 0".into()));
     }
+    if style.width == Some(0) {
+        return Err(Error::Style("width must be greater than 0".into()));
+    }
     Ok(())
+}
+
+/// Lay out measured rows inside an item's inner content box using top-left
+/// local coordinates. When content fits it is vertically centered; when it
+/// overflows, rows are anchored to the top and clipped at the bottom.
+pub fn layout_rows(
+    metrics: &[RowMetrics],
+    inner_width: f64,
+    inner_height: f64,
+    row_gap: f64,
+    item_align: TextAlign,
+    row_aligns: &[TextAlign],
+) -> Vec<RowPlacement> {
+    let inner_width = inner_width.max(0.0);
+    let inner_height = inner_height.max(0.0);
+    let row_gap = row_gap.max(0.0);
+    let heights: Vec<f64> = metrics.iter().map(|row| row.height.max(0.0)).collect();
+    let total_height =
+        heights.iter().sum::<f64>() + row_gap * metrics.len().saturating_sub(1) as f64;
+    let mut cursor = if total_height <= inner_height {
+        (inner_height - total_height) / 2.0
+    } else {
+        0.0
+    };
+    let mut placements = Vec::new();
+    for (index, row) in metrics.iter().enumerate() {
+        if cursor >= inner_height {
+            break;
+        }
+        let row_height = heights[index];
+        let visible_height = row_height.min(inner_height - cursor);
+        if visible_height > 0.0 {
+            let width = row.width.max(0.0).min(inner_width);
+            let align = row_aligns.get(index).copied().unwrap_or(item_align);
+            let x = match align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => (inner_width - width) / 2.0,
+                TextAlign::Right => inner_width - width,
+            };
+            placements.push(RowPlacement {
+                index,
+                x,
+                top: cursor,
+                width,
+                height: visible_height,
+            });
+        }
+        cursor += row_height;
+        if index + 1 < metrics.len() {
+            cursor += row_gap;
+        }
+    }
+    placements
 }
 
 #[cfg(test)]
@@ -489,6 +734,7 @@ mod tests {
             states: BTreeMap::new(),
             state: None,
             menu: Vec::new(),
+            rows: None,
         }
     }
 
@@ -524,5 +770,133 @@ mod tests {
             resolve_style(&config, "clock.time", &item, &[]),
             Err(Error::Style(_))
         ));
+    }
+
+    #[test]
+    fn row_style_inherits_item_and_overrides_only_explicit_fields() {
+        let config: Config = toml::from_str(
+            "packages=[]\n[theme]\nforeground='#aaaaaa'\n[theme.font]\nfamily='Menlo'\nsize=12\n",
+        )
+        .unwrap();
+        let item = item();
+        let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        let row = Row {
+            icon: "x".into(),
+            text: "73%".into(),
+            style: RowStyle {
+                foreground: Some("#ff0000".into()),
+                icon: Some(IconStyle {
+                    color: Some("#00ff00".into()),
+                    font: None,
+                    size: Some(11),
+                }),
+                ..Default::default()
+            },
+            align: Some(TextAlign::Right),
+        };
+        let resolved = resolve_row_style(&base, Some(&row)).unwrap();
+        assert_eq!(resolved.foreground, "#ff0000");
+        assert_eq!(resolved.icon_color.as_deref(), Some("#00ff00"));
+        assert_eq!(resolved.icon_size, Some(11));
+        assert_eq!(
+            resolved.font.as_ref().and_then(FontSpec::name),
+            Some("Menlo")
+        );
+        assert_eq!(resolved.align, TextAlign::Right);
+        let inherited = resolve_row_style(&base, None).unwrap();
+        assert_eq!(inherited.align, TextAlign::Left);
+    }
+
+    #[test]
+    fn invalid_row_style_color_is_reported() {
+        let config: Config = toml::from_str("packages=[]").unwrap();
+        let item = item();
+        let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        let row = Row {
+            style: RowStyle {
+                foreground: Some("red".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_row_style(&base, Some(&row)),
+            Err(Error::Style(_))
+        ));
+    }
+
+    #[test]
+    fn row_layout_centers_stacks_and_supports_alignment_and_gap() {
+        let metrics = [
+            RowMetrics {
+                width: 20.0,
+                height: 10.0,
+            },
+            RowMetrics {
+                width: 40.0,
+                height: 10.0,
+            },
+            RowMetrics {
+                width: 30.0,
+                height: 10.0,
+            },
+        ];
+        let placements = layout_rows(
+            &metrics,
+            100.0,
+            40.0,
+            2.0,
+            TextAlign::Left,
+            &[TextAlign::Left, TextAlign::Center, TextAlign::Right],
+        );
+        assert_eq!(placements.len(), 3);
+        assert_eq!(placements[0].top, 3.0);
+        assert_eq!(placements[0].x, 0.0);
+        assert_eq!(placements[1].top, 15.0);
+        assert_eq!(placements[1].x, 30.0);
+        assert_eq!(placements[2].top, 27.0);
+        assert_eq!(placements[2].x, 70.0);
+        assert_eq!(placements[2].width, 30.0);
+        assert_eq!(placements[2].height, 10.0);
+    }
+
+    #[test]
+    fn row_layout_clips_overflow_from_the_bottom() {
+        let metrics = [
+            RowMetrics {
+                width: 50.0,
+                height: 12.0,
+            },
+            RowMetrics {
+                width: 50.0,
+                height: 12.0,
+            },
+            RowMetrics {
+                width: 50.0,
+                height: 12.0,
+            },
+            RowMetrics {
+                width: 50.0,
+                height: 12.0,
+            },
+        ];
+        let placements = layout_rows(&metrics, 60.0, 30.0, 2.0, TextAlign::Left, &[]);
+        assert_eq!(placements.len(), 3);
+        assert_eq!(placements[0].top, 0.0);
+        assert_eq!(placements[2].top, 28.0);
+        assert_eq!(placements[2].height, 2.0);
+        let narrow = layout_rows(
+            &[RowMetrics {
+                width: 100.0,
+                height: 10.0,
+            }],
+            60.0,
+            20.0,
+            0.0,
+            TextAlign::Right,
+            &[],
+        );
+        assert_eq!(narrow[0].width, 60.0);
+        assert_eq!(narrow[0].x, 0.0);
     }
 }

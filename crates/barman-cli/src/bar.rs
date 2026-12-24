@@ -2,8 +2,8 @@
 
 use super::daemon::{Command, HostRuntime, Snapshot};
 use barman_core::{
-    BarConfig, FontSpec, Icon, IconKind, Item, ItemStyleOverride, MenuItemSpec, ResolvedStyle,
-    Theme,
+    BarConfig, FontSpec, Icon, IconKind, Item, ItemStyleOverride, MenuItemSpec, ResolvedRowStyle,
+    ResolvedStyle, RowMetrics, RowStyle, TextAlign, Theme,
 };
 use std::{
     path::PathBuf,
@@ -832,6 +832,9 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
     if let Some(menu) = update.menu {
         item.menu = menu;
     }
+    if let Some(rows) = update.rows {
+        item.rows = Some(rows);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -841,9 +844,9 @@ struct PlacedItem {
     width: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ItemMeasurement {
-    total_width: f64,
+#[derive(Clone, Debug)]
+struct RowMeasurement {
+    metrics: RowMetrics,
     icon_width: f64,
     icon_height: f64,
     icon_gap: f64,
@@ -851,11 +854,49 @@ struct ItemMeasurement {
     text_height: f64,
 }
 
-struct ItemView {
+#[derive(Clone, Debug)]
+struct ItemMeasurement {
+    total_width: f64,
+    rows: Vec<RowMeasurement>,
+}
+
+struct RowView {
     container: id,
     icon_label: id,
     icon_image: id,
     text_label: id,
+}
+
+struct ItemView {
+    container: id,
+    rows: Vec<RowView>,
+}
+
+struct ContentRowRef<'a> {
+    icon: &'a Icon,
+    text: &'a str,
+    style: Option<&'a RowStyle>,
+    align: Option<TextAlign>,
+}
+
+fn content_rows(item: &Item) -> Vec<ContentRowRef<'_>> {
+    if let Some(rows) = &item.rows {
+        rows.iter()
+            .map(|row| ContentRowRef {
+                icon: &row.icon,
+                text: &row.text,
+                style: Some(&row.style),
+                align: row.align,
+            })
+            .collect()
+    } else {
+        vec![ContentRowRef {
+            icon: &item.icon,
+            text: &item.text,
+            style: None,
+            align: None,
+        }]
+    }
 }
 
 enum IconContent {
@@ -865,8 +906,8 @@ enum IconContent {
     Image(String),
 }
 
-fn icon_content(item: &Item) -> IconContent {
-    match &item.icon {
+fn icon_content(icon: &Icon) -> IconContent {
+    match icon {
         Icon::Text(value) => {
             if value.is_empty() {
                 IconContent::None
@@ -942,18 +983,18 @@ unsafe fn measure_text(text: &str, font: id) -> (f64, f64) {
     (size.width, size.height)
 }
 
-unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> ItemMeasurement {
-    let (text_font, _) = make_font(resolved.font.as_ref(), 13);
-    let icon_spec = resolved.icon_font.as_ref().or(resolved.font.as_ref());
+unsafe fn measure_row(icon: &Icon, text: &str, style: &ResolvedRowStyle) -> RowMeasurement {
+    let (text_font, _) = make_font(style.font.as_ref(), 13);
+    let icon_spec = style.icon_font.as_ref().or(style.font.as_ref());
     let (icon_font, default_icon_size) = make_font(icon_spec, 13);
-    let icon_size = f64::from(resolved.icon_size.unwrap_or(default_icon_size as u32));
-    let (text_width, text_height) = if item.text.is_empty() {
+    let icon_size = f64::from(style.icon_size.unwrap_or(default_icon_size as u32));
+    let (text_width, text_height) = if text.is_empty() {
         (0.0, 0.0)
     } else {
-        let (width, height) = measure_text(&item.text, text_font);
+        let (width, height) = measure_text(text, text_font);
         (width + 2.0, height + 2.0)
     };
-    let (icon_width, icon_height) = match icon_content(item) {
+    let (icon_width, icon_height) = match icon_content(icon) {
         IconContent::None => (0.0, 0.0),
         IconContent::Glyph(glyph) => {
             let (width, height) = measure_text(&glyph, icon_font);
@@ -966,15 +1007,36 @@ unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> ItemMeasurement
     } else {
         0.0
     };
-    let padding = f64::from(resolved.padding_x);
-    ItemMeasurement {
-        total_width: (padding * 2.0 + icon_width + icon_gap + text_width).max(1.0),
+    RowMeasurement {
+        metrics: RowMetrics {
+            width: icon_width + icon_gap + text_width,
+            height: icon_height.max(text_height),
+        },
         icon_width,
         icon_height,
         icon_gap,
         text_width,
         text_height,
     }
+}
+
+unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> Result<ItemMeasurement, String> {
+    let rows = content_rows(item);
+    let mut measurements = Vec::with_capacity(rows.len());
+    let mut widest = 0.0_f64;
+    for row in &rows {
+        let row_style = barman_core::resolve_row_style_with(resolved, row.style, row.align)
+            .map_err(|error| error.to_string())?;
+        let measurement = measure_row(row.icon, row.text, &row_style);
+        widest = widest.max(measurement.metrics.width);
+        measurements.push(measurement);
+    }
+    let natural = f64::from(resolved.padding_x) * 2.0 + widest;
+    let total_width = resolved.width.map(f64::from).unwrap_or(natural).max(1.0);
+    Ok(ItemMeasurement {
+        total_width,
+        rows: measurements,
+    })
 }
 
 fn layout_placed(
@@ -992,7 +1054,7 @@ fn layout_placed(
                 items.get(id).filter(|item| item.visible).and_then(|_| {
                     measurements
                         .get(id)
-                        .copied()
+                        .cloned()
                         .map(|measurement| (id, measurement))
                 })
             })
@@ -1068,17 +1130,32 @@ unsafe fn create_item_view(content: id, height: f64) -> ItemView {
     let container: id = msg_send![class!(NSView), alloc];
     let container: id = msg_send![container, initWithFrame: frame];
     let _: () = msg_send![container, setWantsLayer: YES];
+    content.addSubview_(container);
+    let _: () = msg_send![container, release];
+    ItemView {
+        container,
+        rows: Vec::new(),
+    }
+}
+
+unsafe fn create_row_view(parent: id, height: f64) -> RowView {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
+    let container: id = msg_send![class!(NSView), alloc];
+    let container: id = msg_send![container, initWithFrame: frame];
+    let _: () = msg_send![container, setWantsLayer: YES];
+    let layer: id = msg_send![container, layer];
+    let _: () = msg_send![layer, setMasksToBounds: YES];
     let icon_label = new_label(frame);
     let icon_image: id = msg_send![class!(NSImageView), alloc];
     let icon_image: id = msg_send![icon_image, initWithFrame: frame];
     let text_label = new_label(frame);
-    content.addSubview_(container);
-    let _: () = msg_send![container, release];
+    parent.addSubview_(container);
     for subview in [icon_label, icon_image, text_label] {
         let _: () = msg_send![container, addSubview: subview];
         let _: () = msg_send![subview, release];
     }
-    ItemView {
+    let _: () = msg_send![container, release];
+    RowView {
         container,
         icon_label,
         icon_image,
@@ -1105,59 +1182,33 @@ unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
     let _: () = msg_send![label, setHidden: if text.is_empty() { YES } else { NO }];
 }
 
-unsafe fn update_item_view(
-    view: &ItemView,
-    placed: &PlacedItem,
-    item: &Item,
-    measurement: &ItemMeasurement,
-    resolved: &ResolvedStyle,
-    height: f64,
+unsafe fn update_row_view(
+    view: &RowView,
+    frame: NSRect,
+    icon: &Icon,
+    text: &str,
+    resolved: &ResolvedRowStyle,
+    measurement: &RowMeasurement,
 ) {
-    let frame = NSRect::new(
-        NSPoint::new(placed.x, 0.0),
-        NSSize::new(placed.width, height),
-    );
     let _: () = msg_send![view.container, setFrame: frame];
-    let layer: id = msg_send![view.container, layer];
-    let background_color: id = match &resolved.background {
-        Some(background) => {
-            let ns_color = color(background);
-            msg_send![ns_color, CGColor]
-        }
-        None => {
-            let clear: id = msg_send![class!(NSColor), clearColor];
-            msg_send![clear, CGColor]
-        }
-    };
-    let _: () = msg_send![layer, setBackgroundColor: background_color];
-    let _: () = msg_send![layer, setCornerRadius: f64::from(resolved.corner_radius)];
-    let _: () = msg_send![layer, setMasksToBounds: YES];
-    if let Some(border) = &resolved.border {
-        let border_color = color(&border.color);
-        let cg: id = msg_send![border_color, CGColor];
-        let _: () = msg_send![layer, setBorderColor: cg];
-        let _: () = msg_send![layer, setBorderWidth: f64::from(border.width)];
-    } else {
-        let _: () = msg_send![layer, setBorderWidth: 0.0_f64];
-    }
-
-    let inner_height = (height - 2.0 * f64::from(resolved.padding_y)).max(1.0);
-    let inner_y = f64::from(resolved.padding_y);
-    let mut x = f64::from(resolved.padding_x);
+    let row_height = frame.size.height.max(1.0);
+    let row_width = frame.size.width;
     let vertical_adjust = -1.25;
-    let icon_height = measurement.icon_height.min(inner_height).max(1.0);
-    let icon_y = inner_y + (inner_height - icon_height) / 2.0 + vertical_adjust;
-    let icon_frame = NSRect::new(
-        NSPoint::new(x, icon_y),
-        NSSize::new(measurement.icon_width, icon_height),
-    );
-    let _: () = msg_send![view.icon_label, setFrame: icon_frame];
-    let _: () = msg_send![view.icon_image, setFrame: icon_frame];
     let (text_font, _) = make_font(resolved.font.as_ref(), 13);
     let (icon_font, _) = make_font(resolved.icon_font.as_ref().or(resolved.font.as_ref()), 13);
     let text_color = color(&resolved.foreground);
     let icon_color = color(resolved.icon_color.as_ref().unwrap_or(&resolved.foreground));
-    match icon_content(item) {
+    let mut x = 0.0;
+    let icon_height = measurement.icon_height.min(row_height).max(1.0);
+    let icon_width = measurement.icon_width.min(row_width).max(0.0);
+    let icon_y = (row_height - icon_height) / 2.0 + vertical_adjust;
+    let icon_frame = NSRect::new(
+        NSPoint::new(x, icon_y),
+        NSSize::new(icon_width, icon_height),
+    );
+    let _: () = msg_send![view.icon_label, setFrame: icon_frame];
+    let _: () = msg_send![view.icon_image, setFrame: icon_frame];
+    match icon_content(icon) {
         IconContent::None => {
             let _: () = msg_send![view.icon_label, setHidden: YES];
             let _: () = msg_send![view.icon_image, setHidden: YES];
@@ -1202,14 +1253,112 @@ unsafe fn update_item_view(
         }
     }
     x += measurement.icon_width + measurement.icon_gap;
-    let text_height = measurement.text_height.min(inner_height).max(1.0);
-    let text_y = inner_y + (inner_height - text_height) / 2.0 + vertical_adjust;
+    let text_width = measurement.text_width.min((row_width - x).max(0.0));
+    let text_height = measurement.text_height.min(row_height).max(1.0);
+    let text_y = (row_height - text_height) / 2.0 + vertical_adjust;
     let text_frame = NSRect::new(
         NSPoint::new(x, text_y),
-        NSSize::new(measurement.text_width, text_height),
+        NSSize::new(text_width, text_height),
     );
     let _: () = msg_send![view.text_label, setFrame: text_frame];
-    set_label(view.text_label, &item.text, text_font, text_color);
+    set_label(view.text_label, text, text_font, text_color);
+}
+
+unsafe fn update_item_view(
+    view: &mut ItemView,
+    placed: &PlacedItem,
+    item: &Item,
+    measurement: &ItemMeasurement,
+    resolved: &ResolvedStyle,
+    height: f64,
+) -> Result<(), String> {
+    let frame = NSRect::new(
+        NSPoint::new(placed.x, 0.0),
+        NSSize::new(placed.width, height),
+    );
+    let _: () = msg_send![view.container, setFrame: frame];
+    let layer: id = msg_send![view.container, layer];
+    let background_color: id = match &resolved.background {
+        Some(background) => {
+            let ns_color = color(background);
+            msg_send![ns_color, CGColor]
+        }
+        None => {
+            let clear: id = msg_send![class!(NSColor), clearColor];
+            msg_send![clear, CGColor]
+        }
+    };
+    let _: () = msg_send![layer, setBackgroundColor: background_color];
+    let _: () = msg_send![layer, setCornerRadius: f64::from(resolved.corner_radius)];
+    let _: () = msg_send![layer, setMasksToBounds: YES];
+    if let Some(border) = &resolved.border {
+        let border_color = color(&border.color);
+        let cg: id = msg_send![border_color, CGColor];
+        let _: () = msg_send![layer, setBorderColor: cg];
+        let _: () = msg_send![layer, setBorderWidth: f64::from(border.width)];
+    } else {
+        let _: () = msg_send![layer, setBorderWidth: 0.0_f64];
+    }
+
+    let rows = content_rows(item);
+    let row_count = rows.len();
+    while view.rows.len() > row_count {
+        let row = view.rows.pop().expect("checked row count");
+        let _: () = msg_send![row.container, removeFromSuperview];
+    }
+    while view.rows.len() < row_count {
+        view.rows.push(create_row_view(view.container, height));
+    }
+    let mut row_styles = Vec::with_capacity(row_count);
+    let mut row_aligns = Vec::with_capacity(row_count);
+    for row in &rows {
+        let style = barman_core::resolve_row_style_with(resolved, row.style, row.align)
+            .map_err(|error| error.to_string())?;
+        row_aligns.push(style.align);
+        row_styles.push(style);
+    }
+    for row in &view.rows {
+        let _: () = msg_send![row.container, setHidden: YES];
+    }
+    let padding_x = f64::from(resolved.padding_x);
+    let padding_y = f64::from(resolved.padding_y);
+    let inner_width = (placed.width - 2.0 * padding_x).max(0.0);
+    let inner_height = (height - 2.0 * padding_y).max(0.0);
+    let metrics: Vec<RowMetrics> = measurement.rows.iter().map(|row| row.metrics).collect();
+    let placements = barman_core::layout_rows(
+        &metrics,
+        inner_width,
+        inner_height,
+        f64::from(resolved.row_gap),
+        resolved.align,
+        &row_aligns,
+    );
+    let content_top = height - padding_y;
+    for placement in placements {
+        let index = placement.index;
+        let row = &rows[index];
+        let style = &row_styles[index];
+        let row_measurement = &measurement.rows[index];
+        let row_view = &view.rows[index];
+        let full_height = row_measurement.metrics.height.max(1.0);
+        let row_frame = NSRect::new(
+            NSPoint::new(
+                padding_x + placement.x,
+                content_top - placement.top - full_height,
+            ),
+            NSSize::new(placement.width, full_height),
+        );
+        let _: () = msg_send![row_view.container, setHidden: NO];
+        update_row_view(
+            row_view,
+            row_frame,
+            row.icon,
+            row.text,
+            style,
+            row_measurement,
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1233,7 +1382,7 @@ unsafe fn render_items(
             let resolved =
                 barman_core::resolve_style_with(bar, theme, style_overrides, id, item, &states)
                     .map_err(|error| error.to_string())?;
-            measurements.insert(id.clone(), measure_item(item, &resolved));
+            measurements.insert(id.clone(), measure_item(item, &resolved)?);
         }
     }
     let spacing = f64::from(theme.item_spacing.unwrap_or(0));
@@ -1273,12 +1422,12 @@ unsafe fn render_items(
         .map_err(|error| error.to_string())?;
         let measurement = measurements
             .get(&placed_item.id)
-            .copied()
+            .cloned()
             .ok_or_else(|| format!("missing measurement for `{}`", placed_item.id))?;
         let view = views
             .entry(placed_item.id.clone())
             .or_insert_with(|| create_item_view(content, height));
-        update_item_view(view, placed_item, item, &measurement, &resolved, height);
+        update_item_view(view, placed_item, item, &measurement, &resolved, height)?;
     }
     Ok(placed)
 }
@@ -1554,11 +1703,7 @@ mod tests {
             "pulse.count".into(),
             ItemMeasurement {
                 total_width: 100.0,
-                icon_width: 10.0,
-                icon_height: 12.0,
-                icon_gap: 0.0,
-                text_width: 80.0,
-                text_height: 17.0,
+                rows: Vec::new(),
             },
         );
         let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
@@ -1728,6 +1873,43 @@ mod tests {
     }
 
     #[test]
+    fn live_update_replaces_full_row_list() {
+        let mut item = barman_core::Item {
+            id: "stats".into(),
+            rows: Some(vec![barman_core::Row {
+                text: "old".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let replacement = vec![
+            barman_core::Row {
+                text: "one".into(),
+                ..Default::default()
+            },
+            barman_core::Row {
+                text: "two".into(),
+                ..Default::default()
+            },
+            barman_core::Row {
+                text: "three".into(),
+                ..Default::default()
+            },
+        ];
+        apply_update(
+            &mut item,
+            barman_core::ItemUpdate {
+                id: "stats".into(),
+                rows: Some(replacement),
+                ..Default::default()
+            },
+        );
+        let rows = item.rows.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].text, "three");
+    }
+
+    #[test]
     fn alpha_color_makes_window_non_opaque_only_when_translucent() {
         assert_eq!(color_alpha("#112233"), 255);
         assert_eq!(color_alpha("#112233ff"), 255);
@@ -1819,11 +2001,7 @@ mod tests {
                 id.into(),
                 ItemMeasurement {
                     total_width: 50.0,
-                    icon_width: 10.0,
-                    icon_height: 12.0,
-                    icon_gap: 2.0,
-                    text_width: 28.0,
-                    text_height: 17.0,
+                    rows: Vec::new(),
                 },
             );
         }

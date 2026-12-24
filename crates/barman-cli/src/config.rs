@@ -312,3 +312,46 @@ fn layout_select(args: &[String]) -> Result<String, String> {
         management::apply_operation(config, Operation::Select { id, widgets }, "layout updated")?;
     Ok(format!("{message}\n"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_view_serializes_multi_row_items() {
+        let report = crate::Report {
+            packages: vec![crate::PackageReport {
+                id: Some("demo".into()),
+                path: "demo".into(),
+                items: vec![barman_core::Item {
+                    id: "stats".into(),
+                    rows: Some(vec![
+                        barman_core::Row {
+                            text: "one".into(),
+                            ..Default::default()
+                        },
+                        barman_core::Row {
+                            text: "two".into(),
+                            ..Default::default()
+                        },
+                        barman_core::Row {
+                            text: "three".into(),
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                }],
+                error: None,
+            }],
+            layout: vec!["demo.stats".into()],
+            layout_error: None,
+            configuration_errors: Vec::new(),
+        };
+        let json = serialize_report(&report, Format::Json).unwrap();
+        assert!(json.contains("\"rows\""));
+        assert!(json.contains("\"three\""));
+        let toml = serialize_report(&report, Format::Toml).unwrap();
+        assert!(toml.contains("rows"));
+        assert!(toml.contains("three"));
+    }
+}

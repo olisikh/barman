@@ -289,6 +289,9 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
         if let Err(error) = barman_core::validate_style(&item.style) {
             return Err(decl(package, format!("item `{}` {error}", item.id)));
         }
+        if let Err(error) = barman_core::validate_rows(item) {
+            return Err(decl(package, error.to_string()));
+        }
         for (state, style) in &item.states {
             if let Err(error) = barman_core::validate_style(style) {
                 return Err(decl(
@@ -332,18 +335,24 @@ fn validate_updates(
     items: &[Item],
     updates: &[ItemUpdate],
 ) -> Result<(), PluginError> {
-    let declared: std::collections::HashSet<_> =
-        items.iter().map(|item| item.id.as_str()).collect();
+    let declared: std::collections::HashMap<_, _> =
+        items.iter().map(|item| (item.id.as_str(), item)).collect();
     let mut seen = std::collections::HashSet::new();
     for item in updates {
-        if item.id.is_empty()
-            || !declared.contains(item.id.as_str())
-            || !seen.insert(item.id.as_str())
-        {
+        let Some(declared_item) = declared.get(item.id.as_str()) else {
             return Err(decl(
                 package,
                 format!("invalid or repeated event update item ID `{}`", item.id),
             ));
+        };
+        if item.id.is_empty() || !seen.insert(item.id.as_str()) {
+            return Err(decl(
+                package,
+                format!("invalid or repeated event update item ID `{}`", item.id),
+            ));
+        }
+        if let Err(error) = barman_core::validate_item_update(declared_item, item) {
+            return Err(decl(package, error.to_string()));
         }
         for (field, color) in [
             ("foreground", item.foreground.as_deref()),
@@ -435,6 +444,9 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
             }
             if update.menu.is_some() {
                 existing.menu = update.menu;
+            }
+            if update.rows.is_some() {
+                existing.rows = update.rows;
             }
         } else {
             previous.push(update);
@@ -804,6 +816,73 @@ mod tests {
         let _ = fs::remove_dir_all(p);
     }
     #[test]
+    fn rows_declare_update_and_replace_while_flat_items_reject_rows() {
+        let p = package(
+            r#"local item = {
+                id = 'stats',
+                rows = {
+                    { icon = 'a', text = 'one', style = { foreground = '#ff0000' }, align = 'left' },
+                    { icon = 'b', text = 'two' },
+                    { icon = 'c', text = 'three' },
+                },
+                style = { width = 58, row_gap = 1, align = 'center' },
+            }
+            return {
+                items = { item, { id = 'flat', text = 'x' } },
+                on_event = function(e)
+                    if e.type == 'replace' then
+                        return { { id = 'stats', rows = { { text = 'new' }, { text = 'second' }, { text = 'third' }, { text = 'fourth' } } } }
+                    end
+                    if e.type == 'flat_on_rows' then
+                        return { { id = 'stats', text = 'bad' } }
+                    end
+                    if e.type == 'rows_on_flat' then
+                        return { { id = 'flat', rows = { { text = 'bad' } } } }
+                    end
+                    if e.type == 'mixed_update' then
+                        return { { id = 'stats', text = 'bad', rows = { { text = 'bad' } } } }
+                    end
+                    return {}
+                end,
+            }"#,
+        );
+        let mut runtime = load(&p, None).unwrap();
+        let stats = &runtime.items[0];
+        assert_eq!(stats.rows.as_ref().unwrap().len(), 3);
+        assert_eq!(stats.style.width, Some(58));
+        assert_eq!(stats.style.row_gap, Some(1));
+        assert_eq!(stats.style.align, Some(barman_core::TextAlign::Center));
+        assert_eq!(
+            stats.rows.as_ref().unwrap()[0].style.foreground.as_deref(),
+            Some("#ff0000")
+        );
+        assert_eq!(
+            runtime.event(&PluginEvent::from("replace")).unwrap()[0]
+                .rows
+                .as_ref()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(runtime.event(&PluginEvent::from("flat_on_rows")).is_err());
+        assert!(runtime.event(&PluginEvent::from("rows_on_flat")).is_err());
+        assert!(runtime.event(&PluginEvent::from("mixed_update")).is_err());
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn invalid_row_declarations_are_rejected() {
+        for declaration in [
+            "{ id = 'x', text = 'flat', rows = { { text = 'row' } } }",
+            "{ id = 'x', rows = { { text = 'row', style = { foreground = 'red' } } } }",
+        ] {
+            let p = package(&format!("return {{ items = {{ {declaration} }} }}"));
+            assert!(load(&p, None).is_err(), "should reject {declaration}");
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+
+    #[test]
     fn coalescing_partial_updates_preserves_fields_and_distinct_items() {
         let merged = merge_updates(
             vec![ItemUpdate {
@@ -847,6 +926,7 @@ mod tests {
             states: None,
             state: None,
             menu: None,
+            rows: None,
         }
     }
 

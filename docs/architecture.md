@@ -59,10 +59,14 @@ For package-management commands, the running host validates and authorizes publi
 
 The style/theme and interaction contract in [ADR 0001](adr/0001-widget-styling-and-interaction.md) is implemented: typed item style/state/menu data in `barman-core`, theme and per-item/state overrides in config, structured events and per-item handlers in the plugin runtime, and a stable keyed AppKit renderer using measured fonts/icons, host-managed hover/pressed states, and declarative `NSMenu` context menus. Package-local font files are registered with CoreText. The `cocoa` 0.27 bindings remain in use for now; an `objc2` migration was evaluated as deferred because the current public-AppKit selectors cover this surface and the rewrite is independent of feature behavior. See [roadmap milestone 6](roadmap.md#milestone-6-widget-styling-and-interaction) for work units and validation status.
 
+## Planned multi-line rows and plugin cache
+
+Milestone 7 in the [roadmap](roadmap.md#milestone-7-multiline-rows) implements arbitrary vertical item rows with measured layout and per-row styles. `Item.rows` is mutually exclusive with flat text/icon, row-declared items update by replacing the full row list, and row stacks are measured, centered when they fit, or clipped from the bottom inside the bar height. Milestone 8 in the [roadmap](roadmap.md#milestone-8-plugin-resources-and-cache) plans a plugin `init(settings, context)` contract exposing a read-only `package_dir` and a private writable `cache_dir`. Additional context-menu triggers, nested/dynamic menus, and custom popup/dropdown panels are deferred future interaction work; existing right-click declarative menus remain unchanged.
+
 ## Deferred decisions / planned work
 
 - Possible future UX option: a configurable bar error item showing plugin failure details. This is not implemented; current diagnostics are CLI-only and failed plugin items are suppressed.
-- Additional Git source forms and cache cleanup.
+- Additional Git source forms and Git checkout cleanup.
 - `objc2`/`objc2-app-kit` binding migration (evaluated for milestone 6; deferred).
 - Additional display/space behavior beyond the current primary-screen bar.
 - Additional display/space behavior beyond the current primary-screen bar; selection and enforcement of a minimum supported macOS version.

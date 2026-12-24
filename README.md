@@ -39,6 +39,23 @@ barman server install --config ~/.config/barman/config.toml
 
 GitHub packages can be declared as `git:github.com/OWNER/REPOSITORY` in `packages`. Reload installs new declarations and pins their revisions for offline startup. Barman invokes `git` directly without any external credential helper or authentication shim; a private repository that Git cannot fetch fails instead of loading with Barman-supplied credentials. To manage packages and explicit layout order through the CLI, see [configuration](docs/configuration.md) and [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
 
+## Nix
+
+The repository is a Nix flake with the `barman` package and a nix-darwin module for the per-user launchd service:
+
+```nix
+{
+  inputs.barman.url = "github:olisikh/barman";
+
+  # In a nix-darwin configuration:
+  imports = [ inputs.barman.darwinModules.default ];
+
+  services.barman.enable = true;
+}
+```
+
+The package is available as `packages.<system>.default` (and `barman`) and through `overlays.default`. The darwin module owns the package installation and the `com.barman.agent` LaunchAgent; `services.barman.configFile` defaults to `~/.config/barman/config.toml` and remains user-managed so `barman plugin` can continue editing it.
+
 ## Docs
 
 - [Documentation index and project status](docs/README.md)

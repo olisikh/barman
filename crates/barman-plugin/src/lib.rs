@@ -229,10 +229,13 @@ impl PluginRuntime {
             package: self.manifest.id.clone(),
             message: e.to_string(),
         })?;
-        let updates: Vec<ItemUpdate> = self
-            .lua
-            .from_value(result)
-            .map_err(|e| decl(&self.manifest.id, e))?;
+        let updates: Vec<ItemUpdate> = match result {
+            Value::Nil => Vec::new(),
+            result => self
+                .lua
+                .from_value(result)
+                .map_err(|e| decl(&self.manifest.id, e))?,
+        };
         validate_updates(&self.manifest.id, &self.items, &updates)?;
         Ok(updates)
     }

@@ -361,3 +361,32 @@ fn config_view_supports_yaml_and_defaults_to_toml() {
         "{yaml}"
     );
 }
+
+#[test]
+fn config_check_reports_unknown_style_override_and_invalid_style() {
+    let root = TempDir::new();
+    let package = root.path().join("healthy");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("plugin.toml"),
+        "id='healthy'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        "packages=['healthy']\n[layout]\nright=['healthy.item']\n[style.\"healthy.missing\"]\nforeground='#ffffff'\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("does not match a configured item"),
+        "{stderr}"
+    );
+}

@@ -1,7 +1,10 @@
 #![allow(deprecated, unexpected_cfgs)] // cocoa 0.27 remains usable; its replacement is a larger API migration.
 
 use super::daemon::{Command, HostRuntime, Snapshot};
-use barman_core::{BarConfig, Item};
+use barman_core::{
+    BarConfig, FontSpec, Icon, IconKind, Item, ItemStyleOverride, MenuItemSpec, ResolvedStyle,
+    Theme,
+};
 use std::{
     path::PathBuf,
     sync::{mpsc, Arc, RwLock},
@@ -9,8 +12,11 @@ use std::{
 
 pub struct Session {
     pub bar: BarConfig,
+    pub theme: barman_core::Theme,
+    pub style: std::collections::BTreeMap<String, barman_core::ItemStyleOverride>,
     pub groups: [Vec<(String, Item)>; 3],
     pub plugins: Vec<barman_plugin::PluginHandle>,
+    pub font_files: Vec<PathBuf>,
     pub publication: Option<crate::packages::Prepared>,
 }
 
@@ -155,7 +161,53 @@ use cocoa::{
     base::{id, nil, NO, YES},
     foundation::{NSAutoreleasePool, NSPoint, NSRect, NSSize, NSString},
 };
-use objc::{msg_send, sel, sel_impl};
+use objc::{
+    class,
+    declare::ClassDecl,
+    msg_send,
+    runtime::{Class, Object, Sel},
+    sel, sel_impl,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSFontAttributeName: id;
+}
+
+#[link(name = "CoreText", kind = "framework")]
+extern "C" {
+    fn CTFontManagerRegisterFontsForURL(url: id, scope: u32, error: *mut id) -> bool;
+}
+
+unsafe fn register_font_files(
+    paths: &[PathBuf],
+    registered: &mut std::collections::HashSet<PathBuf>,
+) {
+    for path in paths {
+        if !registered.insert(path.clone()) {
+            continue;
+        }
+        let value = NSString::alloc(nil).init_str(&path.to_string_lossy());
+        let url: id = msg_send![class!(NSURL), fileURLWithPath: value];
+        let _: () = msg_send![value, release];
+        if url == nil {
+            eprintln!(
+                "barman: cannot initialize font URL for {}; using fallback",
+                path.display()
+            );
+            continue;
+        }
+        let mut error: id = nil;
+        let ok = CTFontManagerRegisterFontsForURL(url, 1, &mut error);
+        if !ok {
+            eprintln!(
+                "barman: cannot register font {}; using fallback",
+                path.display()
+            );
+        }
+    }
+}
 
 /// Balance an Objective-C +1 ownership claim when this Rust scope ends.
 struct RetainedObject(id);
@@ -187,10 +239,17 @@ pub fn run_host(
 ) -> Result<(), String> {
     let Session {
         mut bar,
+        mut theme,
+        mut style,
         mut groups,
         mut plugins,
+        mut font_files,
         publication: _, // The caller has already published the initial session.
     } = session;
+    let mut registered_fonts = std::collections::HashSet::new();
+    unsafe {
+        register_font_files(&font_files, &mut registered_fonts);
+    }
     let commands = runtime
         .commands
         .take()
@@ -255,14 +314,25 @@ pub fn run_host(
             .collect();
         let mut group_ids: [Vec<String>; 3] =
             std::array::from_fn(|index| groups[index].iter().map(|(id, _)| id.clone()).collect());
-        draw_items(
-            window.contentView(),
+        let content_view = window.contentView();
+        let mut views: std::collections::BTreeMap<String, ItemView> =
+            std::collections::BTreeMap::new();
+        let mut placed: Vec<PlacedItem> = render_items(
+            content_view,
             screen_frame.size.width,
             height,
             &bar,
+            &theme,
+            &style,
             &items,
             &group_ids,
-        );
+            &mut views,
+            None,
+            None,
+        )?;
+        let mut hovered: Option<String> = None;
+        let mut pressed: Option<String> = None;
+        let _: () = msg_send![window, setAcceptsMouseMovedEvents: YES];
         // Explicitly order the window onscreen before entering the event loop.
         window.makeKeyAndOrderFront_(nil);
         app.activateIgnoringOtherApps_(YES);
@@ -340,6 +410,8 @@ pub fn run_host(
                                         apply_session(
                                             candidate,
                                             &mut bar,
+                                            &mut theme,
+                                            &mut style,
                                             &mut groups,
                                             &mut plugins,
                                             &mut items,
@@ -348,6 +420,12 @@ pub fn run_host(
                                             &mut failed,
                                             window,
                                             screen_frame,
+                                            &mut views,
+                                            &mut placed,
+                                            hovered.as_deref(),
+                                            pressed.as_deref(),
+                                            &mut font_files,
+                                            &mut registered_fonts,
                                             &snapshot,
                                             &config_path,
                                         );
@@ -384,6 +462,8 @@ pub fn run_host(
                                 apply_session(
                                     candidate,
                                     &mut bar,
+                                    &mut theme,
+                                    &mut style,
                                     &mut groups,
                                     &mut plugins,
                                     &mut items,
@@ -392,6 +472,12 @@ pub fn run_host(
                                     &mut failed,
                                     window,
                                     screen_frame,
+                                    &mut views,
+                                    &mut placed,
+                                    hovered.as_deref(),
+                                    pressed.as_deref(),
+                                    &mut font_files,
+                                    &mut registered_fonts,
                                     &snapshot,
                                     &config_path,
                                 );
@@ -440,27 +526,98 @@ pub fn run_host(
             // completions and timer ticks are applied without a blocking callback.
             let date: id = msg_send![objc::class!(NSDate), dateWithTimeIntervalSinceNow: 0.02_f64];
             let event: id = msg_send![app, nextEventMatchingMask: u64::MAX untilDate: date inMode: mode dequeue: YES];
+            let mut interaction_changed = false;
             if event != nil {
                 let event_type: usize = msg_send![event, type];
-                if event_type == 1 {
-                    // NSEventTypeLeftMouseDown
-                    let location: NSPoint = msg_send![event, locationInWindow];
-                    if let Some(item_id) = hit_test_item(
-                        screen_frame.size.width,
-                        f64::from(bar.padding),
-                        &items,
-                        &group_ids,
-                        location.x,
-                    ) {
-                        if let Some((plugin_id, _)) = item_id.split_once('.') {
-                            if let Some(plugin) = plugins
-                                .iter()
-                                .find(|plugin| plugin.manifest.id == plugin_id)
-                            {
-                                let _ = plugin.try_event("click");
+                match event_type {
+                    1 => {
+                        // Left mouse down.
+                        let location: NSPoint = msg_send![event, locationInWindow];
+                        if let Some(hit) = hit_test_placed(&placed, location.x) {
+                            let id = hit.id.clone();
+                            pressed = Some(id.clone());
+                            interaction_changed = true;
+                            dispatch_item_event(
+                                &plugins,
+                                &id,
+                                "click",
+                                Some(1),
+                                event_modifiers(event),
+                                None,
+                            );
+                        }
+                    }
+                    2 => {
+                        // Left mouse up.
+                        if pressed.take().is_some() {
+                            interaction_changed = true;
+                        }
+                    }
+                    3 => {
+                        // Right mouse down: show the item's menu, or send right_click.
+                        let location: NSPoint = msg_send![event, locationInWindow];
+                        if let Some(hit) = hit_test_placed(&placed, location.x) {
+                            let id = hit.id.clone();
+                            if let Some(item) = items.get(&id) {
+                                if !item.menu.is_empty() {
+                                    if let Some(action) =
+                                        show_context_menu(content_view, location, &item.menu)
+                                    {
+                                        dispatch_item_event(
+                                            &plugins,
+                                            &id,
+                                            "menu_action",
+                                            Some(2),
+                                            event_modifiers(event),
+                                            Some(action),
+                                        );
+                                    }
+                                } else {
+                                    dispatch_item_event(
+                                        &plugins,
+                                        &id,
+                                        "right_click",
+                                        Some(2),
+                                        event_modifiers(event),
+                                        None,
+                                    );
+                                }
                             }
                         }
                     }
+                    5 => {
+                        // Mouse moved: update the host-managed hover state.
+                        let location: NSPoint = msg_send![event, locationInWindow];
+                        let new_hover =
+                            hit_test_placed(&placed, location.x).map(|hit| hit.id.clone());
+                        if new_hover != hovered {
+                            if let Some(old) = hovered.take() {
+                                dispatch_item_event(
+                                    &plugins,
+                                    &old,
+                                    "hover_leave",
+                                    None,
+                                    Vec::new(),
+                                    None,
+                                );
+                            }
+                            if let Some(new) = new_hover {
+                                dispatch_item_event(
+                                    &plugins,
+                                    &new,
+                                    "hover_enter",
+                                    None,
+                                    Vec::new(),
+                                    None,
+                                );
+                                hovered = Some(new);
+                            } else {
+                                hovered = None;
+                            }
+                            interaction_changed = true;
+                        }
+                    }
+                    _ => {}
                 }
                 let _: () = msg_send![app, sendEvent: event];
             }
@@ -471,11 +628,11 @@ pub fn run_host(
                     if failed.contains(&plugin.manifest.id) {
                         continue;
                     }
-                    let _ = plugin.try_event("tick");
+                    let _ = plugin.try_event(barman_core::PluginEvent::tick());
                 }
                 next_tick = now + std::time::Duration::from_secs(1);
             }
-            let mut changed = false;
+            let mut changed = interaction_changed;
             for plugin in &plugins {
                 if failed.contains(&plugin.manifest.id) {
                     continue;
@@ -517,14 +674,22 @@ pub fn run_host(
                 for group in &mut group_ids {
                     group.retain(|id| items.contains_key(id));
                 }
-                draw_items(
-                    window.contentView(),
+                match render_items(
+                    content_view,
                     screen_frame.size.width,
                     height,
                     &bar,
+                    &theme,
+                    &style,
                     &items,
                     &group_ids,
-                );
+                    &mut views,
+                    hovered.as_deref(),
+                    pressed.as_deref(),
+                ) {
+                    Ok(next) => placed = next,
+                    Err(error) => eprintln!("barman: render error: {error}"),
+                }
             }
         }
     }
@@ -535,6 +700,8 @@ pub fn run_host(
 unsafe fn apply_session(
     candidate: Session,
     bar: &mut BarConfig,
+    theme: &mut barman_core::Theme,
+    style: &mut std::collections::BTreeMap<String, barman_core::ItemStyleOverride>,
     groups: &mut [Vec<(String, Item)>; 3],
     plugins: &mut Vec<barman_plugin::PluginHandle>,
     items: &mut std::collections::BTreeMap<String, Item>,
@@ -543,11 +710,21 @@ unsafe fn apply_session(
     failed: &mut std::collections::HashSet<String>,
     window: id,
     screen_frame: NSRect,
+    views: &mut std::collections::BTreeMap<String, ItemView>,
+    placed: &mut Vec<PlacedItem>,
+    hovered: Option<&str>,
+    pressed: Option<&str>,
+    font_files: &mut Vec<PathBuf>,
+    registered_fonts: &mut std::collections::HashSet<PathBuf>,
     snapshot: &Arc<RwLock<Snapshot>>,
     config_path: &std::path::Path,
 ) {
     unsafe {
         *bar = candidate.bar;
+        *theme = candidate.theme;
+        *style = candidate.style;
+        *font_files = candidate.font_files;
+        register_font_files(font_files, registered_fonts);
         *height = f64::from(bar.height);
         *groups = candidate.groups;
         *plugins = candidate.plugins;
@@ -575,14 +752,22 @@ unsafe fn apply_session(
             .collect();
         *group_ids = std::array::from_fn(|i| groups[i].iter().map(|(id, _)| id.clone()).collect());
         failed.clear();
-        draw_items(
+        match render_items(
             window.contentView(),
             screen_frame.size.width,
             *height,
             bar,
+            theme,
+            style,
             items,
             group_ids,
-        );
+            views,
+            hovered,
+            pressed,
+        ) {
+            Ok(next) => *placed = next,
+            Err(error) => eprintln!("barman: render error: {error}"),
+        }
         update_snapshot(snapshot, config_path, plugins, "running", failed);
     }
 }
@@ -633,144 +818,586 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
     if let Some(value) = update.background {
         item.background = Some(value);
     }
-}
-
-fn draw_items(
-    content: id,
-    screen_width: f64,
-    height: f64,
-    bar: &BarConfig,
-    items: &std::collections::BTreeMap<String, Item>,
-    groups: &[Vec<String>; 3],
-) {
-    unsafe {
-        let _pool = PoolGuard(NSAutoreleasePool::new(nil));
-        let old: id = msg_send![content, subviews];
-        let count: usize = msg_send![old, count];
-        for index in (0..count).rev() {
-            let view: id = msg_send![old, objectAtIndex: index];
-            let _: () = msg_send![view, removeFromSuperview];
+    if let Some(style) = update.style {
+        item.style.merge(&style);
+    }
+    if let Some(states) = update.states {
+        for (state, style) in states {
+            item.states.entry(state).or_default().merge(&style);
         }
-        let padding = f64::from(bar.padding);
-        let widths: [f64; 3] = std::array::from_fn(|i| {
-            groups[i]
-                .iter()
-                .filter_map(|id| items.get(id))
-                .filter(|item| item.visible)
-                .map(|item| item_width(item, padding))
-                .sum()
-        });
-        let bounds = group_bounds(screen_width, padding, widths);
-        for index in 0..3 {
-            let group: Vec<_> = groups[index]
-                .iter()
-                .filter_map(|id| {
-                    items
-                        .get(id)
-                        .filter(|item| item.visible)
-                        .map(|item| (id, item))
-                })
-                .collect();
-            let capacity = (bounds[index].end - bounds[index].start).max(0.0);
-            let content_width = widths[index].min(capacity);
-            let mut x = match index {
-                0 => bounds[index].start,
-                1 => bounds[index].start + (capacity - content_width) / 2.0,
-                _ => bounds[index].end - content_width,
-            };
-            let clipped = clipped_item_widths(
-                &group
-                    .iter()
-                    .map(|(_, item)| item_width(item, padding))
-                    .collect::<Vec<_>>(),
-                content_width,
-            );
-            for ((_, item), width) in group.iter().zip(clipped) {
-                let label = NSTextField::initWithFrame_(
-                    NSTextField::alloc(nil),
-                    NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, height)),
-                );
-                label.setEditable_(NO);
-                let text = NSString::alloc(nil).init_str(&format!("{}{}", item.icon, item.text));
-                label.setStringValue_(text);
-                // NSTextField's cell retains/copies its value; release our alloc/init claim.
-                let _: () = msg_send![text, release];
-                let _: () = msg_send![label, setBezeled: NO];
-                let _: () = msg_send![label, setBordered: NO];
-                let _: () = msg_send![label, setDrawsBackground: if item.background.is_some() { YES } else { NO }];
-                let _: () = msg_send![label, setTextColor: color(item.foreground.as_ref().unwrap_or(&bar.foreground))];
-                if let Some(background) = &item.background {
-                    let _: () = msg_send![label, setBackgroundColor: color(background)];
-                }
-                content.addSubview_(label);
-                // The content view now owns the label. Balance alloc/init so removing
-                // this subview on the next redraw can deallocate it.
-                let _: () = msg_send![label, release];
-                x += width;
-            }
-        }
+    }
+    if let Some(state) = update.state {
+        item.state = Some(state);
+    }
+    if let Some(menu) = update.menu {
+        item.menu = menu;
     }
 }
 
-/// Resolve the rendered item under a window-local horizontal click coordinate.
-fn hit_test_item(
+#[derive(Clone, Debug, PartialEq)]
+struct PlacedItem {
+    id: String,
+    x: f64,
+    width: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ItemMeasurement {
+    total_width: f64,
+    icon_width: f64,
+    icon_gap: f64,
+    text_width: f64,
+}
+
+struct ItemView {
+    container: id,
+    icon_label: id,
+    icon_image: id,
+    text_label: id,
+}
+
+enum IconContent {
+    None,
+    Glyph(String),
+    SfSymbol(String),
+    Image(String),
+}
+
+fn icon_content(item: &Item) -> IconContent {
+    match &item.icon {
+        Icon::Text(value) => {
+            if value.is_empty() {
+                IconContent::None
+            } else {
+                IconContent::Glyph(value.clone())
+            }
+        }
+        Icon::Structured(spec) => match spec.kind {
+            IconKind::Glyph => IconContent::Glyph(spec.value.clone()),
+            IconKind::SfSymbol => IconContent::SfSymbol(spec.value.clone()),
+            IconKind::Image => IconContent::Image(spec.value.clone()),
+        },
+    }
+}
+
+fn active_states<'a>(
+    qualified_id: &str,
+    item: &'a Item,
+    hovered: Option<&str>,
+    pressed: Option<&str>,
+) -> Vec<&'a str> {
+    let mut states = Vec::new();
+    if hovered == Some(qualified_id) {
+        states.push("hover");
+    }
+    if pressed == Some(qualified_id) {
+        states.push("pressed");
+    }
+    if let Some(state) = &item.state {
+        states.push(state.as_str());
+    }
+    states
+}
+
+unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (id, f64) {
+    let size = f64::from(spec.and_then(FontSpec::size).unwrap_or(default_size));
+    if let Some(name) = spec.and_then(FontSpec::name) {
+        let value = NSString::alloc(nil).init_str(name);
+        let font: id = msg_send![class!(NSFont), fontWithName: value size: size];
+        let _: () = msg_send![value, release];
+        if font != nil {
+            return (font, size);
+        }
+        let mut warned = MISSING_FONTS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if warned.insert(name.to_owned()) {
+            eprintln!("barman: font `{name}` not found; using the system fallback");
+        }
+    }
+    let bold = matches!(
+        spec,
+        Some(FontSpec::Detailed(details)) if details.weight.as_deref().is_some_and(|weight| weight.eq_ignore_ascii_case("bold"))
+    );
+    let font: id = if bold {
+        msg_send![class!(NSFont), boldSystemFontOfSize: size]
+    } else {
+        msg_send![class!(NSFont), systemFontOfSize: size]
+    };
+    (font, size)
+}
+
+unsafe fn measure_text(text: &str, font: id) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let value = NSString::alloc(nil).init_str(text);
+    let attributes: id = msg_send![class!(NSMutableDictionary), dictionary];
+    let _: () = msg_send![attributes, setObject: font forKey: NSFontAttributeName];
+    let size: NSSize = msg_send![value, sizeWithAttributes: attributes];
+    let _: () = msg_send![value, release];
+    size.width
+}
+
+unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> ItemMeasurement {
+    let (text_font, _) = make_font(resolved.font.as_ref(), 13);
+    let icon_spec = resolved.icon_font.as_ref().or(resolved.font.as_ref());
+    let (icon_font, default_icon_size) = make_font(icon_spec, 13);
+    let icon_size = f64::from(resolved.icon_size.unwrap_or(default_icon_size as u32));
+    let text_width = measure_text(&item.text, text_font);
+    let icon_width = match icon_content(item) {
+        IconContent::None => 0.0,
+        IconContent::Glyph(glyph) => measure_text(&glyph, icon_font),
+        IconContent::SfSymbol(_) | IconContent::Image(_) => icon_size,
+    };
+    let icon_gap = if icon_width > 0.0 && text_width > 0.0 {
+        2.0
+    } else {
+        0.0
+    };
+    let padding = f64::from(resolved.padding_x);
+    ItemMeasurement {
+        total_width: (padding * 2.0 + icon_width + icon_gap + text_width).max(1.0),
+        icon_width,
+        icon_gap,
+        text_width,
+    }
+}
+
+fn layout_placed(
     screen_width: f64,
     padding: f64,
-    items: &std::collections::BTreeMap<String, Item>,
     groups: &[Vec<String>; 3],
-    click_x: f64,
-) -> Option<String> {
-    let widths: [f64; 3] = std::array::from_fn(|index| {
+    items: &std::collections::BTreeMap<String, Item>,
+    measurements: &std::collections::BTreeMap<String, ItemMeasurement>,
+    spacing: f64,
+) -> Vec<PlacedItem> {
+    let groups_items: [Vec<(&String, ItemMeasurement)>; 3] = std::array::from_fn(|index| {
         groups[index]
             .iter()
-            .filter_map(|id| items.get(id))
-            .filter(|item| item.visible)
-            .map(|item| item_width(item, padding))
-            .sum()
-    });
-    let bounds = group_bounds(screen_width, padding, widths);
-    for index in 0..3 {
-        let group: Vec<_> = groups[index]
-            .iter()
             .filter_map(|id| {
-                items
-                    .get(id)
-                    .filter(|item| item.visible)
-                    .map(|item| (id, item))
+                items.get(id).filter(|item| item.visible).and_then(|_| {
+                    measurements
+                        .get(id)
+                        .copied()
+                        .map(|measurement| (id, measurement))
+                })
             })
-            .collect();
+            .collect()
+    });
+    let totals: [f64; 3] = std::array::from_fn(|index| {
+        let count = groups_items[index].len();
+        if count == 0 {
+            0.0
+        } else {
+            groups_items[index]
+                .iter()
+                .map(|(_, measurement)| measurement.total_width)
+                .sum::<f64>()
+                + spacing.max(0.0) * (count as f64 - 1.0)
+        }
+    });
+    let bounds = group_bounds(screen_width, padding, totals);
+    let mut placed = Vec::new();
+    for index in 0..3 {
         let capacity = (bounds[index].end - bounds[index].start).max(0.0);
-        let content_width = widths[index].min(capacity);
+        let content_width = totals[index].min(capacity);
         let mut x = match index {
             0 => bounds[index].start,
             1 => bounds[index].start + (capacity - content_width) / 2.0,
             _ => bounds[index].end - content_width,
         };
-        let clipped = clipped_item_widths(
-            &group
-                .iter()
-                .map(|(_, item)| item_width(item, padding))
-                .collect::<Vec<_>>(),
-            content_width,
-        );
-        for ((id, _), width) in group.iter().zip(clipped) {
-            if click_x >= x && click_x < x + width {
-                return Some((**id).clone());
+        let mut remaining = content_width;
+        let count = groups_items[index].len();
+        for (position, (id, measurement)) in groups_items[index].iter().enumerate() {
+            if remaining <= 0.0 {
+                break;
             }
+            let width = measurement.total_width.min(remaining);
+            placed.push(PlacedItem {
+                id: (*id).clone(),
+                x,
+                width,
+            });
+            remaining -= width;
             x += width;
+            if position + 1 < count && remaining > 0.0 {
+                let gap = spacing.max(0.0).min(remaining);
+                remaining -= gap;
+                x += gap;
+            }
         }
     }
-    None
+    placed
 }
 
-fn item_width(item: &Item, fallback_padding: f64) -> f64 {
-    let text = format!("{}{}", item.icon, item.text);
-    let padding = if item.padding == 0 {
-        fallback_padding
-    } else {
-        f64::from(item.padding)
+fn hit_test_placed(placed: &[PlacedItem], x: f64) -> Option<&PlacedItem> {
+    placed
+        .iter()
+        .find(|item| x >= item.x && x < item.x + item.width)
+}
+
+unsafe fn new_label(frame: NSRect) -> id {
+    let label = NSTextField::initWithFrame_(NSTextField::alloc(nil), frame);
+    label.setEditable_(NO);
+    let _: () = msg_send![label, setBezeled: NO];
+    let _: () = msg_send![label, setBordered: NO];
+    let _: () = msg_send![label, setDrawsBackground: NO];
+    let _: () = msg_send![label, setAlignment: 0usize];
+    label
+}
+
+unsafe fn create_item_view(content: id, height: f64) -> ItemView {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
+    let container: id = msg_send![class!(NSView), alloc];
+    let container: id = msg_send![container, initWithFrame: frame];
+    let _: () = msg_send![container, setWantsLayer: YES];
+    let icon_label = new_label(frame);
+    let icon_image: id = msg_send![class!(NSImageView), alloc];
+    let icon_image: id = msg_send![icon_image, initWithFrame: frame];
+    let text_label = new_label(frame);
+    content.addSubview_(container);
+    let _: () = msg_send![container, release];
+    for subview in [icon_label, icon_image, text_label] {
+        let _: () = msg_send![container, addSubview: subview];
+        let _: () = msg_send![subview, release];
+    }
+    ItemView {
+        container,
+        icon_label,
+        icon_image,
+        text_label,
+    }
+}
+
+unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
+    let value = NSString::alloc(nil).init_str(text);
+    let _: () = msg_send![label, setStringValue: value];
+    let _: () = msg_send![value, release];
+    let _: () = msg_send![label, setFont: font];
+    let _: () = msg_send![label, setTextColor: text_color];
+    let _: () = msg_send![label, setHidden: if text.is_empty() { YES } else { NO }];
+}
+
+unsafe fn update_item_view(
+    view: &ItemView,
+    placed: &PlacedItem,
+    item: &Item,
+    measurement: &ItemMeasurement,
+    resolved: &ResolvedStyle,
+    height: f64,
+) {
+    let frame = NSRect::new(
+        NSPoint::new(placed.x, 0.0),
+        NSSize::new(placed.width, height),
+    );
+    let _: () = msg_send![view.container, setFrame: frame];
+    let layer: id = msg_send![view.container, layer];
+    let background_color: id = match &resolved.background {
+        Some(background) => {
+            let ns_color = color(background);
+            msg_send![ns_color, CGColor]
+        }
+        None => {
+            let clear: id = msg_send![class!(NSColor), clearColor];
+            msg_send![clear, CGColor]
+        }
     };
-    (text.chars().count() as f64 * 8.5 + padding * 2.0).max(1.0)
+    let _: () = msg_send![layer, setBackgroundColor: background_color];
+    let _: () = msg_send![layer, setCornerRadius: f64::from(resolved.corner_radius)];
+    let _: () = msg_send![layer, setMasksToBounds: YES];
+    if let Some(border) = &resolved.border {
+        let border_color = color(&border.color);
+        let cg: id = msg_send![border_color, CGColor];
+        let _: () = msg_send![layer, setBorderColor: cg];
+        let _: () = msg_send![layer, setBorderWidth: f64::from(border.width)];
+    } else {
+        let _: () = msg_send![layer, setBorderWidth: 0.0_f64];
+    }
+
+    let inner_height = (height - 2.0 * f64::from(resolved.padding_y)).max(1.0);
+    let inner_y = f64::from(resolved.padding_y);
+    let mut x = placed.x + f64::from(resolved.padding_x);
+    let icon_frame = NSRect::new(
+        NSPoint::new(x, inner_y),
+        NSSize::new(measurement.icon_width, inner_height),
+    );
+    let _: () = msg_send![view.icon_label, setFrame: icon_frame];
+    let _: () = msg_send![view.icon_image, setFrame: icon_frame];
+    let (text_font, _) = make_font(resolved.font.as_ref(), 13);
+    let (icon_font, _) = make_font(resolved.icon_font.as_ref().or(resolved.font.as_ref()), 13);
+    let text_color = color(&resolved.foreground);
+    let icon_color = color(resolved.icon_color.as_ref().unwrap_or(&resolved.foreground));
+    match icon_content(item) {
+        IconContent::None => {
+            let _: () = msg_send![view.icon_label, setHidden: YES];
+            let _: () = msg_send![view.icon_image, setHidden: YES];
+        }
+        IconContent::Glyph(glyph) => {
+            let _: () = msg_send![view.icon_image, setHidden: YES];
+            set_label(view.icon_label, &glyph, icon_font, icon_color);
+        }
+        IconContent::SfSymbol(symbol) => {
+            let name = NSString::alloc(nil).init_str(&symbol);
+            let image: id = msg_send![
+                class!(NSImage),
+                imageWithSystemSymbolName: name
+                accessibilityDescription: nil
+            ];
+            let _: () = msg_send![name, release];
+            if image != nil {
+                let _: () = msg_send![view.icon_label, setHidden: YES];
+                let _: () = msg_send![view.icon_image, setImage: image];
+                let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
+                let _: () = msg_send![view.icon_image, setHidden: NO];
+            } else {
+                let _: () = msg_send![view.icon_image, setHidden: YES];
+                set_label(view.icon_label, &symbol, icon_font, icon_color);
+            }
+        }
+        IconContent::Image(path) => {
+            let value = NSString::alloc(nil).init_str(&path);
+            let image: id = msg_send![class!(NSImage), alloc];
+            let image: id = msg_send![image, initWithContentsOfFile: value];
+            let _: () = msg_send![value, release];
+            if image != nil {
+                let _: () = msg_send![view.icon_label, setHidden: YES];
+                let _: () = msg_send![view.icon_image, setImage: image];
+                let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
+                let _: () = msg_send![view.icon_image, setHidden: NO];
+                let _: () = msg_send![image, release];
+            } else {
+                let _: () = msg_send![view.icon_image, setHidden: YES];
+                let _: () = msg_send![view.icon_label, setHidden: YES];
+            }
+        }
+    }
+    x += measurement.icon_width + measurement.icon_gap;
+    let text_frame = NSRect::new(
+        NSPoint::new(x, inner_y),
+        NSSize::new(measurement.text_width, inner_height),
+    );
+    let _: () = msg_send![view.text_label, setFrame: text_frame];
+    set_label(view.text_label, &item.text, text_font, text_color);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_items(
+    content: id,
+    screen_width: f64,
+    height: f64,
+    bar: &BarConfig,
+    theme: &Theme,
+    style_overrides: &std::collections::BTreeMap<String, ItemStyleOverride>,
+    items: &std::collections::BTreeMap<String, Item>,
+    groups: &[Vec<String>; 3],
+    views: &mut std::collections::BTreeMap<String, ItemView>,
+    hovered: Option<&str>,
+    pressed: Option<&str>,
+) -> Result<Vec<PlacedItem>, String> {
+    let mut measurements = std::collections::BTreeMap::new();
+    for id in groups.iter().flatten() {
+        if let Some(item) = items.get(id).filter(|item| item.visible) {
+            let states = active_states(id, item, hovered, pressed);
+            let resolved =
+                barman_core::resolve_style_with(bar, theme, style_overrides, id, item, &states)
+                    .map_err(|error| error.to_string())?;
+            measurements.insert(id.clone(), measure_item(item, &resolved));
+        }
+    }
+    let spacing = f64::from(theme.item_spacing.unwrap_or(0));
+    let placed = layout_placed(
+        screen_width,
+        f64::from(bar.padding),
+        groups,
+        items,
+        &measurements,
+        spacing,
+    );
+    let placed_ids: std::collections::HashSet<_> =
+        placed.iter().map(|item| item.id.clone()).collect();
+    let stale: Vec<_> = views
+        .keys()
+        .filter(|id| !placed_ids.contains(*id))
+        .cloned()
+        .collect();
+    for id in stale {
+        if let Some(view) = views.remove(&id) {
+            let _: () = msg_send![view.container, removeFromSuperview];
+        }
+    }
+    for placed_item in &placed {
+        let item = items
+            .get(&placed_item.id)
+            .ok_or_else(|| format!("placed item `{}` is missing", placed_item.id))?;
+        let states = active_states(&placed_item.id, item, hovered, pressed);
+        let resolved = barman_core::resolve_style_with(
+            bar,
+            theme,
+            style_overrides,
+            &placed_item.id,
+            item,
+            &states,
+        )
+        .map_err(|error| error.to_string())?;
+        let measurement = measurements
+            .get(&placed_item.id)
+            .copied()
+            .ok_or_else(|| format!("missing measurement for `{}`", placed_item.id))?;
+        let view = views
+            .entry(placed_item.id.clone())
+            .or_insert_with(|| create_item_view(content, height));
+        update_item_view(view, placed_item, item, &measurement, &resolved, height);
+    }
+    Ok(placed)
+}
+
+fn split_owner<'a, 'b>(
+    qualified: &'b str,
+    plugins: &'a [barman_plugin::PluginHandle],
+) -> Option<(&'a str, &'b str)> {
+    let mut best: Option<(&str, &str)> = None;
+    for plugin in plugins {
+        let prefix = format!("{}.", plugin.manifest.id);
+        if let Some(local) = qualified.strip_prefix(&prefix) {
+            let longer = match best {
+                None => true,
+                Some((id, _)) => plugin.manifest.id.len() > id.len(),
+            };
+            if longer {
+                best = Some((plugin.manifest.id.as_str(), local));
+            }
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_item_event(
+    plugins: &[barman_plugin::PluginHandle],
+    qualified: &str,
+    kind: &str,
+    button: Option<u32>,
+    modifiers: Vec<String>,
+    action: Option<String>,
+) {
+    let Some((plugin_id, local)) = split_owner(qualified, plugins) else {
+        return;
+    };
+    if let Some(plugin) = plugins
+        .iter()
+        .find(|plugin| plugin.manifest.id == plugin_id)
+    {
+        let event = barman_core::PluginEvent {
+            kind: kind.into(),
+            item: Some(local.into()),
+            button,
+            modifiers,
+            action,
+        };
+        let _ = plugin.try_event(event);
+    }
+}
+
+fn event_modifiers(event: id) -> Vec<String> {
+    unsafe {
+        let flags: u64 = msg_send![event, modifierFlags];
+        let mut modifiers = Vec::new();
+        if flags & (1 << 17) != 0 {
+            modifiers.push("shift".into());
+        }
+        if flags & (1 << 18) != 0 {
+            modifiers.push("ctrl".into());
+        }
+        if flags & (1 << 19) != 0 {
+            modifiers.push("option".into());
+        }
+        if flags & (1 << 20) != 0 {
+            modifiers.push("command".into());
+        }
+        modifiers
+    }
+}
+
+static MENU_SELECTION: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MISSING_FONTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+static MENU_TARGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+extern "C" fn menu_action(_this: &Object, _cmd: Sel, sender: id) {
+    unsafe {
+        let tag: isize = msg_send![sender, tag];
+        if tag >= 0 {
+            MENU_SELECTION.store(tag as usize, Ordering::SeqCst);
+        }
+    }
+}
+
+fn menu_target_instance() -> id {
+    let pointer = *MENU_TARGET.get_or_init(|| unsafe {
+        let class: &Class = match ClassDecl::new("BarmanMenuTarget", class!(NSObject)) {
+            Some(mut declaration) => {
+                declaration.add_method(
+                    sel!(menuAction:),
+                    menu_action as extern "C" fn(&Object, Sel, id),
+                );
+                declaration.register()
+            }
+            None => class!(BarmanMenuTarget),
+        };
+        let instance: id = msg_send![class, new];
+        instance as usize
+    });
+    pointer as id
+}
+
+unsafe fn show_context_menu(view: id, point: NSPoint, entries: &[MenuItemSpec]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let menu: id = msg_send![class!(NSMenu), alloc];
+    let menu: id = msg_send![menu, init];
+    let _: () = msg_send![menu, setAutoenablesItems: NO];
+    let target = menu_target_instance();
+    let empty = NSString::alloc(nil).init_str("");
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.separator {
+            let separator: id = msg_send![class!(NSMenuItem), separatorItem];
+            let _: () = msg_send![menu, addItem: separator];
+            continue;
+        }
+        let title = NSString::alloc(nil).init_str(entry.title.as_deref().unwrap_or(""));
+        let item: id = msg_send![class!(NSMenuItem), alloc];
+        let item: id = msg_send![
+            item,
+            initWithTitle: title
+            action: sel!(menuAction:)
+            keyEquivalent: empty
+        ];
+        let _: () = msg_send![item, setTarget: target];
+        let _: () = msg_send![item, setTag: index as isize];
+        let _: () = msg_send![item, setEnabled: if entry.disabled { NO } else { YES }];
+        let _: () = msg_send![item, setState: if entry.checked { 1isize } else { 0isize }];
+        let _: () = msg_send![menu, addItem: item];
+        let _: () = msg_send![item, release];
+        let _: () = msg_send![title, release];
+    }
+    let _: () = msg_send![empty, release];
+    MENU_SELECTION.store(usize::MAX, Ordering::SeqCst);
+    let _: bool = msg_send![
+        menu,
+        popUpMenuPositioningItem: nil
+        atLocation: point
+        inView: view
+    ];
+    let _: () = msg_send![menu, release];
+    let selection = MENU_SELECTION.load(Ordering::SeqCst);
+    if selection < entries.len() {
+        entries[selection].id.clone()
+    } else {
+        None
+    }
 }
 
 fn color_alpha(value: &str) -> u8 {
@@ -805,20 +1432,6 @@ fn color(value: &str) -> id {
             f64::from(alpha) / 255.0,
         )
     }
-}
-
-fn clipped_item_widths(widths: &[f64], capacity: f64) -> Vec<f64> {
-    let mut remaining = capacity.max(0.0);
-    let mut clipped = Vec::new();
-    for width in widths.iter().copied().map(|width| width.max(0.0)) {
-        if remaining <= 0.0 {
-            break;
-        }
-        let visible = width.min(remaining);
-        clipped.push(visible);
-        remaining -= visible;
-    }
-    clipped
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -902,16 +1515,29 @@ mod tests {
                 padding: 0,
                 foreground: None,
                 background: None,
+                ..Default::default()
             },
         );
         let groups = [vec!["pulse.count".into()], Vec::new(), Vec::new()];
+        let mut measurements = std::collections::BTreeMap::new();
+        measurements.insert(
+            "pulse.count".into(),
+            ItemMeasurement {
+                total_width: 100.0,
+                icon_width: 10.0,
+                icon_gap: 0.0,
+                text_width: 80.0,
+            },
+        );
+        let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
         assert_eq!(
-            hit_test_item(1000.0, 8.0, &items, &groups, 20.0).as_deref(),
+            hit_test_placed(&placed, 20.0).map(|item| item.id.as_str()),
             Some("pulse.count")
         );
-        assert_eq!(hit_test_item(1000.0, 8.0, &items, &groups, 900.0), None);
+        assert_eq!(hit_test_placed(&placed, 900.0), None);
         items.get_mut("pulse.count").unwrap().visible = false;
-        assert_eq!(hit_test_item(1000.0, 8.0, &items, &groups, 20.0), None);
+        let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
+        assert_eq!(hit_test_placed(&placed, 20.0), None);
     }
 
     #[test]
@@ -990,8 +1616,11 @@ mod tests {
         fn session(publication: crate::packages::Prepared) -> Session {
             Session {
                 bar: BarConfig::default(),
+                theme: barman_core::Theme::default(),
+                style: std::collections::BTreeMap::new(),
                 groups: std::array::from_fn(|_| Vec::new()),
                 plugins: Vec::new(),
+                font_files: Vec::new(),
                 publication: Some(publication),
             }
         }
@@ -1044,6 +1673,7 @@ mod tests {
             padding: 2,
             foreground: None,
             background: None,
+            ..Default::default()
         };
         apply_update(
             &mut item,
@@ -1056,10 +1686,11 @@ mod tests {
                 padding: None,
                 foreground: None,
                 background: None,
+                ..Default::default()
             },
         );
         assert_eq!(item.text, "now");
-        assert_eq!(item.icon, "◷");
+        assert_eq!(item.icon.to_string(), "◷");
         assert!(!item.visible);
         assert_eq!(item.position, barman_core::Position::Left);
     }
@@ -1111,15 +1742,6 @@ mod tests {
     }
 
     #[test]
-    fn overflow_clips_the_last_item_and_omits_later_items() {
-        assert_eq!(
-            clipped_item_widths(&[100.0, 400.0, 80.0], 250.0),
-            [100.0, 150.0]
-        );
-        assert!(clipped_item_widths(&[20.0], 0.0).is_empty());
-    }
-
-    #[test]
     fn overlap_uses_only_nonempty_groups_for_overflow_bands() {
         let bounds = group_bounds(1000.0, 10.0, [400.0, 400.0, 0.0]);
         assert_eq!(
@@ -1143,5 +1765,100 @@ mod tests {
                 end: 990.0
             }
         );
+    }
+    #[test]
+    fn layout_placed_applies_spacing_clipping_and_hit_testing() {
+        let mut items = std::collections::BTreeMap::new();
+        for id in ["a", "b"] {
+            items.insert(
+                format!("p.{id}"),
+                Item {
+                    id: id.into(),
+                    text: "x".into(),
+                    icon: "●".into(),
+                    visible: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut measurements = std::collections::BTreeMap::new();
+        for id in ["p.a", "p.b"] {
+            measurements.insert(
+                id.into(),
+                ItemMeasurement {
+                    total_width: 50.0,
+                    icon_width: 10.0,
+                    icon_gap: 2.0,
+                    text_width: 28.0,
+                },
+            );
+        }
+        let groups = [vec!["p.a".into(), "p.b".into()], Vec::new(), Vec::new()];
+        let placed = layout_placed(200.0, 10.0, &groups, &items, &measurements, 6.0);
+        assert_eq!(placed.len(), 2);
+        assert_eq!(placed[0].x, 10.0);
+        assert_eq!(placed[1].x, 66.0);
+        assert_eq!(
+            hit_test_placed(&placed, 70.0).map(|item| item.id.as_str()),
+            Some("p.b")
+        );
+        let clipped = layout_placed(80.0, 10.0, &groups, &items, &measurements, 6.0);
+        assert_eq!(clipped.len(), 2);
+        assert!(clipped[1].width < 50.0);
+    }
+
+    #[test]
+    fn active_states_include_host_hover_pressed_and_plugin_state() {
+        let item = Item {
+            id: "time".into(),
+            state: Some("warning".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            active_states("clock.time", &item, Some("clock.time"), Some("clock.time")),
+            ["hover", "pressed", "warning"]
+        );
+        assert_eq!(active_states("clock.time", &item, None, None), ["warning"]);
+    }
+
+    #[test]
+    fn dispatch_routes_item_handlers_with_dotted_plugin_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "barman-dispatch-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("plugin.toml"),
+            "id='clock.extra'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("init.lua"),
+            "return {items={{id='widget',text='x'}}, handlers={widget={click=function(e) return {{id='widget',text='clicked '..tostring(e.button)..' '..e.type}} end}}}",
+        )
+        .unwrap();
+        let mut handles = barman_plugin::load_parallel(vec![(root.clone(), None)], 1);
+        let handle = handles.pop().unwrap().unwrap();
+        dispatch_item_event(
+            std::slice::from_ref(&handle),
+            "clock.extra.widget",
+            "click",
+            Some(1),
+            Vec::new(),
+            None,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let updates = loop {
+            if let Some(result) = handle.take_event_result() {
+                break result.unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(updates[0].text.as_deref(), Some("clicked 1 click"));
+        drop(handle);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

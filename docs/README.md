@@ -1,5 +1,7 @@
 # Barman docs
 
+**Project stage: pre-alpha.** Plugin APIs, configuration schema, and CLI commands may change incompatibly without version bumps or compatibility layers. Update plugins, examples, and tests together with host changes.
+
 ## Current milestone
 
 **Implemented:** a Rust workspace; one global TOML config with always-explicit ordered layout; local Lua packages and pinned GitHub package declarations with automatic installation on reload; bounded parallel package startup; `barman config` commands for path/show/check/view (TOML, JSON, YAML) and layout show/move/select; `barman plugin` install/remove/update; and a live AppKit bar; timer/click updates; per-user single-instance host locking; local versioned IPC; strict staged reload; and a `barman server` CLI for direct start and LaunchAgent install/start/status/plugins/reload/restart/stop. Runtime/socket ownership and permissions are checked, and plugin/config diagnostics are sent to stderr (launchd redirects them to `~/Library/Logs/Barman/barman.log`).

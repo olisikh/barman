@@ -1,13 +1,13 @@
 # Widget styling and interaction
 
-Barman items currently carry only a few flat presentation fields and receive string-only events. Appearance should be owned by the end user, while plugins supply content, behavior, and sensible defaults. This ADR records the planned direction for user themes, typed item styling, custom fonts and icon glyphs, and richer interaction; implementation is milestone 6 in the [roadmap](../roadmap.md).
+Barman items currently carry only a few flat presentation fields and receive string-only events. Appearance should be owned by the end user, while plugins supply content, behavior, and sensible defaults. This ADR records the planned direction for user themes, typed item styling, custom fonts and icon glyphs, and richer interaction; implementation is milestone 6 in the [roadmap](../roadmap.md). Barman is pre-alpha, so this contract replaces the current API in place without an API-version bump or compatibility adapter.
 
 ## Decision
 
 - **Appearance is user-owned.** Plugins declare item content, behavior, and default styles. Users control final appearance through a host theme and per-item or per-state overrides. Every visual style field is overridable in configuration; plugins do not need to invent their own color, font, padding, or icon-font option sets.
 - **Style is typed declarative data.** Items carry validated, serializable style properties. `barman-core` owns the model, parsing, cascade, and validation; Lua never creates AppKit objects. The macOS CLI/renderer translates resolved styles into public AppKit primitives.
 - **The item is a contract.** A plugin declares stable item IDs, content, style defaults, named states, an optional declarative menu, and handlers for the events it wants. Qualified item IDs (`<plugin-id>.<item-id>`) are user-facing keys for layout and style overrides, so renaming an item is a breaking change.
-- **Interaction is asynchronous and versioned.** Rich events are structured objects and handlers live on plugin workers. The host owns hover/pressed visuals and AppKit dispatch; plugin calls never block the AppKit thread. A new API version adds the richer contract while preserving a v1 adapter.
+- **Interaction is asynchronous and structured.** Rich events are structured objects and handlers live on plugin workers. The host owns hover/pressed visuals and AppKit dispatch; plugin calls never block the AppKit thread. The richer contract replaces the current string-event contract in place; no API-version bump or compatibility adapter is planned.
 - **Use public AppKit only.** Rendering uses stable item views, measured attributed text, layer properties, tracking areas, and `NSMenu`. No SketchyBar code or private SkyLight/SLS APIs are copied or used.
 
 ## Style and theme model
@@ -66,7 +66,7 @@ The user theme is the place for uniform visual choices, including item spacing b
 
 ## Events, handlers, and menus
 
-Proposed v2 handler shape:
+Proposed handler shape:
 
 ```lua
 handlers = {
@@ -95,7 +95,7 @@ Proposed event envelopes:
 - Hover and pressed visuals are host-managed state styles when no Lua handler is registered. Dispatch hover events only for plugins that subscribe.
 - Ticks are coalescible and droppable under load. Click, right-click, and menu-action events use a small bounded priority path so a pending tick cannot discard a user action.
 - Menus start as declarative snapshots on the item. The host builds `NSMenu` on the AppKit thread and sends `menu_action` to the plugin worker. Dynamic menu generation is deferred; if needed, it is an asynchronous request rather than a synchronous AppKit-to-Lua call.
-- The rich event/handler contract is introduced as plugin API v2. A v1 adapter preserves the current string events for existing packages; style fields can be additive where compatible.
+- The rich event/handler contract replaces the current string-event contract in place. Barman is pre-alpha and does not add an API-version bump or compatibility adapter; existing plugins/examples are updated directly.
 
 ## AppKit translation
 
@@ -117,6 +117,6 @@ The current renderer creates an `NSTextField` per item on every redraw and estim
 
 ## Consequences and open details
 
-This is a renderer and plugin-API expansion, not a cosmetic field addition. It requires a stable view lifecycle, measured layout, font resource management, a v2 API adapter, and visual/integration testing.
+This is a renderer and plugin-API expansion, not a cosmetic field addition. It requires a stable view lifecycle, measured layout, font resource management, in-place plugin API updates (no version bump or compatibility adapter), and visual/integration testing.
 
 Details intentionally left to the milestone work units: exact style schema names and units, user theme file location, state-composition order, dynamic menu requests, package-font policy, and the AppKit binding migration decision. Update this ADR when those choices are fixed; implementation progress and concrete work units live in [roadmap milestone 6](../roadmap.md).

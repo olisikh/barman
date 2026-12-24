@@ -39,6 +39,7 @@ in
     environment.systemPackages = [ cfg.package ];
 
     launchd.user.agents.barman = {
+      path = [ config.environment.systemPath ];
       serviceConfig = {
         Label = "com.barman.agent";
         ProgramArguments = [

@@ -180,6 +180,9 @@ extern "C" {
     fn CTFontManagerRegisterFontsForURL(url: id, scope: u32, error: *mut id) -> bool;
 }
 
+/// # Safety
+/// Must run on the main thread inside a live Foundation autorelease pool; `paths` must be
+/// valid filesystem paths and the caller must not retain returned CoreText state.
 unsafe fn register_font_files(
     paths: &[PathBuf],
     registered: &mut std::collections::HashSet<PathBuf>,
@@ -697,6 +700,9 @@ pub fn run_host(
 }
 
 #[allow(clippy::too_many_arguments)] // Applies all existing AppKit loop state at one commit point.
+/// # Safety
+/// Must run on the main thread inside a live AppKit autorelease pool with a valid bar
+/// content view and plugin handles that outlive this call.
 unsafe fn apply_session(
     candidate: Session,
     bar: &mut BarConfig,
@@ -942,6 +948,9 @@ fn active_states<'a>(
     states
 }
 
+/// # Safety
+/// Uses AppKit font APIs and must run on the main thread inside a live autorelease pool.
+/// The returned font object is only valid while that pool remains alive.
 unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (id, f64) {
     let size = f64::from(spec.and_then(FontSpec::size).unwrap_or(default_size));
     if let Some(name) = spec.and_then(FontSpec::name) {
@@ -971,6 +980,9 @@ unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (id, f64) {
     (font, size)
 }
 
+/// # Safety
+/// `font` must be a valid live NSFont object, and this must run on the main thread inside
+/// a live autorelease pool.
 unsafe fn measure_text(text: &str, font: id) -> (f64, f64) {
     if text.is_empty() {
         return (0.0, 0.0);
@@ -983,6 +995,9 @@ unsafe fn measure_text(text: &str, font: id) -> (f64, f64) {
     (size.width, size.height)
 }
 
+/// # Safety
+/// Uses AppKit font measurement and must run on the main thread inside a live autorelease
+/// pool.
 unsafe fn measure_row(icon: &Icon, text: &str, style: &ResolvedRowStyle) -> RowMeasurement {
     let (text_font, _) = make_font(style.font.as_ref(), 13);
     let icon_spec = style.icon_font.as_ref().or(style.font.as_ref());
@@ -1020,6 +1035,9 @@ unsafe fn measure_row(icon: &Icon, text: &str, style: &ResolvedRowStyle) -> RowM
     }
 }
 
+/// # Safety
+/// Uses AppKit font/icon measurement and must run on the main thread inside a live
+/// autorelease pool.
 unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> Result<ItemMeasurement, String> {
     let rows = content_rows(item);
     let mut measurements = Vec::with_capacity(rows.len());
@@ -1112,6 +1130,9 @@ fn hit_test_placed(placed: &[PlacedItem], x: f64) -> Option<&PlacedItem> {
         .find(|item| x >= item.x && x < item.x + item.width)
 }
 
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool; the returned raw view id
+/// is autoreleased and must be attached or released by the caller before the pool drains.
 unsafe fn new_label(frame: NSRect) -> id {
     let label = NSTextField::initWithFrame_(NSTextField::alloc(nil), frame);
     label.setEditable_(NO);
@@ -1125,6 +1146,9 @@ unsafe fn new_label(frame: NSRect) -> id {
     label
 }
 
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool; `content` must be a valid
+/// live NSView that remains alive while the returned item container is attached.
 unsafe fn create_item_view(content: id, height: f64) -> ItemView {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
     let container: id = msg_send![class!(NSView), alloc];
@@ -1138,6 +1162,9 @@ unsafe fn create_item_view(content: id, height: f64) -> ItemView {
     }
 }
 
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool; `parent` must be a valid
+/// live NSView that remains alive while the returned row view is attached.
 unsafe fn create_row_view(parent: id, height: f64) -> RowView {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
     let container: id = msg_send![class!(NSView), alloc];
@@ -1163,6 +1190,9 @@ unsafe fn create_row_view(parent: id, height: f64) -> RowView {
     }
 }
 
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool; `label`, `font`, and
+/// `text_color` must be valid live Objective-C objects.
 unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
     let value = NSString::alloc(nil).init_str(text);
     let attributes: id = msg_send![class!(NSMutableDictionary), dictionary];
@@ -1182,6 +1212,9 @@ unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
     let _: () = msg_send![label, setHidden: if text.is_empty() { YES } else { NO }];
 }
 
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool with valid live row views
+/// and finite frame geometry.
 unsafe fn update_row_view(
     view: &RowView,
     frame: NSRect,
@@ -1264,6 +1297,9 @@ unsafe fn update_row_view(
     set_label(view.text_label, text, text_font, text_color);
 }
 
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool with valid live item views,
+/// finite frame geometry, and row views owned by the container.
 unsafe fn update_item_view(
     view: &mut ItemView,
     placed: &PlacedItem,
@@ -1362,6 +1398,9 @@ unsafe fn update_item_view(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool; `content` must be a valid
+/// live NSView and every id in `views` must refer to a view owned by it.
 unsafe fn render_items(
     content: id,
     screen_width: f64,
@@ -1531,6 +1570,9 @@ fn menu_target_instance() -> id {
     pointer as id
 }
 
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool with a valid live NSView
+/// and valid menu entries; AppKit owns menu item targets during tracking.
 unsafe fn show_context_menu(view: id, point: NSPoint, entries: &[MenuItemSpec]) -> Option<String> {
     if entries.is_empty() {
         return None;
@@ -2051,7 +2093,11 @@ mod tests {
             "return {items={{id='widget',text='x'}}, handlers={widget={click=function(e) return {{id='widget',text='clicked '..tostring(e.button)..' '..e.type}} end}}}",
         )
         .unwrap();
-        let mut handles = barman_plugin::load_parallel(vec![(root.clone(), None)], 1);
+        let mut handles = barman_plugin::load_parallel_with_cache_root(
+            vec![(root.clone(), None)],
+            1,
+            &root.join(".test-cache"),
+        );
         let handle = handles.pop().unwrap().unwrap();
         dispatch_item_event(
             std::slice::from_ref(&handle),

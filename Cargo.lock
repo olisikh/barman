@@ -38,6 +38,7 @@ name = "barman-plugin"
 version = "0.1.0"
 dependencies = [
  "barman-core",
+ "libc",
  "mlua",
  "serde",
  "thiserror",

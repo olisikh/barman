@@ -276,7 +276,12 @@ mod tests {
             changeset.suggested_layout.as_ref().unwrap().left,
             ["spaceman.workspaces"]
         );
-        let plugin = crate::load(&fixture.0, Some(&changeset.settings)).unwrap();
+        let plugin = crate::load_with_cache_root(
+            &fixture.0,
+            Some(&changeset.settings),
+            &fixture.0.join("cache"),
+        )
+        .unwrap();
         changeset.validate_layout(&plugin.items).unwrap();
         assert!(fixture.0.join(SUGGESTIONS_FILE).exists());
         assert_eq!(

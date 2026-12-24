@@ -104,6 +104,12 @@ background = "#ffffff33"
 
 Theme `item_spacing` is the gap between adjacent items; item `padding` is inner spacing. Hover and pressed states are applied by the host without calling Lua; plugins may set a semantic `state = "warning"` (or update `state`) and users can override that state's style. Icon and text are rendered as separate runs with independent fonts/colors; system/user fonts and fonts bundled in package directories are resolved, with a warning and deterministic system fallback when a font is missing. Layout and hit-testing use measured AppKit text/icon widths.
 
+## Plugin resources and cache
+
+Trusted plugins receive `package_dir` and `cache_dir` in `init(settings, context)`; see [plugin API](plugin-api.md#assets-cache-downloads-and-audio). `package_dir` is the local package or pinned read-only Git checkout. The host creates a private mode-0700 per-plugin cache directory before running `init`, under `$XDG_CACHE_HOME/barman/<plugin-id>` when `XDG_CACHE_HOME` is absolute, otherwise `~/.cache/barman/<plugin-id>`. Unsafe package IDs, symlink or non-directory cache paths, and foreign-owned paths are rejected with diagnostics. Cache directories persist across reload, update, and plugin removal; Barman does not clean them automatically.
+
+Plugins can bundle read-only assets in their package and write or download files into `cache_dir`, reusing cached files offline. Barman does not provide download or audio playback APIs, retries, or a sandbox; trusted plugins may spawn nonblocking commands such as `afplay`. Do not write into Git package checkouts.
+
 ## Git packages
 
 Add a GitHub repository alongside any existing local packages:

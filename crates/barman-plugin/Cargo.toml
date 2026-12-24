@@ -10,3 +10,4 @@ mlua.workspace = true
 toml.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+libc = "0.2"

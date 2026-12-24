@@ -41,6 +41,7 @@ struct PackageReport {
 struct Inspection {
     report: Report,
     runtimes: Vec<PluginHandle>,
+    font_files: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "macos")]
@@ -48,11 +49,15 @@ fn make_session(
     config: Config,
     groups: [Vec<(String, Item)>; 3],
     plugins: Vec<PluginHandle>,
+    font_files: Vec<PathBuf>,
 ) -> bar::Session {
     bar::Session {
         bar: config.bar,
+        theme: config.theme,
+        style: config.style,
         groups,
         plugins,
+        font_files,
         publication: None,
     }
 }
@@ -86,7 +91,11 @@ fn load_resolved_config(
 #[cfg(target_os = "macos")]
 fn load_candidate(path: &Path) -> Result<bar::Session, String> {
     let (config, prepared) = load_resolved_config(path, packages::Mode::Install)?;
-    let Inspection { report, runtimes } = inspect_config_with_paths(
+    let Inspection {
+        report,
+        runtimes,
+        font_files,
+    } = inspect_config_with_paths(
         &config,
         path,
         prepared
@@ -101,7 +110,7 @@ fn load_candidate(path: &Path) -> Result<bar::Session, String> {
         return Err(errors.join("; "));
     }
     let groups = render_groups(&config, &report);
-    let mut session = make_session(config, groups, runtimes);
+    let mut session = make_session(config, groups, runtimes, font_files);
     session.publication = prepared;
     Ok(session)
 }
@@ -119,7 +128,12 @@ fn load_host_candidate(
     }
     let candidate = management::prepare(path, &request.operation)?;
     let groups = render_groups(&candidate.config, &candidate.inspection.report);
-    let mut session = make_session(candidate.config, groups, candidate.inspection.runtimes);
+    let mut session = make_session(
+        candidate.config,
+        groups,
+        candidate.inspection.runtimes,
+        candidate.inspection.font_files,
+    );
     session.publication = Some(candidate.publication);
     Ok(session)
 }
@@ -386,7 +400,11 @@ pub(crate) fn run_host(args: &[String]) -> Result<(), String> {
         // Claim the per-user host slot before evaluating any Lua package code.
         let runtime = daemon::HostRuntime::acquire()?;
         let (config, mut prepared) = load_resolved_config(&path, packages::Mode::Install)?;
-        let Inspection { report, runtimes } = inspect_config_with_paths(
+        let Inspection {
+            report,
+            runtimes,
+            font_files,
+        } = inspect_config_with_paths(
             &config,
             &path,
             prepared
@@ -404,7 +422,7 @@ pub(crate) fn run_host(args: &[String]) -> Result<(), String> {
             eprintln!("barman: {error}");
         }
         let groups = render_groups(&config, &report);
-        let session = make_session(config, groups, runtimes);
+        let session = make_session(config, groups, runtimes, font_files);
         bar::run_host(session, runtime, path, Arc::new(load_host_candidate))
     }
     #[cfg(not(target_os = "macos"))]
@@ -582,6 +600,40 @@ fn inspect_config_with_paths(
     }
 
     let package_failed = slots.iter().any(|slot| slot.error.is_some());
+    for (plugin, item) in &all_items {
+        let qualified = item.qualified_id(plugin);
+        if let Err(error) = barman_core::resolve_style(config, &qualified, item, &[]) {
+            configuration_errors.push(format!("item `{qualified}`: {error}"));
+        }
+        for state in item.states.keys() {
+            if let Err(error) =
+                barman_core::resolve_style(config, &qualified, item, &[state.as_str()])
+            {
+                configuration_errors.push(format!("item `{qualified}` state `{state}`: {error}"));
+            }
+        }
+    }
+    for (key, overrides) in &config.style {
+        if !package_failed
+            && manifests_available
+            && !all_items
+                .iter()
+                .any(|(plugin, item)| item.qualified_id(plugin) == *key)
+        {
+            configuration_errors.push(format!(
+                "style override `{key}` does not match a configured item"
+            ));
+        }
+        if let Err(error) = barman_core::validate_style(&overrides.style) {
+            configuration_errors.push(format!("style `{key}`: {error}"));
+        }
+        for (state, style) in &overrides.states {
+            if let Err(error) = barman_core::validate_style(style) {
+                configuration_errors.push(format!("style `{key}` state `{state}`: {error}"));
+            }
+        }
+    }
+
     let failed_ids: HashSet<_> = slots
         .iter()
         .filter(|slot| slot.error.is_some())
@@ -597,6 +649,14 @@ fn inspect_config_with_paths(
         unknown_manifest_failure,
         package_failed,
     );
+    let mut font_files = Vec::new();
+    for slot in &slots {
+        if let Some(local_path) = &slot.local_path {
+            collect_font_files(local_path, &mut font_files);
+        }
+    }
+    font_files.sort();
+    font_files.dedup();
     Inspection {
         report: Report {
             packages: slots
@@ -613,6 +673,37 @@ fn inspect_config_with_paths(
             configuration_errors,
         },
         runtimes,
+        font_files,
+    }
+}
+
+fn collect_font_files(directory: &Path, output: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_font_files(&path, output);
+        } else if metadata.is_file()
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    matches!(
+                        extension.to_ascii_lowercase().as_str(),
+                        "ttf" | "otf" | "ttc"
+                    )
+                })
+        {
+            output.push(path);
+        }
     }
 }
 
@@ -698,11 +789,12 @@ mod tests {
             id: id.into(),
             position,
             text: id.into(),
-            icon: String::new(),
+            icon: barman_core::Icon::default(),
             visible: true,
             padding: 0,
             foreground: None,
             background: None,
+            ..Default::default()
         }
     }
 

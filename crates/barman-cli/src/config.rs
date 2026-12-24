@@ -73,7 +73,9 @@ fn config_show(args: &[String]) -> Result<String, String> {
 fn config_check(args: &[String]) -> Result<String, String> {
     let path = config_argument(args)?;
     let (config, prepared) = crate::load_resolved_config(&path, packages::Mode::ReadOnly)?;
-    let crate::Inspection { report, runtimes } = crate::inspect_config_with_paths(
+    let crate::Inspection {
+        report, runtimes, ..
+    } = crate::inspect_config_with_paths(
         &config,
         &path,
         prepared
@@ -134,7 +136,9 @@ fn config_view(args: &[String]) -> Result<String, String> {
         None => crate::default_config()?,
     };
     let (config, prepared) = crate::load_resolved_config(&path, packages::Mode::ReadOnly)?;
-    let crate::Inspection { report, runtimes } = crate::inspect_config_with_paths(
+    let crate::Inspection {
+        report, runtimes, ..
+    } = crate::inspect_config_with_paths(
         &config,
         &path,
         prepared

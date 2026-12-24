@@ -1,4 +1,4 @@
-#![allow(deprecated, unexpected_cfgs)] // cocoa 0.27 remains usable; its replacement is a larger API migration.
+#![allow(deprecated, unexpected_cfgs)] // objc2 bindings trigger unexpected_cfgs; deprecated activation API is used for parity.
 
 use super::daemon::{Command, HostRuntime, Snapshot};
 use barman_core::{
@@ -152,32 +152,29 @@ fn retire_timed_out_reload(reload_result: &mut Option<ReloadResult>) {
     }
 }
 
-use cocoa::{
-    appkit::{
-        NSApp, NSApplication, NSApplicationActivationPolicyAccessory, NSBackingStoreBuffered,
-        NSColor, NSScreen, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
-        NSWindowStyleMask,
-    },
-    base::{id, nil, NO, YES},
-    foundation::{NSAutoreleasePool, NSPoint, NSRect, NSSize, NSString},
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageView,
+    NSLigatureAttributeName, NSLineBreakMode, NSMenu, NSMenuItem, NSScreen, NSStringDrawing,
+    NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc::{
-    class,
-    declare::ClassDecl,
-    msg_send,
-    runtime::{Class, Object, Sel},
-    sel, sel_impl,
+use objc2_foundation::{
+    NSAttributedString, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber,
+    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[link(name = "AppKit", kind = "framework")]
-extern "C" {
-    static NSFontAttributeName: id;
-}
-
 #[link(name = "CoreText", kind = "framework")]
-extern "C" {
-    fn CTFontManagerRegisterFontsForURL(url: id, scope: u32, error: *mut id) -> bool;
+unsafe extern "C" {
+    fn CTFontManagerRegisterFontsForURL(
+        url: *const objc2_core_foundation::CFURL,
+        scope: u32,
+        error: *mut *const objc2_core_foundation::CFError,
+    ) -> bool;
 }
 
 /// # Safety
@@ -191,43 +188,24 @@ unsafe fn register_font_files(
         if !registered.insert(path.clone()) {
             continue;
         }
-        let value = NSString::alloc(nil).init_str(&path.to_string_lossy());
-        let url: id = msg_send![class!(NSURL), fileURLWithPath: value];
-        let _: () = msg_send![value, release];
-        if url == nil {
-            eprintln!(
-                "barman: cannot initialize font URL for {}; using fallback",
-                path.display()
-            );
-            continue;
+        let value = objc2_foundation::NSString::from_str(&path.to_string_lossy());
+        let url = objc2_foundation::NSURL::fileURLWithPath(&value);
+        let mut error = std::ptr::null();
+        // NSURL and CFURL are toll-free bridged. This cast creates a borrowed CFURL pointer;
+        // `url` retains the Objective-C object until CoreText registration returns.
+        let borrowed_cf_url: *const objc2_core_foundation::CFURL =
+            objc2::rc::Retained::as_ptr(&url).cast();
+        let ok = unsafe { CTFontManagerRegisterFontsForURL(borrowed_cf_url, 1, &mut error) };
+        if let Some(error) = std::ptr::NonNull::new(error.cast_mut()) {
+            // CoreText returns a +1 CFError through this out parameter. Adopt and release it
+            // with Core Foundation ownership rather than sending Objective-C `release`.
+            let _error = unsafe { objc2_core_foundation::CFRetained::from_raw(error) };
         }
-        let mut error: id = nil;
-        let ok = CTFontManagerRegisterFontsForURL(url, 1, &mut error);
         if !ok {
             eprintln!(
                 "barman: cannot register font {}; using fallback",
                 path.display()
             );
-        }
-    }
-}
-
-/// Balance an Objective-C +1 ownership claim when this Rust scope ends.
-struct RetainedObject(id);
-impl Drop for RetainedObject {
-    fn drop(&mut self) {
-        unsafe {
-            let _: () = msg_send![self.0, release];
-        }
-    }
-}
-
-/// Drain a local autorelease pool on all Rust return paths.
-struct PoolGuard(id);
-impl Drop for PoolGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _: () = msg_send![self.0, drain];
         }
     }
 }
@@ -265,15 +243,13 @@ pub fn run_host(
     let reload_worker_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut failed = std::collections::HashSet::<String>::new();
     update_snapshot(&snapshot, &config_path, &plugins, "running", &failed);
+    let mtm = MainThreadMarker::new().expect("AppKit host must run on the main thread");
     unsafe {
-        let _pool = PoolGuard(NSAutoreleasePool::new(nil));
-        let app = NSApp();
-        app.setActivationPolicy_(NSApplicationActivationPolicyAccessory);
-        let screen = NSScreen::mainScreen(nil);
-        if screen == nil {
-            return Err("AppKit did not report a primary screen".into());
-        }
-        let screen_frame = NSScreen::frame(screen);
+        let _pool = NSAutoreleasePool::new();
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let screen = NSScreen::mainScreen(mtm).ok_or("AppKit did not report a primary screen")?;
+        let screen_frame = screen.frame();
         let mut height = f64::from(bar.height);
         let window_rect = NSRect::new(
             NSPoint::new(
@@ -282,28 +258,21 @@ pub fn run_host(
             ),
             NSSize::new(screen_frame.size.width, height),
         );
-        let window = NSWindow::alloc(nil).initWithContentRect_styleMask_backing_defer_(
+        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
             window_rect,
-            NSWindowStyleMask::NSBorderlessWindowMask,
-            NSBackingStoreBuffered,
-            NO,
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
         );
-        if window == nil {
-            return Err("could not create the AppKit bar window".into());
-        }
-        let _window_owner = RetainedObject(window);
-        window.setLevel_(25);
-        window.setOpaque_(if color_alpha(&bar.background) == 255 {
-            YES
-        } else {
-            NO
-        });
-        window.setHasShadow_(NO);
-        window.setBackgroundColor_(color(&bar.background));
-        window.setCollectionBehavior_(
-            NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces
-                | NSWindowCollectionBehavior::NSWindowCollectionBehaviorStationary
-                | NSWindowCollectionBehavior::NSWindowCollectionBehaviorIgnoresCycle,
+        window.setLevel(25);
+        window.setOpaque(color_alpha(&bar.background) == 255);
+        window.setHasShadow(false);
+        window.setBackgroundColor(Some(&color(&bar.background)));
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
         );
 
         let mut items: std::collections::BTreeMap<String, Item> = plugins
@@ -317,11 +286,13 @@ pub fn run_host(
             .collect();
         let mut group_ids: [Vec<String>; 3] =
             std::array::from_fn(|index| groups[index].iter().map(|(id, _)| id.clone()).collect());
-        let content_view = window.contentView();
+        let content_view = window
+            .contentView()
+            .ok_or("AppKit window has no content view")?;
         let mut views: std::collections::BTreeMap<String, ItemView> =
             std::collections::BTreeMap::new();
         let mut placed: Vec<PlacedItem> = render_items(
-            content_view,
+            &content_view,
             screen_frame.size.width,
             height,
             &bar,
@@ -335,15 +306,14 @@ pub fn run_host(
         )?;
         let mut hovered: Option<String> = None;
         let mut pressed: Option<String> = None;
-        let _: () = msg_send![window, setAcceptsMouseMovedEvents: YES];
+        window.setAcceptsMouseMovedEvents(true);
         // Explicitly order the window onscreen before entering the event loop.
-        window.makeKeyAndOrderFront_(nil);
-        app.activateIgnoringOtherApps_(YES);
+        window.makeKeyAndOrderFront(None);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
         let mut next_tick = std::time::Instant::now();
-        let mode = NSString::alloc(nil).init_str("kCFRunLoopDefaultMode");
-        let _mode_owner = RetainedObject(mode);
         loop {
-            let _iteration_pool = PoolGuard(NSAutoreleasePool::new(nil));
+            let _iteration_pool = NSAutoreleasePool::new();
             match commands.try_recv() {
                 Ok(Command::Stop(reply)) => {
                     if request_stop(reply, publication_result.is_some(), &mut deferred_stops) {
@@ -421,7 +391,7 @@ pub fn run_host(
                                             &mut group_ids,
                                             &mut height,
                                             &mut failed,
-                                            window,
+                                            &window,
                                             screen_frame,
                                             &mut views,
                                             &mut placed,
@@ -473,7 +443,7 @@ pub fn run_host(
                                     &mut group_ids,
                                     &mut height,
                                     &mut failed,
-                                    window,
+                                    &window,
                                     screen_frame,
                                     &mut views,
                                     &mut placed,
@@ -527,15 +497,19 @@ pub fn run_host(
             }
             // Process at most one AppKit event, with a short deadline so plugin
             // completions and timer ticks are applied without a blocking callback.
-            let date: id = msg_send![objc::class!(NSDate), dateWithTimeIntervalSinceNow: 0.02_f64];
-            let event: id = msg_send![app, nextEventMatchingMask: u64::MAX untilDate: date inMode: mode dequeue: YES];
+            let date = NSDate::dateWithTimeIntervalSinceNow(0.02);
+            let event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&date),
+                NSDefaultRunLoopMode,
+                true,
+            );
             let mut interaction_changed = false;
-            if event != nil {
-                let event_type: usize = msg_send![event, type];
-                match event_type {
-                    1 => {
+            if let Some(event) = event {
+                match event.r#type() {
+                    NSEventType::LeftMouseDown => {
                         // Left mouse down.
-                        let location: NSPoint = msg_send![event, locationInWindow];
+                        let location = event.locationInWindow();
                         if let Some(hit) = hit_test_placed(&placed, location.x) {
                             let id = hit.id.clone();
                             pressed = Some(id.clone());
@@ -545,33 +519,33 @@ pub fn run_host(
                                 &id,
                                 "click",
                                 Some(1),
-                                event_modifiers(event),
+                                event_modifiers(&event),
                                 None,
                             );
                         }
                     }
-                    2 => {
+                    NSEventType::LeftMouseUp => {
                         // Left mouse up.
                         if pressed.take().is_some() {
                             interaction_changed = true;
                         }
                     }
-                    3 => {
+                    NSEventType::RightMouseDown => {
                         // Right mouse down: show the item's menu, or send right_click.
-                        let location: NSPoint = msg_send![event, locationInWindow];
+                        let location = event.locationInWindow();
                         if let Some(hit) = hit_test_placed(&placed, location.x) {
                             let id = hit.id.clone();
                             if let Some(item) = items.get(&id) {
                                 if !item.menu.is_empty() {
                                     if let Some(action) =
-                                        show_context_menu(content_view, location, &item.menu)
+                                        show_context_menu(&content_view, location, &item.menu)
                                     {
                                         dispatch_item_event(
                                             &plugins,
                                             &id,
                                             "menu_action",
                                             Some(2),
-                                            event_modifiers(event),
+                                            event_modifiers(&event),
                                             Some(action),
                                         );
                                     }
@@ -581,16 +555,16 @@ pub fn run_host(
                                         &id,
                                         "right_click",
                                         Some(2),
-                                        event_modifiers(event),
+                                        event_modifiers(&event),
                                         None,
                                     );
                                 }
                             }
                         }
                     }
-                    5 => {
+                    NSEventType::MouseMoved => {
                         // Mouse moved: update the host-managed hover state.
-                        let location: NSPoint = msg_send![event, locationInWindow];
+                        let location = event.locationInWindow();
                         let new_hover =
                             hit_test_placed(&placed, location.x).map(|hit| hit.id.clone());
                         if new_hover != hovered {
@@ -622,7 +596,7 @@ pub fn run_host(
                     }
                     _ => {}
                 }
-                let _: () = msg_send![app, sendEvent: event];
+                app.sendEvent(&event);
             }
 
             let now = std::time::Instant::now();
@@ -678,7 +652,7 @@ pub fn run_host(
                     group.retain(|id| items.contains_key(id));
                 }
                 match render_items(
-                    content_view,
+                    &content_view,
                     screen_frame.size.width,
                     height,
                     &bar,
@@ -714,7 +688,7 @@ unsafe fn apply_session(
     group_ids: &mut [Vec<String>; 3],
     height: &mut f64,
     failed: &mut std::collections::HashSet<String>,
-    window: id,
+    window: &NSWindow,
     screen_frame: NSRect,
     views: &mut std::collections::BTreeMap<String, ItemView>,
     placed: &mut Vec<PlacedItem>,
@@ -741,13 +715,9 @@ unsafe fn apply_session(
             ),
             NSSize::new(screen_frame.size.width, *height),
         );
-        window.setFrame_display_(frame, YES);
-        window.setOpaque_(if color_alpha(&bar.background) == 255 {
-            YES
-        } else {
-            NO
-        });
-        window.setBackgroundColor_(color(&bar.background));
+        window.setFrame_display(frame, true);
+        window.setOpaque(color_alpha(&bar.background) == 255);
+        window.setBackgroundColor(Some(&color(&bar.background)));
         *items = plugins
             .iter()
             .flat_map(|p| {
@@ -758,21 +728,24 @@ unsafe fn apply_session(
             .collect();
         *group_ids = std::array::from_fn(|i| groups[i].iter().map(|(id, _)| id.clone()).collect());
         failed.clear();
-        match render_items(
-            window.contentView(),
-            screen_frame.size.width,
-            *height,
-            bar,
-            theme,
-            style,
-            items,
-            group_ids,
-            views,
-            hovered,
-            pressed,
-        ) {
-            Ok(next) => *placed = next,
-            Err(error) => eprintln!("barman: render error: {error}"),
+        match window.contentView() {
+            Some(content_view) => match render_items(
+                &content_view,
+                screen_frame.size.width,
+                *height,
+                bar,
+                theme,
+                style,
+                items,
+                group_ids,
+                views,
+                hovered,
+                pressed,
+            ) {
+                Ok(next) => *placed = next,
+                Err(error) => eprintln!("barman: render error: {error}"),
+            },
+            None => eprintln!("barman: render error: AppKit window has no content view"),
         }
         update_snapshot(snapshot, config_path, plugins, "running", failed);
     }
@@ -852,14 +825,14 @@ struct ItemMeasurement {
 }
 
 struct LeafView {
-    container: id,
-    icon_label: id,
-    icon_image: id,
-    text_label: id,
+    container: Retained<NSView>,
+    icon_label: Retained<NSTextField>,
+    icon_image: Retained<NSImageView>,
+    text_label: Retained<NSTextField>,
 }
 
 struct ItemView {
-    container: id,
+    container: Retained<NSView>,
     leaves: Vec<LeafView>,
 }
 
@@ -931,14 +904,11 @@ fn active_states<'a>(
 
 /// # Safety
 /// Uses AppKit font APIs and must run on the main thread inside a live autorelease pool.
-/// The returned font object is only valid while that pool remains alive.
-unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (id, f64) {
+unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (Retained<NSFont>, f64) {
     let size = f64::from(spec.and_then(FontSpec::size).unwrap_or(default_size));
     if let Some(name) = spec.and_then(FontSpec::name) {
-        let value = NSString::alloc(nil).init_str(name);
-        let font: id = msg_send![class!(NSFont), fontWithName: value size: size];
-        let _: () = msg_send![value, release];
-        if font != nil {
+        let value = NSString::from_str(name);
+        if let Some(font) = NSFont::fontWithName_size(&value, size) {
             return (font, size);
         }
         let mut warned = MISSING_FONTS
@@ -953,10 +923,10 @@ unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (id, f64) {
         spec,
         Some(FontSpec::Detailed(details)) if details.weight.as_deref().is_some_and(|weight| weight.eq_ignore_ascii_case("bold"))
     );
-    let font: id = if bold {
-        msg_send![class!(NSFont), boldSystemFontOfSize: size]
+    let font = if bold {
+        NSFont::boldSystemFontOfSize(size)
     } else {
-        msg_send![class!(NSFont), systemFontOfSize: size]
+        NSFont::systemFontOfSize(size)
     };
     (font, size)
 }
@@ -964,15 +934,15 @@ unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (id, f64) {
 /// # Safety
 /// `font` must be a valid live NSFont object, and this must run on the main thread inside
 /// a live autorelease pool.
-unsafe fn measure_text(text: &str, font: id) -> (f64, f64) {
+unsafe fn measure_text(text: &str, font: &NSFont) -> (f64, f64) {
     if text.is_empty() {
         return (0.0, 0.0);
     }
-    let value = NSString::alloc(nil).init_str(text);
-    let attributes: id = msg_send![class!(NSMutableDictionary), dictionary];
-    let _: () = msg_send![attributes, setObject: font forKey: NSFontAttributeName];
-    let size: NSSize = msg_send![value, sizeWithAttributes: attributes];
-    let _: () = msg_send![value, release];
+    let value = NSString::from_str(text);
+    // NSFont is an NSObject subclass; AppKit attribute dictionaries store object pointers.
+    let font_object: &AnyObject = &*(font as *const NSFont as *const AnyObject);
+    let attributes = NSDictionary::from_slices(&[NSFontAttributeName], &[font_object]);
+    let size = value.sizeWithAttributes(Some(&attributes));
     (size.width, size.height)
 }
 
@@ -999,7 +969,7 @@ unsafe fn measure_leaf(
                     height: 0.0,
                 });
             }
-            let (width, height) = measure_text(text, text_font);
+            let (width, height) = measure_text(text, &text_font);
             Ok(ContentMetrics {
                 width: width + 2.0,
                 height: height + 2.0,
@@ -1015,7 +985,7 @@ unsafe fn measure_leaf(
                     height: 0.0,
                 }),
                 IconContent::Glyph(glyph) => {
-                    let (width, height) = measure_text(&glyph, icon_font);
+                    let (width, height) = measure_text(&glyph, &icon_font);
                     Ok(ContentMetrics {
                         width: width + 2.0,
                         height: height + 2.0,
@@ -1124,32 +1094,34 @@ fn hit_test_placed(placed: &[PlacedItem], x: f64) -> Option<&PlacedItem> {
         .find(|item| x >= item.x && x < item.x + item.width)
 }
 
+fn main_thread_marker() -> MainThreadMarker {
+    MainThreadMarker::new().expect("AppKit host must run on the main thread")
+}
+
 /// # Safety
-/// Must run on the main thread inside a live autorelease pool; the returned raw view id
-/// is autoreleased and must be attached or released by the caller before the pool drains.
-unsafe fn new_label(frame: NSRect) -> id {
-    let label = NSTextField::initWithFrame_(NSTextField::alloc(nil), frame);
-    label.setEditable_(NO);
-    let _: () = msg_send![label, setBezeled: NO];
-    let _: () = msg_send![label, setBordered: NO];
-    let _: () = msg_send![label, setDrawsBackground: NO];
-    let _: () = msg_send![label, setAlignment: 0usize];
-    let cell: id = msg_send![label, cell];
-    let _: () = msg_send![cell, setLineBreakMode: 2usize];
-    let _: () = msg_send![cell, setUsesSingleLineMode: YES];
+/// Must run on the main thread inside a live autorelease pool.
+unsafe fn new_label(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
+    label.setEditable(false);
+    label.setBezeled(false);
+    label.setBordered(false);
+    label.setDrawsBackground(false);
+    label.setAlignment(NSTextAlignment::Left);
+    if let Some(cell) = label.cell() {
+        cell.setLineBreakMode(NSLineBreakMode::ByClipping);
+        cell.setUsesSingleLineMode(true);
+    }
     label
 }
 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `content` must be a valid
 /// live NSView that remains alive while the returned item container is attached.
-unsafe fn create_item_view(content: id, height: f64) -> ItemView {
+unsafe fn create_item_view(content: &NSView, height: f64, mtm: MainThreadMarker) -> ItemView {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
-    let container: id = msg_send![class!(NSView), alloc];
-    let container: id = msg_send![container, initWithFrame: frame];
-    let _: () = msg_send![container, setWantsLayer: YES];
-    content.addSubview_(container);
-    let _: () = msg_send![container, release];
+    let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    container.setWantsLayer(true);
+    content.addSubview(&container);
     ItemView {
         container,
         leaves: Vec::new(),
@@ -1159,20 +1131,16 @@ unsafe fn create_item_view(content: id, height: f64) -> ItemView {
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `parent` must be a valid
 /// live NSView that remains alive while the returned leaf view is attached.
-unsafe fn create_leaf_view(parent: id, height: f64) -> LeafView {
+unsafe fn create_leaf_view(parent: &NSView, height: f64, mtm: MainThreadMarker) -> LeafView {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
-    let container: id = msg_send![class!(NSView), alloc];
-    let container: id = msg_send![container, initWithFrame: frame];
-    let icon_label = new_label(frame);
-    let icon_image: id = msg_send![class!(NSImageView), alloc];
-    let icon_image: id = msg_send![icon_image, initWithFrame: frame];
-    let text_label = new_label(frame);
-    parent.addSubview_(container);
-    for subview in [icon_label, icon_image, text_label] {
-        let _: () = msg_send![container, addSubview: subview];
-        let _: () = msg_send![subview, release];
-    }
-    let _: () = msg_send![container, release];
+    let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    let icon_label = new_label(frame, mtm);
+    let icon_image = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
+    let text_label = new_label(frame, mtm);
+    parent.addSubview(&container);
+    container.addSubview(&icon_label);
+    container.addSubview(&icon_image);
+    container.addSubview(&text_label);
     LeafView {
         container,
         icon_label,
@@ -1183,24 +1151,28 @@ unsafe fn create_leaf_view(parent: id, height: f64) -> LeafView {
 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `label`, `font`, and
-/// `text_color` must be valid live Objective-C objects.
-unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
-    let value = NSString::alloc(nil).init_str(text);
-    let attributes: id = msg_send![class!(NSMutableDictionary), dictionary];
-    let color_key: id = NSString::alloc(nil).init_str("NSColor");
-    let ligature_key: id = NSString::alloc(nil).init_str("NSLigature");
-    let ligature: id = msg_send![class!(NSNumber), numberWithInt: 1i32];
-    let _: () = msg_send![attributes, setObject: font forKey: NSFontAttributeName];
-    let _: () = msg_send![attributes, setObject: text_color forKey: color_key];
-    let _: () = msg_send![attributes, setObject: ligature forKey: ligature_key];
-    let attributed: id = msg_send![class!(NSAttributedString), alloc];
-    let attributed: id = msg_send![attributed, initWithString: value attributes: attributes];
-    let _: () = msg_send![label, setAttributedStringValue: attributed];
-    let _: () = msg_send![attributed, release];
-    let _: () = msg_send![color_key, release];
-    let _: () = msg_send![ligature_key, release];
-    let _: () = msg_send![value, release];
-    let _: () = msg_send![label, setHidden: if text.is_empty() { YES } else { NO }];
+/// `text_color` must be valid live Objective-C objects retained for this call.
+unsafe fn set_label(label: &NSTextField, text: &str, font: &NSFont, text_color: &NSColor) {
+    let value = NSString::from_str(text);
+    let font_object: &AnyObject = &*(font as *const NSFont as *const AnyObject);
+    let color_object: &AnyObject = &*(text_color as *const NSColor as *const AnyObject);
+    let ligature = NSNumber::numberWithInt(1);
+    let ligature_object: &AnyObject = &*(&*ligature as *const NSNumber as *const AnyObject);
+    let attributes = NSDictionary::from_slices(
+        &[
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSLigatureAttributeName,
+        ],
+        &[font_object, color_object, ligature_object],
+    );
+    let attributed = NSAttributedString::initWithString_attributes(
+        NSAttributedString::alloc(),
+        &value,
+        Some(&attributes),
+    );
+    label.setAttributedStringValue(&attributed);
+    label.setHidden(text.is_empty());
 }
 
 /// # Safety
@@ -1212,10 +1184,10 @@ unsafe fn update_leaf_view(
     leaf: &LeafRef<'_>,
     resolved: &ResolvedContentStyle,
 ) {
-    let _: () = msg_send![view.container, setFrame: frame];
-    let _: () = msg_send![view.icon_label, setHidden: YES];
-    let _: () = msg_send![view.icon_image, setHidden: YES];
-    let _: () = msg_send![view.text_label, setHidden: YES];
+    view.container.setFrame(frame);
+    view.icon_label.setHidden(true);
+    view.icon_image.setHidden(true);
+    view.text_label.setHidden(true);
     let content_frame = NSRect::new(
         NSPoint::new(0.0, -1.25),
         NSSize::new(frame.size.width, frame.size.height),
@@ -1225,45 +1197,37 @@ unsafe fn update_leaf_view(
     match leaf {
         LeafRef::Text { text, .. } => {
             let (text_font, _) = make_font(resolved.font.as_ref(), 13);
-            let _: () = msg_send![view.text_label, setFrame: content_frame];
-            set_label(view.text_label, text, text_font, text_color);
+            view.text_label.setFrame(content_frame);
+            set_label(&view.text_label, text, &text_font, &text_color);
         }
         LeafRef::Icon { icon, .. } => {
             let (icon_font, _) =
                 make_font(resolved.icon_font.as_ref().or(resolved.font.as_ref()), 13);
-            let _: () = msg_send![view.icon_label, setFrame: content_frame];
-            let _: () = msg_send![view.icon_image, setFrame: content_frame];
+            view.icon_label.setFrame(content_frame);
+            view.icon_image.setFrame(content_frame);
             match icon_content(icon) {
                 IconContent::None => {}
                 IconContent::Glyph(glyph) => {
-                    set_label(view.icon_label, &glyph, icon_font, icon_color);
+                    set_label(&view.icon_label, &glyph, &icon_font, &icon_color);
                 }
                 IconContent::SfSymbol(symbol) => {
-                    let name = NSString::alloc(nil).init_str(&symbol);
-                    let image: id = msg_send![
-                        class!(NSImage),
-                        imageWithSystemSymbolName: name
-                        accessibilityDescription: nil
-                    ];
-                    let _: () = msg_send![name, release];
-                    if image != nil {
-                        let _: () = msg_send![view.icon_image, setImage: image];
-                        let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
-                        let _: () = msg_send![view.icon_image, setHidden: NO];
+                    let name = NSString::from_str(&symbol);
+                    if let Some(image) =
+                        NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None)
+                    {
+                        view.icon_image.setImage(Some(&image));
+                        view.icon_image.setContentTintColor(Some(&icon_color));
+                        view.icon_image.setHidden(false);
                     } else {
-                        set_label(view.icon_label, &symbol, icon_font, icon_color);
+                        set_label(&view.icon_label, &symbol, &icon_font, &icon_color);
                     }
                 }
                 IconContent::Image(path) => {
-                    let value = NSString::alloc(nil).init_str(&path);
-                    let image: id = msg_send![class!(NSImage), alloc];
-                    let image: id = msg_send![image, initWithContentsOfFile: value];
-                    let _: () = msg_send![value, release];
-                    if image != nil {
-                        let _: () = msg_send![view.icon_image, setImage: image];
-                        let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
-                        let _: () = msg_send![view.icon_image, setHidden: NO];
-                        let _: () = msg_send![image, release];
+                    let value = NSString::from_str(&path);
+                    if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &value) {
+                        view.icon_image.setImage(Some(&image));
+                        view.icon_image.setContentTintColor(Some(&icon_color));
+                        view.icon_image.setHidden(false);
                     }
                 }
             }
@@ -1280,43 +1244,41 @@ unsafe fn update_item_view(
     measurement: &ItemMeasurement,
     resolved: &ResolvedStyle,
     height: f64,
+    mtm: MainThreadMarker,
 ) -> Result<(), String> {
     let frame = NSRect::new(
         NSPoint::new(placed.x, 0.0),
         NSSize::new(placed.width, height),
     );
-    let _: () = msg_send![view.container, setFrame: frame];
-    let layer: id = msg_send![view.container, layer];
-    let background_color: id = match &resolved.background {
-        Some(background) => {
-            let ns_color = color(background);
-            msg_send![ns_color, CGColor]
-        }
-        None => {
-            let clear: id = msg_send![class!(NSColor), clearColor];
-            msg_send![clear, CGColor]
-        }
+    view.container.setFrame(frame);
+    let layer = view
+        .container
+        .layer()
+        .ok_or_else(|| "item container has no CALayer".to_string())?;
+    let background_cg = match &resolved.background {
+        Some(background) => color(background).CGColor(),
+        None => NSColor::clearColor().CGColor(),
     };
-    let _: () = msg_send![layer, setBackgroundColor: background_color];
-    let _: () = msg_send![layer, setCornerRadius: f64::from(resolved.corner_radius)];
-    let _: () = msg_send![layer, setMasksToBounds: YES];
+    layer.setBackgroundColor(Some(&background_cg));
+    layer.setCornerRadius(f64::from(resolved.corner_radius));
+    layer.setMasksToBounds(true);
     if let Some(border) = &resolved.border {
-        let border_color = color(&border.color);
-        let cg: id = msg_send![border_color, CGColor];
-        let _: () = msg_send![layer, setBorderColor: cg];
-        let _: () = msg_send![layer, setBorderWidth: f64::from(border.width)];
+        let border_cg = color(&border.color).CGColor();
+        layer.setBorderColor(Some(&border_cg));
+        layer.setBorderWidth(f64::from(border.width));
     } else {
-        let _: () = msg_send![layer, setBorderWidth: 0.0_f64];
+        layer.setBorderWidth(0.0);
     }
 
     let mut leaves = Vec::new();
     collect_leaves(&measurement.content, &mut leaves);
     while view.leaves.len() > leaves.len() {
         let leaf = view.leaves.pop().expect("checked leaf count");
-        let _: () = msg_send![leaf.container, removeFromSuperview];
+        leaf.container.removeFromSuperview();
     }
     while view.leaves.len() < leaves.len() {
-        view.leaves.push(create_leaf_view(view.container, height));
+        view.leaves
+            .push(create_leaf_view(&view.container, height, mtm));
     }
     let mut styles = Vec::with_capacity(leaves.len());
     for leaf in &leaves {
@@ -1329,7 +1291,7 @@ unsafe fn update_item_view(
         );
     }
     for leaf in &view.leaves {
-        let _: () = msg_send![leaf.container, setHidden: YES];
+        leaf.container.setHidden(true);
     }
     let padding_x = f64::from(resolved.padding_x);
     let padding_y = f64::from(resolved.padding_y);
@@ -1355,7 +1317,7 @@ unsafe fn update_item_view(
             ),
             NSSize::new(placement.width, placement.height),
         );
-        let _: () = msg_send![leaf_view.container, setHidden: NO];
+        leaf_view.container.setHidden(false);
         update_leaf_view(leaf_view, leaf_frame, leaf, style);
     }
     Ok(())
@@ -1364,9 +1326,9 @@ unsafe fn update_item_view(
 #[allow(clippy::too_many_arguments)]
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `content` must be a valid
-/// live NSView and every id in `views` must refer to a view owned by it.
+/// live NSView and every view in `views` must be owned by it.
 unsafe fn render_items(
-    content: id,
+    content: &NSView,
     screen_width: f64,
     height: f64,
     bar: &BarConfig,
@@ -1378,6 +1340,7 @@ unsafe fn render_items(
     hovered: Option<&str>,
     pressed: Option<&str>,
 ) -> Result<Vec<PlacedItem>, String> {
+    let mtm = main_thread_marker();
     let mut measurements = std::collections::BTreeMap::new();
     for id in groups.iter().flatten() {
         if let Some(item) = items.get(id).filter(|item| item.visible) {
@@ -1406,7 +1369,7 @@ unsafe fn render_items(
         .collect();
     for id in stale {
         if let Some(view) = views.remove(&id) {
-            let _: () = msg_send![view.container, removeFromSuperview];
+            view.container.removeFromSuperview();
         }
     }
     for placed_item in &placed {
@@ -1429,8 +1392,8 @@ unsafe fn render_items(
             .ok_or_else(|| format!("missing measurement for `{}`", placed_item.id))?;
         let view = views
             .entry(placed_item.id.clone())
-            .or_insert_with(|| create_item_view(content, height));
-        update_item_view(view, placed_item, &measurement, &resolved, height)?;
+            .or_insert_with(|| create_item_view(content, height, mtm));
+        update_item_view(view, placed_item, &measurement, &resolved, height, mtm)?;
     }
     Ok(placed)
 }
@@ -1482,101 +1445,96 @@ fn dispatch_item_event(
     }
 }
 
-fn event_modifiers(event: id) -> Vec<String> {
-    unsafe {
-        let flags: u64 = msg_send![event, modifierFlags];
-        let mut modifiers = Vec::new();
-        if flags & (1 << 17) != 0 {
-            modifiers.push("shift".into());
-        }
-        if flags & (1 << 18) != 0 {
-            modifiers.push("ctrl".into());
-        }
-        if flags & (1 << 19) != 0 {
-            modifiers.push("option".into());
-        }
-        if flags & (1 << 20) != 0 {
-            modifiers.push("command".into());
-        }
-        modifiers
+fn event_modifiers(event: &NSEvent) -> Vec<String> {
+    let flags = event.modifierFlags();
+    let mut modifiers = Vec::new();
+    if flags.contains(NSEventModifierFlags::Shift) {
+        modifiers.push("shift".into());
     }
+    if flags.contains(NSEventModifierFlags::Control) {
+        modifiers.push("ctrl".into());
+    }
+    if flags.contains(NSEventModifierFlags::Option) {
+        modifiers.push("option".into());
+    }
+    if flags.contains(NSEventModifierFlags::Command) {
+        modifiers.push("command".into());
+    }
+    modifiers
 }
 
 static MENU_SELECTION: AtomicUsize = AtomicUsize::new(usize::MAX);
 static MISSING_FONTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
-static MENU_TARGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-extern "C" fn menu_action(_this: &Object, _cmd: Sel, sender: id) {
-    unsafe {
-        let tag: isize = msg_send![sender, tag];
-        if tag >= 0 {
-            MENU_SELECTION.store(tag as usize, Ordering::SeqCst);
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct MenuTarget;
+
+    unsafe impl NSObjectProtocol for MenuTarget {}
+
+    impl MenuTarget {
+        #[unsafe(method(menuAction:))]
+        fn menu_action(&self, sender: &NSMenuItem) {
+            let tag = sender.tag();
+            if tag >= 0 {
+                MENU_SELECTION.store(tag as usize, Ordering::SeqCst);
+            }
         }
     }
-}
+);
 
-fn menu_target_instance() -> id {
-    let pointer = *MENU_TARGET.get_or_init(|| unsafe {
-        let class: &Class = match ClassDecl::new("BarmanMenuTarget", class!(NSObject)) {
-            Some(mut declaration) => {
-                declaration.add_method(
-                    sel!(menuAction:),
-                    menu_action as extern "C" fn(&Object, Sel, id),
-                );
-                declaration.register()
-            }
-            None => class!(BarmanMenuTarget),
-        };
-        let instance: id = msg_send![class, new];
-        instance as usize
-    });
-    pointer as id
+impl MenuTarget {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { objc2::msg_send![super(this), init] }
+    }
 }
 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool with a valid live NSView
 /// and valid menu entries; AppKit owns menu item targets during tracking.
-unsafe fn show_context_menu(view: id, point: NSPoint, entries: &[MenuItemSpec]) -> Option<String> {
+unsafe fn show_context_menu(
+    view: &NSView,
+    point: NSPoint,
+    entries: &[MenuItemSpec],
+) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
-    let menu: id = msg_send![class!(NSMenu), alloc];
-    let menu: id = msg_send![menu, init];
-    let _: () = msg_send![menu, setAutoenablesItems: NO];
-    let target = menu_target_instance();
-    let empty = NSString::alloc(nil).init_str("");
+    let mtm = main_thread_marker();
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    let target = MenuTarget::new(mtm);
+    let target_object: &AnyObject = &*(&*target as *const MenuTarget as *const AnyObject);
+    let empty = NSString::from_str("");
     for (index, entry) in entries.iter().enumerate() {
         if entry.separator {
-            let separator: id = msg_send![class!(NSMenuItem), separatorItem];
-            let _: () = msg_send![menu, addItem: separator];
+            let separator = NSMenuItem::separatorItem(mtm);
+            menu.addItem(&separator);
             continue;
         }
-        let title = NSString::alloc(nil).init_str(entry.title.as_deref().unwrap_or(""));
-        let item: id = msg_send![class!(NSMenuItem), alloc];
-        let item: id = msg_send![
-            item,
-            initWithTitle: title
-            action: sel!(menuAction:)
-            keyEquivalent: empty
-        ];
-        let _: () = msg_send![item, setTarget: target];
-        let _: () = msg_send![item, setTag: index as isize];
-        let _: () = msg_send![item, setEnabled: if entry.disabled { NO } else { YES }];
-        let _: () = msg_send![item, setState: if entry.checked { 1isize } else { 0isize }];
-        let _: () = msg_send![menu, addItem: item];
-        let _: () = msg_send![item, release];
-        let _: () = msg_send![title, release];
+        let title = NSString::from_str(entry.title.as_deref().unwrap_or(""));
+        let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &title,
+            Some(sel!(menuAction:)),
+            &empty,
+        );
+        item.setTarget(Some(target_object));
+        item.setTag(index as isize);
+        item.setEnabled(!entry.disabled);
+        item.setState(if entry.checked {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        menu.addItem(&item);
     }
-    let _: () = msg_send![empty, release];
     MENU_SELECTION.store(usize::MAX, Ordering::SeqCst);
-    let _: bool = msg_send![
-        menu,
-        popUpMenuPositioningItem: nil
-        atLocation: point
-        inView: view
-    ];
-    let _: () = msg_send![menu, release];
+    menu.popUpMenuPositioningItem_atLocation_inView(None, point, Some(view));
     let selection = MENU_SELECTION.load(Ordering::SeqCst);
     if selection < entries.len() {
         entries[selection].id.clone()
@@ -1596,7 +1554,7 @@ fn color_alpha(value: &str) -> u8 {
     }
 }
 
-fn color(value: &str) -> id {
+fn color(value: &str) -> Retained<NSColor> {
     let hex = value.trim_start_matches('#');
     let red = u8::from_str_radix(&hex[0..2], 16).unwrap_or(255);
     let green = u8::from_str_radix(&hex[2..4], 16).unwrap_or(255);
@@ -1606,17 +1564,12 @@ fn color(value: &str) -> id {
     } else {
         255
     };
-    // AppKit's Cocoa binding marks this Objective-C class method unsafe; keep
-    // that FFI boundary inside a safe helper because callers provide validated colors.
-    unsafe {
-        NSColor::colorWithCalibratedRed_green_blue_alpha_(
-            nil,
-            f64::from(red) / 255.0,
-            f64::from(green) / 255.0,
-            f64::from(blue) / 255.0,
-            f64::from(alpha) / 255.0,
-        )
-    }
+    NSColor::colorWithCalibratedRed_green_blue_alpha(
+        f64::from(red) / 255.0,
+        f64::from(green) / 255.0,
+        f64::from(blue) / 255.0,
+        f64::from(alpha) / 255.0,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

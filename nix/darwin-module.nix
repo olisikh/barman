@@ -10,6 +10,13 @@ let
   primaryUser = config.system.primaryUser;
   home = config.users.users.${primaryUser}.home;
   logDir = builtins.dirOf cfg.logFile;
+  configDir = builtins.dirOf cfg.configFile;
+  tomlFormat = pkgs.formats.toml { };
+  seed =
+    if cfg.defaults == { } then
+      null
+    else
+      tomlFormat.generate "barman-default.toml" cfg.defaults;
 in
 {
   options.services.barman = {
@@ -33,10 +40,23 @@ in
       default = "${home}/Library/Logs/Barman/barman.log";
       description = "Standard output and error log consumed by launchd.";
     };
+
+    defaults = lib.mkOption {
+      type = tomlFormat.type;
+      default = { };
+      description = ''
+        TOML defaults installed as default.toml beside configFile. Barman
+        merges its user config.toml over this file; CLI changes continue to
+        edit config.toml and are not overwritten by this seed.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [
+      cfg.package
+      pkgs.git
+    ];
 
     launchd.user.agents.barman = {
       path = [ config.environment.systemPath ];
@@ -62,6 +82,21 @@ in
       if [ ! -d ${lib.escapeShellArg logDir} ]; then
         /usr/bin/install -d -o ${lib.escapeShellArg primaryUser} -m 0755 ${lib.escapeShellArg logDir}
       fi
+      ${lib.optionalString (seed != null) ''
+        if [ ! -d ${lib.escapeShellArg configDir} ]; then
+          /usr/bin/install -d -o ${lib.escapeShellArg primaryUser} -m 0700 ${lib.escapeShellArg configDir}
+        fi
+        target=${lib.escapeShellArg "${configDir}/default.toml"}
+        seed=${lib.escapeShellArg (toString seed)}
+        if ! { [ -L "$target" ] && [ "$(readlink "$target")" = "$seed" ]; }; then
+          if [ -e "$target" ] && [ ! -L "$target" ]; then
+            /bin/mv -f "$target" "$target.pre-nix"
+          fi
+          /bin/ln -sfn "$seed" "$target"
+          /usr/sbin/chown -h ${lib.escapeShellArg primaryUser} "$target"
+          /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u ${lib.escapeShellArg primaryUser})/com.barman.agent" 2>/dev/null || true
+        fi
+      ''}
     '';
   };
 }

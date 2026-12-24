@@ -4,6 +4,8 @@ Barman is pre-alpha; this schema and the CLI may change incompatibly without ver
 
 Default path: `~/.config/barman/config.toml`. CLI accepts `--config PATH` or `-c PATH`. Relative package paths resolve relative to the config file; `~` and `~/...` expand using `$HOME`.
 
+If a sibling `default.toml` exists beside the config file, Barman reads it as a lower-priority defaults layer and applies `config.toml` on top. Both files are optional independently except that the user config path must exist for CLI management; `default.toml` is normally read-only (for example a Nix store symlink). Tables such as `[bar]`, `[theme]`, `[plugins.<id>]`, and `[style."<item>"]` merge recursively; arrays and scalar values in `config.toml` replace the default value (so an empty array explicitly clears a default array). Default-only plugin settings and style overrides for removed packages are ignored during validation, allowing the user layer to remove a default package without editing `default.toml`. `barman config show` prints the raw user file, while `config check`, `config view`, `config layout show`, and the running server use the merged effective configuration. CLI mutations to packages or layout materialize the effective list into `config.toml` before editing it, preserving comments and keeping `default.toml` untouched.
+
 ```toml
 packages = ["~/plugins/clock", "~/plugins/system"]
 
@@ -140,10 +142,10 @@ barman config layout select clock --widget time=center
 All mutating commands accept `--config PATH` or `-c PATH`. `config path`, `config show`, `config check`, and `config view` are read-only; `config layout move` and `config layout select` use the same validated/host-coordinated publication path as plugin management.
 
 - `config path` prints the resolved config path.
-- `config show` prints the current user config file with comments intact.
+- `config show` prints the current user config file with comments intact (defaults are not expanded).
 - `config check` validates configuration and packages without changing the host.
 - `config view` prints the resolved package/item report; TOML is the default, with JSON and YAML available.
-- `config layout show` prints the exact ordered groups used by the bar.
+- `config layout show` prints the effective ordered groups used by the bar, including inherited defaults.
 - `config layout move ITEM --before ITEM` or `--after ITEM` moves an item relative to an anchor; `left`, `center`, or `right` moves it to the end of that group. Unknown, duplicate, or self-relative moves are rejected.
 - `config layout select PLUGIN [--widget ITEM=SECTION ...]` replaces that plugin's layout selection; without `--widget` it removes all of that plugin's item entries while leaving the plugin installed.
 
@@ -162,7 +164,7 @@ All commands accept `--config PATH` or `-c PATH`. The config must already exist 
 
 `install` accepts a local path or supported Git declaration. It seeds missing settings from manifest defaults and the plugin's optional `config.toml`, without overwriting user values; see [plugin suggestions](plugin-api.md#suggested-seed-configuration). This happens on install only, not ordinary reload or update. Install creates or updates `[layout]` automatically: it uses the plugin's suggested layout if present, otherwise all declared items grouped by their declared `position` in declaration order, and appends those entries to the end of each group. Existing entries from other plugins keep their order. `--widget ITEM=SECTION` may be repeated to provide an exact selection and placement for the installed plugin instead of its defaults; ITEM may be a short item ID or a fully qualified ID belonging to the target plugin. Other plugins' entries are preserved.
 
-`remove` takes the manifest ID, removes its package entry, settings and layout references, and leaves source directories and cached checkouts intact. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported.
+`remove` takes the manifest ID, removes its package entry, settings, style overrides and layout references, and leaves source directories and cached checkouts intact. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported. When `default.toml` is present, package/layout mutations first copy the effective packages/layout into `config.toml` so later defaults changes do not silently undo explicit user changes; settings and style overrides belonging only to the defaults layer are ignored once their package is removed.
 
 `config layout select` replaces the target plugin's explicit selection with the supplied `--widget` placements; with no `--widget`, all of its layout entries are removed. `config layout move` changes order explicitly and preserves all other entries. Invalid widget IDs, duplicates, malformed suggestions and invalid candidates are rejected before publication. Plugin `update` never silently reorders layout; new unplaced items are unreported until selected, and a removed item still referenced by `[layout]` rejects validation until the user updates the layout.
 

@@ -46,6 +46,69 @@ impl Changeset {
         Ok(())
     }
 
+    /// Replace the user's package list with an effective list materialized from
+    /// an inherited defaults layer.
+    pub(crate) fn set_packages(&mut self, packages: &[String]) -> Result<(), String> {
+        let array = self.package_array_mut(true)?;
+        if array.iter().any(|value| value.as_str().is_none()) {
+            return Err("`packages` must contain only strings".to_owned());
+        }
+        let same = array.len() == packages.len()
+            && array
+                .iter()
+                .zip(packages.iter())
+                .all(|(value, expected)| value.as_str() == Some(expected.as_str()));
+        if !same {
+            array.clear();
+            for package in packages {
+                array.push(package.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the user's layout with an effective layout materialized from an
+    /// inherited defaults layer.
+    pub(crate) fn set_layout(&mut self, layout: &Layout) -> Result<(), String> {
+        match self.document.get_mut("layout") {
+            None => {
+                let mut table = Table::new();
+                for (section, items) in [
+                    ("left", &layout.left),
+                    ("center", &layout.center),
+                    ("right", &layout.right),
+                ] {
+                    let mut array = Array::new();
+                    for item in items {
+                        array.push(item.as_str());
+                    }
+                    table.insert(section, Item::Value(Value::Array(array)));
+                }
+                self.document.insert("layout", Item::Table(table));
+            }
+            Some(Item::Table(table)) => {
+                for (section, items) in [
+                    ("left", &layout.left),
+                    ("center", &layout.center),
+                    ("right", &layout.right),
+                ] {
+                    set_layout_array_item(table, section, items)?;
+                }
+            }
+            Some(Item::Value(Value::InlineTable(table))) => {
+                for (section, items) in [
+                    ("left", &layout.left),
+                    ("center", &layout.center),
+                    ("right", &layout.right),
+                ] {
+                    set_layout_array_value(table, section, items)?;
+                }
+            }
+            Some(_) => return Err("`layout` must be a table".into()),
+        }
+        Ok(())
+    }
+
     /// Add values that are missing from the target plugin settings. Existing values, including
     /// tables, arrays and values of a different type, are never replaced.
     pub(crate) fn seed_settings(
@@ -136,6 +199,10 @@ impl Changeset {
             None | Some(Item::Table(_)) | Some(Item::Value(Value::InlineTable(_))) => {}
             Some(_) => return Err("`plugins` must be a table".to_owned()),
         }
+        match self.document.get("style") {
+            None | Some(Item::Table(_)) | Some(Item::Value(Value::InlineTable(_))) => {}
+            Some(_) => return Err("`style` must be a table".to_owned()),
+        }
 
         if let Some(plugins_item) = self.document.get_mut("plugins") {
             match plugins_item {
@@ -146,6 +213,22 @@ impl Changeset {
                     plugins.remove(id);
                 }
                 _ => unreachable!("plugins shape was checked above"),
+            }
+        }
+
+        if let Some(style_item) = self.document.get_mut("style") {
+            match style_item {
+                Item::Table(style) => {
+                    for item in &owned {
+                        style.remove(item);
+                    }
+                }
+                Item::Value(Value::InlineTable(style)) => {
+                    for item in &owned {
+                        style.remove(item);
+                    }
+                }
+                _ => unreachable!("style shape was checked above"),
             }
         }
 
@@ -395,6 +478,67 @@ fn remove_layout_ids(array: &mut Array, owned: &std::collections::HashSet<&str>)
             array.remove(index);
         }
     }
+}
+
+fn set_layout_array_item(table: &mut Table, section: &str, items: &[String]) -> Result<(), String> {
+    if let Some(existing) = table.get(section) {
+        validate_layout_array(existing.as_array(), section)?;
+    }
+    match table.get_mut(section).and_then(Item::as_array_mut) {
+        Some(array)
+            if array.len() == items.len()
+                && array
+                    .iter()
+                    .zip(items.iter())
+                    .all(|(value, expected)| value.as_str() == Some(expected.as_str())) => {}
+        Some(array) => {
+            array.clear();
+            for item in items {
+                array.push(item.as_str());
+            }
+        }
+        None => {
+            let mut array = Array::new();
+            for item in items {
+                array.push(item.as_str());
+            }
+            table.insert(section, Item::Value(Value::Array(array)));
+        }
+    }
+    Ok(())
+}
+
+fn set_layout_array_value(
+    table: &mut InlineTable,
+    section: &str,
+    items: &[String],
+) -> Result<(), String> {
+    if let Some(value) = table.get(section) {
+        validate_layout_array(value.as_array(), section)?;
+    }
+    match table.get_mut(section) {
+        Some(Value::Array(array))
+            if array.len() == items.len()
+                && array
+                    .iter()
+                    .zip(items.iter())
+                    .all(|(value, expected)| value.as_str() == Some(expected.as_str())) => {}
+        Some(Value::Array(array)) => {
+            array.clear();
+            for item in items {
+                array.push(item.as_str());
+            }
+        }
+        Some(_) => return Err(format!("`layout.{section}` must be an array")),
+        None => {
+            let mut array = Array::new();
+            for item in items {
+                array.push(item.as_str());
+            }
+            table.insert(section, Value::Array(array));
+        }
+    }
+    Ok(())
 }
 
 enum SettingsTable<'a> {

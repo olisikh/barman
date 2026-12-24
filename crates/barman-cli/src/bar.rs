@@ -11,7 +11,6 @@ pub struct Session {
     pub bar: BarConfig,
     pub groups: [Vec<(String, Item)>; 3],
     pub plugins: Vec<barman_plugin::PluginHandle>,
-    pub explicit_layout: bool,
     pub publication: Option<crate::packages::Prepared>,
 }
 
@@ -190,7 +189,6 @@ pub fn run_host(
         mut bar,
         mut groups,
         mut plugins,
-        mut explicit_layout,
         publication: _, // The caller has already published the initial session.
     } = session;
     let commands = runtime
@@ -255,20 +253,8 @@ pub fn run_host(
                     .map(move |item| (item.qualified_id(&plugin.manifest.id), item.clone()))
             })
             .collect();
-        let mut item_order: Vec<String> = plugins
-            .iter()
-            .flat_map(|plugin| {
-                plugin
-                    .items
-                    .iter()
-                    .map(move |item| item.qualified_id(&plugin.manifest.id))
-            })
-            .collect();
         let mut group_ids: [Vec<String>; 3] =
             std::array::from_fn(|index| groups[index].iter().map(|(id, _)| id.clone()).collect());
-        if !explicit_layout {
-            group_ids = groups_from_items(&items, &item_order);
-        }
         draw_items(
             window.contentView(),
             screen_frame.size.width,
@@ -356,9 +342,7 @@ pub fn run_host(
                                             &mut bar,
                                             &mut groups,
                                             &mut plugins,
-                                            &mut explicit_layout,
                                             &mut items,
-                                            &mut item_order,
                                             &mut group_ids,
                                             &mut height,
                                             &mut failed,
@@ -402,9 +386,7 @@ pub fn run_host(
                                     &mut bar,
                                     &mut groups,
                                     &mut plugins,
-                                    &mut explicit_layout,
                                     &mut items,
-                                    &mut item_order,
                                     &mut group_ids,
                                     &mut height,
                                     &mut failed,
@@ -530,14 +512,10 @@ pub fn run_host(
             }
             if changed {
                 update_snapshot(&snapshot, &config_path, &plugins, "running", &failed);
-                // Default placement follows item position/visibility. Explicit layout
-                // stays authoritative: updates affect appearance, not membership/order.
-                if !explicit_layout {
-                    group_ids = groups_from_items(&items, &item_order);
-                } else {
-                    for group in &mut group_ids {
-                        group.retain(|id| items.contains_key(id));
-                    }
+                // Explicit layout stays authoritative: updates affect appearance,
+                // not membership or order.
+                for group in &mut group_ids {
+                    group.retain(|id| items.contains_key(id));
                 }
                 draw_items(
                     window.contentView(),
@@ -559,9 +537,7 @@ unsafe fn apply_session(
     bar: &mut BarConfig,
     groups: &mut [Vec<(String, Item)>; 3],
     plugins: &mut Vec<barman_plugin::PluginHandle>,
-    explicit_layout: &mut bool,
     items: &mut std::collections::BTreeMap<String, Item>,
-    item_order: &mut Vec<String>,
     group_ids: &mut [Vec<String>; 3],
     height: &mut f64,
     failed: &mut std::collections::HashSet<String>,
@@ -575,15 +551,6 @@ unsafe fn apply_session(
         *height = f64::from(bar.height);
         *groups = candidate.groups;
         *plugins = candidate.plugins;
-        *explicit_layout = candidate.explicit_layout;
-        *item_order = plugins
-            .iter()
-            .flat_map(|p| {
-                p.items
-                    .iter()
-                    .map(move |item| item.qualified_id(&p.manifest.id))
-            })
-            .collect();
         let frame = NSRect::new(
             NSPoint::new(
                 screen_frame.origin.x,
@@ -666,26 +633,6 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
     if let Some(value) = update.background {
         item.background = Some(value);
     }
-}
-
-fn groups_from_items(
-    items: &std::collections::BTreeMap<String, Item>,
-    order: &[String],
-) -> [Vec<String>; 3] {
-    let mut groups: [Vec<String>; 3] = std::array::from_fn(|_| Vec::new());
-    for (id, item) in order
-        .iter()
-        .filter_map(|id| items.get(id).map(|item| (id, item)))
-        .filter(|(_, item)| item.visible)
-    {
-        let index = match item.position {
-            barman_core::Position::Left => 0,
-            barman_core::Position::Center => 1,
-            barman_core::Position::Right => 2,
-        };
-        groups[index].push(id.clone());
-    }
-    groups
 }
 
 fn draw_items(
@@ -1045,7 +992,6 @@ mod tests {
                 bar: BarConfig::default(),
                 groups: std::array::from_fn(|_| Vec::new()),
                 plugins: Vec::new(),
-                explicit_layout: false,
                 publication: Some(publication),
             }
         }
@@ -1088,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn live_updates_merge_partial_fields_and_reflow_default_layout() {
+    fn live_updates_merge_partial_fields() {
         let mut item = barman_core::Item {
             id: "time".into(),
             position: barman_core::Position::Right,
@@ -1116,11 +1062,6 @@ mod tests {
         assert_eq!(item.icon, "◷");
         assert!(!item.visible);
         assert_eq!(item.position, barman_core::Position::Left);
-        let mut items = std::collections::BTreeMap::new();
-        items.insert("clock.time".into(), item);
-        assert!(groups_from_items(&items, &["clock.time".into()])
-            .iter()
-            .all(Vec::is_empty));
     }
 
     #[test]

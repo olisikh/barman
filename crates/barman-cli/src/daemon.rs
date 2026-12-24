@@ -490,7 +490,7 @@ pub fn launch_agent_plist(
         return Err("launch agent paths must be absolute".into());
     }
     let label = LAUNCH_AGENT_LABEL;
-    Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>run</string><string>--config</string><string>{}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n<key>StandardOutPath</key><string>{}/barman.log</string>\n<key>StandardErrorPath</key><string>{}/barman.log</string>\n</dict></plist>\n", xml_escape(&executable.to_string_lossy()), xml_escape(&config.to_string_lossy()), xml_escape(&log_dir.to_string_lossy()), xml_escape(&log_dir.to_string_lossy())))
+    Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>{}</string><string>server</string><string>run</string><string>--config</string><string>{}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n<key>StandardOutPath</key><string>{}/barman.log</string>\n<key>StandardErrorPath</key><string>{}/barman.log</string>\n</dict></plist>\n", xml_escape(&executable.to_string_lossy()), xml_escape(&config.to_string_lossy()), xml_escape(&log_dir.to_string_lossy()), xml_escape(&log_dir.to_string_lossy())))
 }
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")

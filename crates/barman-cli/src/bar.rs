@@ -845,8 +845,10 @@ struct PlacedItem {
 struct ItemMeasurement {
     total_width: f64,
     icon_width: f64,
+    icon_height: f64,
     icon_gap: f64,
     text_width: f64,
+    text_height: f64,
 }
 
 struct ItemView {
@@ -928,16 +930,16 @@ unsafe fn make_font(spec: Option<&FontSpec>, default_size: u32) -> (id, f64) {
     (font, size)
 }
 
-unsafe fn measure_text(text: &str, font: id) -> f64 {
+unsafe fn measure_text(text: &str, font: id) -> (f64, f64) {
     if text.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let value = NSString::alloc(nil).init_str(text);
     let attributes: id = msg_send![class!(NSMutableDictionary), dictionary];
     let _: () = msg_send![attributes, setObject: font forKey: NSFontAttributeName];
     let size: NSSize = msg_send![value, sizeWithAttributes: attributes];
     let _: () = msg_send![value, release];
-    size.width
+    (size.width, size.height)
 }
 
 unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> ItemMeasurement {
@@ -945,15 +947,19 @@ unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> ItemMeasurement
     let icon_spec = resolved.icon_font.as_ref().or(resolved.font.as_ref());
     let (icon_font, default_icon_size) = make_font(icon_spec, 13);
     let icon_size = f64::from(resolved.icon_size.unwrap_or(default_icon_size as u32));
-    let text_width = if item.text.is_empty() {
-        0.0
+    let (text_width, text_height) = if item.text.is_empty() {
+        (0.0, 0.0)
     } else {
-        measure_text(&item.text, text_font) + 2.0
+        let (width, height) = measure_text(&item.text, text_font);
+        (width + 2.0, height + 2.0)
     };
-    let icon_width = match icon_content(item) {
-        IconContent::None => 0.0,
-        IconContent::Glyph(glyph) => measure_text(&glyph, icon_font) + 2.0,
-        IconContent::SfSymbol(_) | IconContent::Image(_) => icon_size,
+    let (icon_width, icon_height) = match icon_content(item) {
+        IconContent::None => (0.0, 0.0),
+        IconContent::Glyph(glyph) => {
+            let (width, height) = measure_text(&glyph, icon_font);
+            (width + 2.0, height + 2.0)
+        }
+        IconContent::SfSymbol(_) | IconContent::Image(_) => (icon_size, icon_size),
     };
     let icon_gap = if icon_width > 0.0 && text_width > 0.0 {
         2.0
@@ -964,8 +970,10 @@ unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> ItemMeasurement
     ItemMeasurement {
         total_width: (padding * 2.0 + icon_width + icon_gap + text_width).max(1.0),
         icon_width,
+        icon_height,
         icon_gap,
         text_width,
+        text_height,
     }
 }
 
@@ -1136,9 +1144,12 @@ unsafe fn update_item_view(
     let inner_height = (height - 2.0 * f64::from(resolved.padding_y)).max(1.0);
     let inner_y = f64::from(resolved.padding_y);
     let mut x = f64::from(resolved.padding_x);
+    let vertical_adjust = -1.25;
+    let icon_height = measurement.icon_height.min(inner_height).max(1.0);
+    let icon_y = inner_y + (inner_height - icon_height) / 2.0 + vertical_adjust;
     let icon_frame = NSRect::new(
-        NSPoint::new(x, inner_y),
-        NSSize::new(measurement.icon_width, inner_height),
+        NSPoint::new(x, icon_y),
+        NSSize::new(measurement.icon_width, icon_height),
     );
     let _: () = msg_send![view.icon_label, setFrame: icon_frame];
     let _: () = msg_send![view.icon_image, setFrame: icon_frame];
@@ -1191,9 +1202,11 @@ unsafe fn update_item_view(
         }
     }
     x += measurement.icon_width + measurement.icon_gap;
+    let text_height = measurement.text_height.min(inner_height).max(1.0);
+    let text_y = inner_y + (inner_height - text_height) / 2.0 + vertical_adjust;
     let text_frame = NSRect::new(
-        NSPoint::new(x, inner_y),
-        NSSize::new(measurement.text_width, inner_height),
+        NSPoint::new(x, text_y),
+        NSSize::new(measurement.text_width, text_height),
     );
     let _: () = msg_send![view.text_label, setFrame: text_frame];
     set_label(view.text_label, &item.text, text_font, text_color);
@@ -1542,8 +1555,10 @@ mod tests {
             ItemMeasurement {
                 total_width: 100.0,
                 icon_width: 10.0,
+                icon_height: 12.0,
                 icon_gap: 0.0,
                 text_width: 80.0,
+                text_height: 17.0,
             },
         );
         let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
@@ -1805,8 +1820,10 @@ mod tests {
                 ItemMeasurement {
                     total_width: 50.0,
                     icon_width: 10.0,
+                    icon_height: 12.0,
                     icon_gap: 2.0,
                     text_width: 28.0,
+                    text_height: 17.0,
                 },
             );
         }

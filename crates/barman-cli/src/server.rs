@@ -42,9 +42,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
         return Ok(String::new());
     }
     if action == "run" {
-        let mut host_args = vec!["run".to_string()];
-        host_args.extend(args[1..].iter().cloned());
-        crate::run(host_args)?;
+        crate::run_host(&args[1..])?;
         return Ok(String::new());
     }
     let options = parse_options(&args[1..])?;

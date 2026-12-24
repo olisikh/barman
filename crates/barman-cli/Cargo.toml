@@ -13,6 +13,7 @@ barman-core = { path = "../barman-core" }
 barman-plugin = { path = "../barman-plugin" }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 toml.workspace = true
 toml_edit = "0.22.27"
 libc = "0.2"

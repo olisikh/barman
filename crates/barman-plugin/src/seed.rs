@@ -38,7 +38,9 @@ impl SeedChangeset {
             .cloned()
             .map(|item| (self.plugin_id.clone(), item))
             .collect();
-        barman_core::validate_layout_groups(self.suggested_layout.as_ref(), &qualified)?;
+        if let Some(layout) = &self.suggested_layout {
+            barman_core::validate_layout_groups(layout, &qualified)?;
+        }
         Ok(())
     }
 }

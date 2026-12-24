@@ -13,7 +13,8 @@ pub struct Config {
     pub packages: Vec<String>,
     #[serde(default)]
     pub plugins: BTreeMap<String, toml::Value>,
-    pub layout: Option<Layout>,
+    #[serde(default)]
+    pub layout: Layout,
     #[serde(default)]
     pub bar: BarConfig,
 }
@@ -82,7 +83,7 @@ pub fn valid_color(value: &str) -> bool {
     matches!(hex.len(), 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
     #[serde(default)]
@@ -131,9 +132,9 @@ pub struct Item {
     pub visible: bool,
     #[serde(default)]
     pub padding: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
 }
 fn yes() -> bool {
@@ -159,9 +160,9 @@ pub struct ItemUpdate {
     pub visible: Option<bool>,
     #[serde(default)]
     pub padding: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
 }
 
@@ -244,44 +245,31 @@ pub fn settings_for<'a>(config: &'a Config, id: &str) -> Option<&'a toml::Value>
     config.plugins.get(id)
 }
 pub fn validate_layout_groups(
-    layout: Option<&Layout>,
+    layout: &Layout,
     items: &[(String, Item)],
 ) -> Result<[Vec<String>; 3], Error> {
     let mut ids = HashSet::new();
     for (plugin, item) in items {
         ids.insert(item.qualified_id(plugin));
     }
-    let positions = [Position::Left, Position::Center, Position::Right];
     let mut groups: [Vec<String>; 3] = std::array::from_fn(|_| Vec::new());
-    if let Some(layout) = layout {
-        let source = [&layout.left, &layout.center, &layout.right];
-        let mut seen = HashSet::new();
-        for (index, group) in source.into_iter().enumerate() {
-            for id in group {
-                if !ids.contains(id) {
-                    return Err(Error::UnknownItem(id.clone()));
-                }
-                if !seen.insert(id.clone()) {
-                    return Err(Error::DuplicateItem(id.clone()));
-                }
-                groups[index].push(id.clone());
+    let source = [&layout.left, &layout.center, &layout.right];
+    let mut seen = HashSet::new();
+    for (index, group) in source.into_iter().enumerate() {
+        for id in group {
+            if !ids.contains(id) {
+                return Err(Error::UnknownItem(id.clone()));
             }
-        }
-    } else {
-        for (plugin, item) in items {
-            if item.visible {
-                let index = positions.iter().position(|p| *p == item.position).unwrap();
-                groups[index].push(item.qualified_id(plugin));
+            if !seen.insert(id.clone()) {
+                return Err(Error::DuplicateItem(id.clone()));
             }
+            groups[index].push(id.clone());
         }
     }
     Ok(groups)
 }
 
-pub fn validate_layout(
-    layout: Option<&Layout>,
-    items: &[(String, Item)],
-) -> Result<Vec<String>, Error> {
+pub fn validate_layout(layout: &Layout, items: &[(String, Item)]) -> Result<Vec<String>, Error> {
     Ok(validate_layout_groups(layout, items)?
         .into_iter()
         .flatten()
@@ -304,27 +292,21 @@ mod tests {
         }
     }
     #[test]
-    fn default_layout_keeps_declaration_order() {
+    fn explicit_layout_keeps_configured_order() {
+        let layout = Layout {
+            right: vec!["a.x".into(), "b.y".into()],
+            ..Layout::default()
+        };
         let got =
-            validate_layout(None, &[("a".into(), item("x")), ("b".into(), item("y"))]).unwrap();
+            validate_layout(&layout, &[("a".into(), item("x")), ("b".into(), item("y"))]).unwrap();
         assert_eq!(got, ["a.x", "b.y"]);
     }
     #[test]
-    fn default_layout_groups_by_position_and_preserves_declaration_order() {
-        let mut left = item("first");
-        left.position = Position::Left;
-        let mut center = item("middle");
-        center.position = Position::Center;
-        let got = validate_layout(
-            None,
-            &[
-                ("p".into(), item("right")),
-                ("p".into(), left),
-                ("p".into(), center),
-            ],
-        )
-        .unwrap();
-        assert_eq!(got, ["p.first", "p.middle", "p.right"]);
+    fn missing_layout_is_empty() {
+        assert_eq!(
+            validate_layout(&Layout::default(), &[("a".into(), item("x"))]).unwrap(),
+            Vec::<String>::new()
+        );
     }
     #[test]
     fn explicit_layout_rejects_unknown_and_duplicates() {
@@ -334,7 +316,7 @@ mod tests {
             ..Layout::default()
         };
         assert!(matches!(
-            validate_layout(Some(&l), &items),
+            validate_layout(&l, &items),
             Err(Error::DuplicateItem(_))
         ));
     }
@@ -350,7 +332,7 @@ mod tests {
             ..Layout::default()
         };
         assert_eq!(
-            validate_layout_groups(Some(&layout), &items).unwrap()[0],
+            validate_layout_groups(&layout, &items).unwrap()[0],
             ["p.a", "p.b"]
         );
     }

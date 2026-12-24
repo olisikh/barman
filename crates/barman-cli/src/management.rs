@@ -1243,4 +1243,22 @@ mod tests {
         assert_eq!(candidate.config.layout.center, ["clock.hidden"]);
         assert_eq!(candidate.config.layout.right, ["clock.time"]);
     }
+    #[test]
+    fn remove_keeps_plugin_cache_directory() {
+        let fixture = Fixture::new();
+        let candidate = prepare(&fixture.config(), &fixture.operation()).unwrap();
+        candidate.publication.commit().unwrap();
+        let cache_dir = fixture.0.join(".barman-test-cache/clock");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("downloaded.aiff"), b"cached audio").unwrap();
+
+        let removal =
+            prepare(&fixture.config(), &Operation::Remove { id: "clock".into() }).unwrap();
+        removal.publication.commit().unwrap();
+        assert_eq!(
+            fs::read(cache_dir.join("downloaded.aiff")).unwrap(),
+            b"cached audio",
+            "plugin removal must not delete the plugin cache directory"
+        );
+    }
 }

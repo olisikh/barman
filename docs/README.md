@@ -8,7 +8,7 @@
 
 **Still unverified or incomplete:** a blocked plugin native call cannot be killed; dropping/retiring its worker is nonblocking, not termination. Milestone 5 package-management acceptance was verified with Git fixtures and the installed release binary; Barman provides no credential-helper or private-repository authentication, so a private source that Git cannot fetch is rejected without loading. Minimum macOS version selection remains future work. Milestone 4's login startup, server controls, staged reload, and recovery paths were verified, including a real logout/login.
 
-**Current work:** milestone 7, multi-line rows, is complete (core/plugin/renderer rows, tests, and isolated visual host checks passed). Milestone 6 styling/interaction remains complete; the design is recorded in [ADR 0001](adr/0001-widget-styling-and-interaction.md). Next is milestone 8, plugin resource and cache directories; MVP hardening is milestone 9 (see [roadmap](roadmap.md)).
+**Current work:** milestones 7 (multi-line rows) and 8 (plugin resource and cache directories) are complete. Milestone 6 styling/interaction remains complete; the design is recorded in [ADR 0001](adr/0001-widget-styling-and-interaction.md). Next is milestone 9, MVP hardening and daily-use trial (see [roadmap](roadmap.md)).
 
 ## Roadmap and references
 

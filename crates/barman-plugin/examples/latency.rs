@@ -1,4 +1,4 @@
-use barman_plugin::load_parallel;
+use barman_plugin::load_parallel_with_cache_root;
 use std::{
     env, fs,
     process::Command,
@@ -46,7 +46,8 @@ return {
         .map(|n| n.get())
         .unwrap_or(1);
     let startup_started = Instant::now();
-    let mut handles = load_parallel(inputs, workers)
+    let cache_root = root.join("cache");
+    let mut handles = load_parallel_with_cache_root(inputs, workers, &cache_root)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let startup = startup_started.elapsed();

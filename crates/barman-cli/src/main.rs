@@ -10,7 +10,9 @@ mod server;
 #[cfg(test)]
 use barman_core::load_config;
 use barman_core::{resolve_path, Config, Error, Item, Manifest};
-use barman_plugin::{load_parallel, PluginHandle};
+#[cfg(not(test))]
+use barman_plugin::load_parallel;
+use barman_plugin::PluginHandle;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -571,12 +573,20 @@ fn inspect_config_with_paths(
         .iter()
         .map(|(_, path, settings)| (path.clone(), settings.clone()))
         .collect();
-    let results = load_parallel(
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    #[cfg(test)]
+    let results = barman_plugin::load_parallel_with_cache_root(
         inputs,
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1),
+        workers,
+        &config_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(".barman-test-cache"),
     );
+    #[cfg(not(test))]
+    let results = load_parallel(inputs, workers);
     let mut runtimes = Vec::new();
     let mut all_items = Vec::<(String, Item)>::new();
     for ((slot_index, _, _), result) in eligible.into_iter().zip(results) {
@@ -810,7 +820,11 @@ mod tests {
                 format!("id='{name}'\nversion='1'\napi_version=1\n"),
             )
             .unwrap();
-            std::fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+            std::fs::write(
+                package.join("init.lua"),
+                "return {init=function(s,c) local f=assert(io.open(c.cache_dir..'/context.txt','w')); f:write(c.package_dir..'\\n'..c.cache_dir); f:close() end, items={{id='item'}}}",
+            )
+            .unwrap();
         }
         let path = root.join("config.toml");
         std::fs::write(&path, "packages=['first','second']\n").unwrap();
@@ -825,6 +839,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("first"), Some("second")]
         );
+        let canonical_root = root.canonicalize().unwrap();
+        for name in ["first", "second"] {
+            let cache_dir = canonical_root.join(".barman-test-cache").join(name);
+            let context = std::fs::read_to_string(cache_dir.join("context.txt")).unwrap();
+            let lines: Vec<_> = context.lines().collect();
+            assert_eq!(
+                lines,
+                vec![
+                    canonical_root.join(name).display().to_string(),
+                    cache_dir.display().to_string()
+                ]
+            );
+        }
         drop(local);
         let supplied = inspect_config_with_paths(
             &config,
@@ -880,7 +907,7 @@ mod tests {
         .unwrap();
         fs::write(
             work.join("init.lua"),
-            "return {items={{id='alpha'},{id='beta'}}}",
+            "return {init=function(s,c) local f=assert(io.open(c.cache_dir..'/context.txt','w')); f:write(c.package_dir..'\\n'..c.cache_dir); f:close() end, items={{id='alpha'},{id='beta'}}}",
         )
         .unwrap();
         run(&work, &["add", "."]);
@@ -903,6 +930,18 @@ mod tests {
         packages::with_test_rewrite("https://github.com/test/package.git", &repo, || {
             let mut candidate = load_candidate(&config_path).unwrap();
             assert_eq!(candidate.groups[2].len(), 2);
+            let canonical_root = root.canonicalize().unwrap();
+            let cache_dir = canonical_root.join(".barman-test-cache/fixture");
+            let context = fs::read_to_string(cache_dir.join("context.txt")).unwrap();
+            let lines: Vec<_> = context.lines().collect();
+            assert_eq!(lines.len(), 2);
+            let git_package_dir = PathBuf::from(lines[0]);
+            assert!(git_package_dir.is_absolute());
+            assert_eq!(git_package_dir, git_package_dir.canonicalize().unwrap());
+            assert!(
+                git_package_dir.starts_with(canonical_root.join(".config.toml.barman-packages"))
+            );
+            assert_eq!(Path::new(lines[1]), cache_dir);
             let lock = root.join(".config.toml.barman.lock");
             assert!(!lock.exists());
             candidate.publication.take().unwrap().commit().unwrap();
@@ -934,6 +973,11 @@ mod tests {
             fs::rename(&repo, root.join("offline.git")).unwrap();
             let offline = load_candidate(&config_path).unwrap();
             assert_eq!(offline.groups[2].len(), 2);
+            let offline_context = fs::read_to_string(cache_dir.join("context.txt")).unwrap();
+            assert_eq!(
+                offline_context.lines().next(),
+                Some(git_package_dir.to_string_lossy().as_ref())
+            );
             drop(offline);
         });
         let _ = Command::new("chmod")

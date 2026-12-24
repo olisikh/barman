@@ -3,8 +3,9 @@ pub mod seed;
 use barman_core::{load_manifest, IconSpec, Item, ItemUpdate, Manifest, PluginEvent};
 use mlua::{Function, HookTriggers, Lua, LuaSerdeExt, Value, VmState};
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    env, fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
 };
 use thiserror::Error;
 
@@ -46,11 +47,23 @@ pub enum PluginError {
     Lua { package: String, message: String },
     #[error("plugin `{package}` has invalid declaration: {message}")]
     Declaration { package: String, message: String },
+    #[error("plugin cache directory: {0}")]
+    Cache(String),
+    #[error("plugin `{package}` context error: {message}")]
+    Context { package: String, message: String },
 }
+#[derive(Clone, Debug)]
+pub struct PluginContext {
+    pub plugin_id: String,
+    pub package_dir: PathBuf,
+    pub cache_dir: PathBuf,
+}
+
 #[derive(Debug)]
 pub struct PluginRuntime {
     pub manifest: Manifest,
     pub items: Vec<Item>,
+    pub context: PluginContext,
     lua: Lua,
     on_event: Option<Function>,
     handlers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Function>>,
@@ -58,8 +71,147 @@ pub struct PluginRuntime {
     instruction_counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+fn cache_root_from(
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(xdg) = xdg_cache_home {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return Ok(path.join("barman"));
+        }
+    }
+    let home = home.ok_or("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".cache").join("barman"))
+}
+
+fn cache_root_from_env() -> Result<PathBuf, String> {
+    let xdg = env::var_os("XDG_CACHE_HOME");
+    let home = env::var_os("HOME");
+    cache_root_from(xdg.as_deref(), home.as_deref())
+}
+
+pub fn default_cache_root() -> Result<PathBuf, PluginError> {
+    cache_root_from_env().map_err(PluginError::Cache)
+}
+
+fn validate_cache_component(plugin_id: &str) -> Result<(), String> {
+    if plugin_id.is_empty()
+        || plugin_id == "."
+        || plugin_id == ".."
+        || plugin_id.starts_with('.')
+        || plugin_id
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == '\0')
+    {
+        return Err(format!(
+            "unsafe package ID `{plugin_id}` cannot be used as a cache directory name"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path, owner_uid: u32, label: &str) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            builder.mode(0o700);
+            builder
+                .create(path)
+                .map_err(|error| format!("cannot create {label} {}: {error}", path.display()))?;
+            fs::symlink_metadata(path)
+                .map_err(|error| format!("cannot inspect {label} {}: {error}", path.display()))?
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect {label} {}: {error}",
+                path.display()
+            ))
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(format!("{label} {} must not be a symlink", path.display()));
+    }
+    if !metadata.is_dir() {
+        return Err(format!("{label} {} must be a directory", path.display()));
+    }
+    if metadata.uid() != owner_uid {
+        return Err(format!(
+            "{label} {} is not owned by the current user",
+            path.display()
+        ));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("cannot secure {label} {}: {error}", path.display()))?;
+    Ok(())
+}
+
+fn prepare_cache_dir(cache_root: &Path, plugin_id: &str) -> Result<PathBuf, String> {
+    validate_cache_component(plugin_id)?;
+    if !cache_root.is_absolute() {
+        return Err(format!(
+            "cache root {} must be an absolute path",
+            cache_root.display()
+        ));
+    }
+    let owner_uid = unsafe { libc::geteuid() };
+    ensure_private_dir(cache_root, owner_uid, "plugin cache root")?;
+    let root = fs::canonicalize(cache_root).map_err(|error| {
+        format!(
+            "cannot resolve cache root {}: {error}",
+            cache_root.display()
+        )
+    })?;
+    let cache_dir = root.join(plugin_id);
+    ensure_private_dir(&cache_dir, owner_uid, "plugin cache directory")?;
+    let cache_dir = fs::canonicalize(&cache_dir).map_err(|error| {
+        format!(
+            "cannot resolve plugin cache directory {}: {error}",
+            cache_dir.display()
+        )
+    })?;
+    if !cache_dir.starts_with(&root) {
+        return Err(format!(
+            "plugin cache directory {} escapes cache root {}",
+            cache_dir.display(),
+            root.display()
+        ));
+    }
+    Ok(cache_dir)
+}
+
+fn entrypoint_is_safe(entrypoint: &str) -> bool {
+    if entrypoint.is_empty() {
+        return false;
+    }
+    let path = Path::new(entrypoint);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
 pub fn load(path: &Path, settings: Option<&toml::Value>) -> Result<PluginRuntime, PluginError> {
-    let manifest = load_manifest(&path.join("plugin.toml"))?;
+    let cache_root = default_cache_root()?;
+    load_with_cache_root(path, settings, &cache_root)
+}
+
+pub fn load_with_cache_root(
+    path: &Path,
+    settings: Option<&toml::Value>,
+    cache_root: &Path,
+) -> Result<PluginRuntime, PluginError> {
+    let package_dir = fs::canonicalize(path).map_err(|error| PluginError::Declaration {
+        package: "<package>".into(),
+        message: format!(
+            "cannot resolve package directory {}: {error}",
+            path.display()
+        ),
+    })?;
+    let manifest = load_manifest(&package_dir.join("plugin.toml"))?;
     if manifest.id.is_empty() {
         return Err(PluginError::Declaration {
             package: "<manifest>".into(),
@@ -74,7 +226,26 @@ pub fn load(path: &Path, settings: Option<&toml::Value>) -> Result<PluginRuntime
         }
         .into());
     }
-    let entry = path.join(&manifest.entrypoint);
+    if !entrypoint_is_safe(&manifest.entrypoint) {
+        return Err(decl(
+            &manifest.id,
+            format!(
+                "entrypoint `{}` must stay inside the package directory",
+                manifest.entrypoint
+            ),
+        ));
+    }
+    let cache_dir =
+        prepare_cache_dir(cache_root, &manifest.id).map_err(|message| PluginError::Context {
+            package: manifest.id.clone(),
+            message,
+        })?;
+    let context = PluginContext {
+        plugin_id: manifest.id.clone(),
+        package_dir: package_dir.clone(),
+        cache_dir,
+    };
+    let entry = package_dir.join(&manifest.entrypoint);
     let source = fs::read_to_string(&entry).map_err(|e| PluginError::Declaration {
         package: manifest.id.clone(),
         message: format!("cannot read {}: {e}", entry.display()),
@@ -109,11 +280,27 @@ pub fn load(path: &Path, settings: Option<&toml::Value>) -> Result<PluginRuntime
     instructions.store(0, std::sync::atomic::Ordering::Relaxed);
     let config = merge_settings(&manifest, settings);
     if let Some(init) = init {
-        init.call::<()>(lua.to_value(&config).map_err(|e| decl(&manifest.id, e))?)
-            .map_err(|e| PluginError::Lua {
-                package: manifest.id.clone(),
-                message: e.to_string(),
-            })?;
+        let lua_context = lua.create_table().map_err(|e| decl(&manifest.id, e))?;
+        lua_context
+            .set("plugin_id", context.plugin_id.as_str())
+            .map_err(|e| decl(&manifest.id, e))?;
+        lua_context
+            .set(
+                "package_dir",
+                context.package_dir.to_string_lossy().as_ref(),
+            )
+            .map_err(|e| decl(&manifest.id, e))?;
+        lua_context
+            .set("cache_dir", context.cache_dir.to_string_lossy().as_ref())
+            .map_err(|e| decl(&manifest.id, e))?;
+        init.call::<()>((
+            lua.to_value(&config).map_err(|e| decl(&manifest.id, e))?,
+            lua_context,
+        ))
+        .map_err(|e| PluginError::Lua {
+            package: manifest.id.clone(),
+            message: e.to_string(),
+        })?;
     }
     let raw_items: Value = exported
         .raw_get("items")
@@ -169,6 +356,7 @@ pub fn load(path: &Path, settings: Option<&toml::Value>) -> Result<PluginRuntime
     Ok(PluginRuntime {
         manifest,
         items,
+        context,
         lua,
         on_event,
         handlers,
@@ -538,7 +726,22 @@ pub fn load_parallel(
     inputs: Vec<(PathBuf, Option<toml::Value>)>,
     workers: usize,
 ) -> Vec<Result<PluginHandle, PluginError>> {
+    match cache_root_from_env() {
+        Ok(root) => load_parallel_with_cache_root(inputs, workers, &root),
+        Err(message) => inputs
+            .into_iter()
+            .map(|_| Err(PluginError::Cache(message.clone())))
+            .collect(),
+    }
+}
+
+pub fn load_parallel_with_cache_root(
+    inputs: Vec<(PathBuf, Option<toml::Value>)>,
+    workers: usize,
+    cache_root: &Path,
+) -> Vec<Result<PluginHandle, PluginError>> {
     let workers = workers.max(1);
+    let cache_root = cache_root.to_path_buf();
     let mut output = Vec::with_capacity(inputs.len());
     let startup_gate = process_startup_gate();
     for batch in inputs.chunks(workers) {
@@ -555,12 +758,13 @@ pub fn load_parallel(
                 };
                 let path = path.clone();
                 let settings = settings.clone();
+                let cache_root = cache_root.clone();
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
                 let (command_tx, command_rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
                 let event_result: EventResult = std::sync::Arc::default();
                 let worker_result = event_result.clone();
                 let worker = std::thread::spawn(move || {
-                    let loaded = load(&path, settings.as_ref());
+                    let loaded = load_with_cache_root(&path, settings.as_ref(), &cache_root);
                     // The gate bounds abandoned startup calls, not healthy plugin
                     // workers which have completed initialization.
                     drop(permit);
@@ -660,6 +864,28 @@ pub fn load_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_cache_root(path: &Path) -> PathBuf {
+        path.join(".test-cache")
+    }
+
+    fn test_load(
+        path: &Path,
+        settings: Option<&toml::Value>,
+    ) -> Result<PluginRuntime, PluginError> {
+        crate::load_with_cache_root(path, settings, &test_cache_root(path))
+    }
+
+    fn test_load_parallel(
+        inputs: Vec<(PathBuf, Option<toml::Value>)>,
+        workers: usize,
+    ) -> Vec<Result<PluginHandle, PluginError>> {
+        let root = inputs
+            .first()
+            .map(|(path, _)| test_cache_root(path))
+            .unwrap_or_else(|| std::env::temp_dir().join("barman-plugin-test-cache"));
+        crate::load_parallel_with_cache_root(inputs, workers, &root)
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -745,7 +971,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let result = load(&path, Some(&settings));
+        let result = test_load(&path, Some(&settings));
         let _ = fs::remove_dir_all(path);
         result.unwrap();
     }
@@ -797,7 +1023,7 @@ mod tests {
             handlers={ x={ click=function(e) return {{id='x', text=e.type}} end } }
         }"#,
         );
-        let mut r = load(&p, None).unwrap();
+        let mut r = test_load(&p, None).unwrap();
         assert_eq!(r.items[0].text, "hello");
         assert_eq!(
             r.event(&PluginEvent::tick()).unwrap()[0].text.as_deref(),
@@ -846,7 +1072,7 @@ mod tests {
                 end,
             }"#,
         );
-        let mut runtime = load(&p, None).unwrap();
+        let mut runtime = test_load(&p, None).unwrap();
         let stats = &runtime.items[0];
         assert_eq!(stats.rows.as_ref().unwrap().len(), 3);
         assert_eq!(stats.style.width, Some(58));
@@ -877,7 +1103,7 @@ mod tests {
             "{ id = 'x', rows = { { text = 'row', style = { foreground = 'red' } } } }",
         ] {
             let p = package(&format!("return {{ items = {{ {declaration} }} }}"));
-            assert!(load(&p, None).is_err(), "should reject {declaration}");
+            assert!(test_load(&p, None).is_err(), "should reject {declaration}");
             let _ = fs::remove_dir_all(p);
         }
     }
@@ -933,7 +1159,7 @@ mod tests {
     #[test]
     fn bounded_async_event_delivery_returns_updates_without_blocking_callers() {
         let p = package("return {items={{id='x', text='start'}}, on_event=function(e) return {{id='x', text=e.type}} end}");
-        let mut handles = load_parallel(vec![(p.clone(), None)], 1);
+        let mut handles = test_load_parallel(vec![(p.clone(), None)], 1);
         let handle = handles.pop().unwrap().unwrap();
         assert!(handle.try_event("tick").unwrap());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -955,7 +1181,7 @@ mod tests {
     #[test]
     fn item_handler_dispatches_structured_event() {
         let p = package("return {items={{id='count', text='click me'}}, handlers={count={click=function(e) return {{id='count', text='clicks ' .. e.button}} end}}}");
-        let mut handles = load_parallel(vec![(p.clone(), None)], 1);
+        let mut handles = test_load_parallel(vec![(p.clone(), None)], 1);
         let handle = handles.pop().unwrap().unwrap();
         let event = PluginEvent {
             kind: "click".into(),
@@ -979,7 +1205,7 @@ mod tests {
             "return {items={{id='y'}}, on_event=function() return {{id='y', text='alive'}} end}",
         );
         let mut handles =
-            load_parallel(vec![(bad_path.clone(), None), (good_path.clone(), None)], 2);
+            test_load_parallel(vec![(bad_path.clone(), None), (good_path.clone(), None)], 2);
         let bad = handles.remove(0).unwrap();
         let good = handles.remove(0).unwrap();
         assert!(bad.try_event("tick").unwrap());
@@ -1015,7 +1241,7 @@ mod tests {
             "id='test'\nversion='1.0'\napi_version=2\n",
         )
         .unwrap();
-        assert!(load(&p, None)
+        assert!(test_load(&p, None)
             .err()
             .unwrap()
             .to_string()
@@ -1025,7 +1251,7 @@ mod tests {
     #[test]
     fn lua_failure_is_local_error() {
         let p = package("error('bad')");
-        assert!(load(&p, None).is_err());
+        assert!(test_load(&p, None).is_err());
         let _ = fs::remove_dir_all(p);
     }
     #[test]
@@ -1034,7 +1260,7 @@ mod tests {
             "local item={id='x'}; return {init=function(s) item.text=s.format end, items={item}}",
         );
         let settings: toml::Value = toml::from_str("format='user'").unwrap();
-        let runtime = load(&p, Some(&settings)).unwrap();
+        let runtime = test_load(&p, Some(&settings)).unwrap();
         assert_eq!(runtime.items[0].text, "user");
         let _ = fs::remove_dir_all(p);
     }
@@ -1083,7 +1309,7 @@ mod tests {
     #[test]
     fn declaration_decode_uses_raw_tables_not_metatables() {
         let p = package("local mt={__index=function() while true do end end}; local item=setmetatable({id='x'}, mt); local items=setmetatable({item}, mt); return setmetatable({items=items}, mt)");
-        let runtime = load(&p, None).unwrap();
+        let runtime = test_load(&p, None).unwrap();
         assert_eq!(runtime.items.len(), 1);
         drop(runtime);
         let _ = fs::remove_dir_all(p);
@@ -1091,7 +1317,7 @@ mod tests {
     #[test]
     fn instruction_hook_stops_lua_loop() {
         let p = package("while true do end");
-        let error = load(&p, None).err().unwrap().to_string();
+        let error = test_load(&p, None).err().unwrap().to_string();
         assert!(error.contains("instruction budget exceeded"), "{error}");
         let _ = fs::remove_dir_all(p);
     }
@@ -1100,7 +1326,7 @@ mod tests {
         let p = package(
             "return {items={{id='x'}}, on_event=function(e) return {{id='x', text=e.type}} end}",
         );
-        let mut results = load_parallel(vec![(p.clone(), None)], 1);
+        let mut results = test_load_parallel(vec![(p.clone(), None)], 1);
         let mut handle = results.remove(0).unwrap();
         assert_eq!(
             handle.event("refresh").unwrap()[0].text.as_deref(),
@@ -1109,10 +1335,288 @@ mod tests {
         handle.shutdown().unwrap();
         let _ = fs::remove_dir_all(p);
     }
+    fn temp_fixture(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "barman-plugin-{name}-{}-{:?}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn cache_root_resolution_honors_absolute_xdg_then_home() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            cache_root_from(Some(OsStr::new("/tmp/xdg")), Some(OsStr::new("/home/u"))).unwrap(),
+            PathBuf::from("/tmp/xdg/barman")
+        );
+        assert_eq!(
+            cache_root_from(Some(OsStr::new("relative")), Some(OsStr::new("/home/u"))).unwrap(),
+            PathBuf::from("/home/u/.cache/barman")
+        );
+        assert_eq!(
+            cache_root_from(None, Some(OsStr::new("/home/u"))).unwrap(),
+            PathBuf::from("/home/u/.cache/barman")
+        );
+        assert!(cache_root_from(Some(OsStr::new("relative")), None).is_err());
+        assert!(cache_root_from(None, None).is_err());
+    }
+
+    #[test]
+    fn cache_directory_rejects_unsafe_ids_symlinks_files_and_foreign_owners() {
+        let root = temp_fixture("cache-security");
+        for id in ["", ".", "..", ".hidden", "a/b", "a\\b", "a\0b"] {
+            let error = prepare_cache_dir(&root, id).unwrap_err();
+            assert!(error.contains("unsafe package ID"), "{id}: {error}");
+        }
+
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let root_link = root.join("root-link");
+        std::os::unix::fs::symlink(&target, &root_link).unwrap();
+        let error = prepare_cache_dir(&root_link, "demo").unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+
+        let cache_root = root.join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let plugin_link = cache_root.join("demo");
+        std::os::unix::fs::symlink(&target, &plugin_link).unwrap();
+        let error = prepare_cache_dir(&cache_root, "demo").unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        fs::remove_file(&plugin_link).unwrap();
+
+        fs::write(&plugin_link, "not a directory").unwrap();
+        let error = prepare_cache_dir(&cache_root, "demo").unwrap_err();
+        assert!(error.contains("must be a directory"), "{error}");
+        fs::remove_file(&plugin_link).unwrap();
+
+        let current_uid = unsafe { libc::geteuid() };
+        let foreign = cache_root.join("foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        let error = ensure_private_dir(&foreign, current_uid.wrapping_add(1), "test directory")
+            .unwrap_err();
+        assert!(error.contains("not owned by the current user"), "{error}");
+
+        fs::set_permissions(&foreign, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&foreign, current_uid, "test directory").unwrap();
+        let mode = fs::metadata(&foreign).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_receives_canonical_package_and_cache_context_and_callbacks_capture_it() {
+        let path = package(
+            r#"local ctx
+            local function copy(src, dst)
+                local input = assert(io.open(src, 'rb'))
+                local content = input:read('*a')
+                input:close()
+                local output = assert(io.open(dst, 'wb'))
+                output:write(content)
+                output:close()
+            end
+            return {
+                init = function(config, context)
+                    ctx = context
+                    assert(context.plugin_id == 'test')
+                    assert(type(context.package_dir) == 'string')
+                    assert(type(context.cache_dir) == 'string')
+                    assert(context.package_dir:sub(1, 1) == '/')
+                    assert(context.cache_dir:sub(1, 1) == '/')
+                    copy(context.package_dir .. '/assets/info.txt', context.cache_dir .. '/info-copy.txt')
+                end,
+                items = {{ id = 'x' }},
+                on_event = function(event)
+                    return {{ id = 'x', text = ctx.package_dir .. '|' .. ctx.cache_dir .. '|' .. ctx.plugin_id }}
+                end,
+                handlers = {
+                    x = {
+                        click = function(event)
+                            return {{ id = 'x', text = ctx.cache_dir }}
+                        end,
+                    },
+                },
+            }"#,
+        );
+        let assets = path.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("info.txt"), "bundled").unwrap();
+        let cache_root = path.parent().unwrap().join(format!(
+            "barman-context-cache-{}-{}",
+            std::process::id(),
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let mut runtime = crate::load_with_cache_root(&path, None, &cache_root).unwrap();
+        let context = runtime.context.clone();
+        assert_eq!(context.plugin_id, "test");
+        assert_eq!(context.package_dir, path.canonicalize().unwrap());
+        assert_eq!(
+            context.cache_dir,
+            cache_root.canonicalize().unwrap().join("test")
+        );
+        assert_eq!(
+            fs::read_to_string(context.cache_dir.join("info-copy.txt")).unwrap(),
+            "bundled"
+        );
+        let update = runtime.event(&PluginEvent::tick()).unwrap();
+        let expected = format!(
+            "{}|{}|test",
+            context.package_dir.display(),
+            context.cache_dir.display()
+        );
+        assert_eq!(update[0].text.as_deref(), Some(expected.as_str()));
+        let clicked = runtime.event(&PluginEvent::item("click", "x")).unwrap();
+        assert_eq!(
+            clicked[0].text.as_deref(),
+            Some(context.cache_dir.to_string_lossy().as_ref())
+        );
+        let mode = fs::metadata(&context.cache_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn bundled_asset_cache_reuse_and_nonblocking_command_workflow() {
+        let root = temp_fixture("assets-workflow");
+        let plugin_dir = root.join("plugin");
+        let assets = plugin_dir.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(
+            plugin_dir.join("plugin.toml"),
+            "id='asset-demo'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(assets.join("asset.txt"), "v1").unwrap();
+        let lua = r#"
+            local ctx
+            local function read_file(path)
+                local input = assert(io.open(path, 'rb'))
+                local content = input:read('*a')
+                input:close()
+                return content
+            end
+            local function write_file(path, content)
+                local output = assert(io.open(path, 'wb'))
+                output:write(content)
+                output:close()
+            end
+            return {
+                init = function(settings, context)
+                    ctx = context
+                    local cached = context.cache_dir .. '/asset.txt'
+                    local probe = io.open(cached, 'rb')
+                    if probe then
+                        probe:close()
+                    else
+                        write_file(cached, read_file(context.package_dir .. '/assets/asset.txt'))
+                    end
+                    local script = context.cache_dir .. '/play.sh'
+                    write_file(script, '#!/bin/sh\nsleep 0.2\nprintf done > ' .. context.cache_dir .. '/played.marker\n')
+                    os.execute('nohup /bin/sh "' .. script .. '" >/dev/null 2>&1 &')
+                end,
+                items = {{ id = 'status' }},
+                on_event = function(event)
+                    return {{ id = 'status', text = read_file(ctx.cache_dir .. '/asset.txt') }}
+                end,
+            }
+        "#;
+        fs::write(plugin_dir.join("init.lua"), lua).unwrap();
+        let before = snapshot_tree(&plugin_dir);
+        let cache_root = root.join("cache");
+        let runtime = crate::load_with_cache_root(&plugin_dir, None, &cache_root).unwrap();
+        let cache_dir = runtime.context.cache_dir.clone();
+        assert_eq!(
+            cache_dir,
+            cache_root.canonicalize().unwrap().join("asset-demo")
+        );
+        assert_eq!(
+            fs::read_to_string(cache_dir.join("asset.txt")).unwrap(),
+            "v1"
+        );
+        assert_eq!(
+            snapshot_tree(&plugin_dir),
+            before,
+            "package must remain untouched"
+        );
+        assert!(
+            !cache_dir.join("played.marker").exists(),
+            "command should return before the background marker is written"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if fs::read_to_string(cache_dir.join("played.marker"))
+                .ok()
+                .as_deref()
+                == Some("done")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nonblocking background command did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // Simulate an updated package revision: the cached download is reused offline.
+        fs::write(assets.join("asset.txt"), "v2").unwrap();
+        let mut reloaded = crate::load_with_cache_root(&plugin_dir, None, &cache_root).unwrap();
+        assert_eq!(reloaded.context.cache_dir, cache_dir);
+        assert_eq!(
+            reloaded.event(&PluginEvent::tick()).unwrap()[0]
+                .text
+                .as_deref(),
+            Some("v1")
+        );
+        assert_eq!(
+            fs::read_to_string(cache_dir.join("asset.txt")).unwrap(),
+            "v1"
+        );
+        drop(runtime);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn snapshot_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn collect(
+            root: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+        ) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(root, &path, out);
+                } else {
+                    out.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        collect(root, root, &mut out);
+        out
+    }
+
     #[test]
     fn invalid_item_color_is_rejected_before_rendering() {
         let p = package("return {items={{id='x', foreground='not-a-color'}}}");
-        let error = load(&p, None).unwrap_err().to_string();
+        let error = test_load(&p, None).unwrap_err().to_string();
         assert!(error.contains("foreground must be a #RRGGBB"), "{error}");
         let _ = fs::remove_dir_all(p);
     }
@@ -1120,7 +1624,7 @@ mod tests {
     #[test]
     fn duplicate_item_declarations_are_rejected() {
         let p = package("return {items={{id='x'}, {id='x'}}}");
-        assert!(load(&p, None)
+        assert!(test_load(&p, None)
             .unwrap_err()
             .to_string()
             .contains("duplicate item ID"));

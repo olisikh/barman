@@ -9,8 +9,12 @@ The canonical host-rendered unit declared by a plugin, with a stable ID, content
 _Avoid_: Widget when referring to the plugin or host contract; use **Item**.
 
 **Widget**:
-The user-facing synonym for an **Item**, used by CLI commands such as `barman plugin widgets` and by layout terminology.
+The user-facing synonym for an **Item**, used by CLI commands such as `barman config layout select` and by layout terminology.
 _Avoid_: Using Widget in plugin API contracts; use **Item**.
+
+**Layout**:
+The user-owned ordered membership of the bar, stored as left, center, and right item-ID arrays; its order is the rendered order.
+_Avoid_: Implicit or automatically reflowed ordering.
 
 **Qualified item ID**:
 The user-facing identifier `<plugin-id>.<item-id>` used by layout and style overrides.

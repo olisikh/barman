@@ -975,7 +975,7 @@ unsafe fn measure_leaf(
             let (width, height) = measure_text(text, &text_font);
             Ok(ContentMetrics {
                 width: width + 2.0,
-                height: height + 2.0,
+                height,
             })
         }
         LeafRef::Icon { icon, .. } => {
@@ -991,7 +991,7 @@ unsafe fn measure_leaf(
                     let (width, height) = measure_text(&glyph, &icon_font);
                     Ok(ContentMetrics {
                         width: width + 2.0,
-                        height: height + 2.0,
+                        height,
                     })
                 }
                 IconContent::SfSymbol(_) | IconContent::Image(_) => Ok(ContentMetrics {
@@ -1191,10 +1191,7 @@ unsafe fn update_leaf_view(
     view.icon_label.setHidden(true);
     view.icon_image.setHidden(true);
     view.text_label.setHidden(true);
-    let content_frame = NSRect::new(
-        NSPoint::new(0.0, -1.25),
-        NSSize::new(frame.size.width, frame.size.height),
-    );
+    let content_frame = frame;
     let text_color = color(&resolved.foreground);
     let icon_color = color(resolved.icon_color.as_ref().unwrap_or(&resolved.foreground));
     match leaf {

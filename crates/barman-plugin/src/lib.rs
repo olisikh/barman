@@ -294,6 +294,24 @@ pub fn load_with_cache_root(
         lua_context
             .set("cache_dir", context.cache_dir.to_string_lossy().as_ref())
             .map_err(|e| decl(&manifest.id, e))?;
+        let run_command = lua
+            .create_function(|_, command: String| {
+                let output = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .output();
+                match output {
+                    Ok(output) => Ok((
+                        String::from_utf8_lossy(&output.stdout).into_owned(),
+                        output.status.success(),
+                    )),
+                    Err(_) => Ok((String::new(), false)),
+                }
+            })
+            .map_err(|e| decl(&manifest.id, e))?;
+        lua_context
+            .set("run", run_command)
+            .map_err(|e| decl(&manifest.id, e))?;
         init.call::<()>((
             lua.to_value(&config).map_err(|e| decl(&manifest.id, e))?,
             lua_context,
@@ -1477,6 +1495,9 @@ mod tests {
                     assert(type(context.cache_dir) == 'string')
                     assert(context.package_dir:sub(1, 1) == '/')
                     assert(context.cache_dir:sub(1, 1) == '/')
+                    assert(type(context.run) == 'function')
+                    local out, ok = context.run('printf barman-ctx')
+                    assert(ok and out == 'barman-ctx')
                     copy(context.package_dir .. '/assets/info.txt', context.cache_dir .. '/info-copy.txt')
                 end,
                 items = {{ id = 'x' }},

@@ -390,3 +390,87 @@ fn config_check_reports_unknown_style_override_and_invalid_style() {
         "{stderr}"
     );
 }
+
+#[test]
+fn layered_defaults_apply_beneath_user_config_and_cli_edits_materialize_layout() {
+    let root = TempDir::new();
+    let healthy = root.path().join("healthy");
+    fs::create_dir_all(&healthy).unwrap();
+    fs::write(
+        healthy.join("plugin.toml"),
+        "id='healthy'\nversion='1'\napi_version=1\n[defaults]\nflag=false\n",
+    )
+    .unwrap();
+    fs::write(
+        healthy.join("init.lua"),
+        "return {init=function(c) assert(c.flag==true) end, items={{id='item', content={type='text', text='ready'}}}}",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("default.toml"),
+        "packages=['healthy']\n[bar]\nheight=30\n[plugins.healthy]\nflag=true\n[layout]\nleft=['healthy.item']\n",
+    )
+    .unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "# user override only\n[bar]\npadding=4\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args([
+            "config",
+            "layout",
+            "show",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("left:\n  healthy.item\n"), "{stdout}");
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "show", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let raw = String::from_utf8_lossy(&output.stdout);
+    assert!(raw.contains("# user override only"), "{raw}");
+    assert!(
+        !raw.contains("packages"),
+        "config show must print raw user config: {raw}"
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args([
+            "config",
+            "layout",
+            "move",
+            "healthy.item",
+            "right",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let updated = fs::read_to_string(&config).unwrap();
+    assert!(updated.contains("# user override only"), "{updated}");
+    assert!(updated.contains("right"), "{updated}");
+    assert!(updated.contains("healthy.item"), "{updated}");
+}

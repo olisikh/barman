@@ -318,27 +318,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_view_serializes_multi_row_items() {
+    fn config_view_serializes_content_trees() {
         let report = crate::Report {
             packages: vec![crate::PackageReport {
                 id: Some("demo".into()),
                 path: "demo".into(),
                 items: vec![barman_core::Item {
                     id: "stats".into(),
-                    rows: Some(vec![
-                        barman_core::Row {
-                            text: "one".into(),
-                            ..Default::default()
-                        },
-                        barman_core::Row {
-                            text: "two".into(),
-                            ..Default::default()
-                        },
-                        barman_core::Row {
-                            text: "three".into(),
-                            ..Default::default()
-                        },
-                    ]),
+                    content: barman_core::Content::Column {
+                        gap: Some(1),
+                        align: None,
+                        children: vec![
+                            barman_core::Content::Text {
+                                text: "one".into(),
+                                style: Default::default(),
+                            },
+                            barman_core::Content::Text {
+                                text: "two".into(),
+                                style: Default::default(),
+                            },
+                            barman_core::Content::Text {
+                                text: "three".into(),
+                                style: Default::default(),
+                            },
+                        ],
+                    },
                     ..Default::default()
                 }],
                 error: None,
@@ -348,10 +352,10 @@ mod tests {
             configuration_errors: Vec::new(),
         };
         let json = serialize_report(&report, Format::Json).unwrap();
-        assert!(json.contains("\"rows\""));
+        assert!(json.contains("\"content\""));
         assert!(json.contains("\"three\""));
         let toml = serialize_report(&report, Format::Toml).unwrap();
-        assert!(toml.contains("rows"));
+        assert!(toml.contains("content"));
         assert!(toml.contains("three"));
     }
 }

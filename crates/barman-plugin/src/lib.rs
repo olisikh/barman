@@ -1,6 +1,6 @@
 pub mod seed;
 
-use barman_core::{load_manifest, IconSpec, Item, ItemUpdate, Manifest, PluginEvent};
+use barman_core::{load_manifest, Item, ItemUpdate, Manifest, PluginEvent};
 use mlua::{Function, HookTriggers, Lua, LuaSerdeExt, Value, VmState};
 use std::{
     env, fs,
@@ -477,8 +477,8 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
         if let Err(error) = barman_core::validate_style(&item.style) {
             return Err(decl(package, format!("item `{}` {error}", item.id)));
         }
-        if let Err(error) = barman_core::validate_rows(item) {
-            return Err(decl(package, error.to_string()));
+        if let Err(error) = barman_core::validate_content(&item.content) {
+            return Err(decl(package, format!("item `{}` {error}", item.id)));
         }
         for (state, style) in &item.states {
             if let Err(error) = barman_core::validate_style(style) {
@@ -503,18 +503,6 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
                 ));
             }
         }
-        if let Some(IconSpec { kind, value }) = match &item.icon {
-            barman_core::Icon::Structured(spec) => Some(spec),
-            barman_core::Icon::Text(_) => None,
-        } {
-            if value.is_empty() {
-                return Err(decl(
-                    package,
-                    format!("item `{}` icon value is empty", item.id),
-                ));
-            }
-            let _ = kind;
-        }
     }
     Ok(())
 }
@@ -523,24 +511,23 @@ fn validate_updates(
     items: &[Item],
     updates: &[ItemUpdate],
 ) -> Result<(), PluginError> {
-    let declared: std::collections::HashMap<_, _> =
-        items.iter().map(|item| (item.id.as_str(), item)).collect();
+    let declared: std::collections::HashSet<_> =
+        items.iter().map(|item| item.id.as_str()).collect();
     let mut seen = std::collections::HashSet::new();
     for item in updates {
-        let Some(declared_item) = declared.get(item.id.as_str()) else {
-            return Err(decl(
-                package,
-                format!("invalid or repeated event update item ID `{}`", item.id),
-            ));
-        };
-        if item.id.is_empty() || !seen.insert(item.id.as_str()) {
+        if item.id.is_empty()
+            || !declared.contains(item.id.as_str())
+            || !seen.insert(item.id.as_str())
+        {
             return Err(decl(
                 package,
                 format!("invalid or repeated event update item ID `{}`", item.id),
             ));
         }
-        if let Err(error) = barman_core::validate_item_update(declared_item, item) {
-            return Err(decl(package, error.to_string()));
+        if let Some(content) = &item.content {
+            if let Err(error) = barman_core::validate_content(content) {
+                return Err(decl(package, format!("event update `{}` {error}", item.id)));
+            }
         }
         for (field, color) in [
             ("foreground", item.foreground.as_deref()),
@@ -599,11 +586,8 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
             if update.position.is_some() {
                 existing.position = update.position;
             }
-            if update.text.is_some() {
-                existing.text = update.text;
-            }
-            if update.icon.is_some() {
-                existing.icon = update.icon;
+            if update.content.is_some() {
+                existing.content = update.content;
             }
             if update.visible.is_some() {
                 existing.visible = update.visible;
@@ -632,9 +616,6 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
             }
             if update.menu.is_some() {
                 existing.menu = update.menu;
-            }
-            if update.rows.is_some() {
-                existing.rows = update.rows;
             }
         } else {
             previous.push(update);
@@ -865,6 +846,20 @@ pub fn load_parallel_with_cache_root(
 mod tests {
     use super::*;
 
+    fn text_content(text: &str) -> barman_core::Content {
+        barman_core::Content::Text {
+            text: text.into(),
+            style: Default::default(),
+        }
+    }
+
+    fn content_text(item: &ItemUpdate) -> Option<&str> {
+        match item.content.as_ref()? {
+            barman_core::Content::Text { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     fn test_cache_root(path: &Path) -> PathBuf {
         path.join(".test-cache")
     }
@@ -1018,21 +1013,25 @@ mod tests {
     fn load_items_structured_events_and_handlers() {
         let p = package(
             r#"return {
-            items={{id='x', text='hello'}, {id='y', text='world'}},
-            on_event=function(e) if e.type == 'tick' then return {{id='x', text='tick'}} end return {} end,
-            handlers={ x={ click=function(e) return {{id='x', text=e.type}} end } }
+            items={{id='x', content={type='text', text='hello'}}, {id='y', content={type='text', text='world'}}},
+            on_event=function(e) if e.type == 'tick' then return {{id='x', content={type='text', text='tick'}}} end return {} end,
+            handlers={ x={ click=function(e) return {{id='x', content={type='text', text=e.type}}} end } }
         }"#,
         );
         let mut r = test_load(&p, None).unwrap();
-        assert_eq!(r.items[0].text, "hello");
         assert_eq!(
-            r.event(&PluginEvent::tick()).unwrap()[0].text.as_deref(),
+            r.items[0].content,
+            barman_core::Content::Text {
+                text: "hello".into(),
+                style: Default::default()
+            }
+        );
+        assert_eq!(
+            content_text(&r.event(&PluginEvent::tick()).unwrap()[0]),
             Some("tick")
         );
         assert_eq!(
-            r.event(&PluginEvent::item("click", "x")).unwrap()[0]
-                .text
-                .as_deref(),
+            content_text(&r.event(&PluginEvent::item("click", "x")).unwrap()[0]),
             Some("click")
         );
         assert!(r
@@ -1042,31 +1041,35 @@ mod tests {
         let _ = fs::remove_dir_all(p);
     }
     #[test]
-    fn rows_declare_update_and_replace_while_flat_items_reject_rows() {
+    fn content_trees_declare_nested_layouts_and_replace_full_tree() {
         let p = package(
             r#"local item = {
                 id = 'stats',
-                rows = {
-                    { icon = 'a', text = 'one', style = { foreground = '#ff0000' }, align = 'left' },
-                    { icon = 'b', text = 'two' },
-                    { icon = 'c', text = 'three' },
+                content = {
+                    type = 'column',
+                    gap = 1,
+                    align = 'center',
+                    children = {
+                        { type = 'row', gap = 2, children = {
+                            { type = 'icon', icon = 'a' },
+                            { type = 'text', text = 'one', style = { foreground = '#ff0000' } },
+                        } },
+                        { type = 'text', text = 'two' },
+                        { type = 'text', text = 'three' },
+                    },
                 },
-                style = { width = 58, row_gap = 1, align = 'center' },
+                style = { width = 58, align = 'left' },
             }
             return {
-                items = { item, { id = 'flat', text = 'x' } },
+                items = { item },
                 on_event = function(e)
                     if e.type == 'replace' then
-                        return { { id = 'stats', rows = { { text = 'new' }, { text = 'second' }, { text = 'third' }, { text = 'fourth' } } } }
-                    end
-                    if e.type == 'flat_on_rows' then
-                        return { { id = 'stats', text = 'bad' } }
-                    end
-                    if e.type == 'rows_on_flat' then
-                        return { { id = 'flat', rows = { { text = 'bad' } } } }
-                    end
-                    if e.type == 'mixed_update' then
-                        return { { id = 'stats', text = 'bad', rows = { { text = 'bad' } } } }
+                        return { { id = 'stats', content = { type = 'column', gap = 0, children = {
+                            { type = 'text', text = 'new' },
+                            { type = 'text', text = 'second' },
+                            { type = 'text', text = 'third' },
+                            { type = 'text', text = 'fourth' },
+                        } } } }
                     end
                     return {}
                 end,
@@ -1074,33 +1077,45 @@ mod tests {
         );
         let mut runtime = test_load(&p, None).unwrap();
         let stats = &runtime.items[0];
-        assert_eq!(stats.rows.as_ref().unwrap().len(), 3);
+        assert_eq!(stats.content.leaf_count(), 4);
         assert_eq!(stats.style.width, Some(58));
-        assert_eq!(stats.style.row_gap, Some(1));
-        assert_eq!(stats.style.align, Some(barman_core::TextAlign::Center));
-        assert_eq!(
-            stats.rows.as_ref().unwrap()[0].style.foreground.as_deref(),
-            Some("#ff0000")
-        );
-        assert_eq!(
-            runtime.event(&PluginEvent::from("replace")).unwrap()[0]
-                .rows
-                .as_ref()
-                .unwrap()
-                .len(),
-            4
-        );
-        assert!(runtime.event(&PluginEvent::from("flat_on_rows")).is_err());
-        assert!(runtime.event(&PluginEvent::from("rows_on_flat")).is_err());
-        assert!(runtime.event(&PluginEvent::from("mixed_update")).is_err());
+        match &stats.content {
+            barman_core::Content::Column {
+                children,
+                gap,
+                align,
+            } => {
+                assert_eq!(*gap, Some(1));
+                assert_eq!(*align, Some(barman_core::ContentAlign::Center));
+                assert_eq!(children.len(), 3);
+                match &children[0] {
+                    barman_core::Content::Row { children, gap, .. } => {
+                        assert_eq!(*gap, Some(2));
+                        assert!(matches!(
+                            &children[1],
+                            barman_core::Content::Text { style, .. }
+                                if style.foreground.as_deref() == Some("#ff0000")
+                        ));
+                    }
+                    other => panic!("unexpected first child: {other:?}"),
+                }
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
+        let replacement = runtime.event(&PluginEvent::from("replace")).unwrap();
+        match replacement[0].content.as_ref().unwrap() {
+            barman_core::Content::Column { children, .. } => assert_eq!(children.len(), 4),
+            other => panic!("unexpected replacement: {other:?}"),
+        }
         let _ = fs::remove_dir_all(p);
     }
 
     #[test]
-    fn invalid_row_declarations_are_rejected() {
+    fn invalid_content_declarations_are_rejected() {
         for declaration in [
-            "{ id = 'x', text = 'flat', rows = { { text = 'row' } } }",
-            "{ id = 'x', rows = { { text = 'row', style = { foreground = 'red' } } } }",
+            "{ id = 'x', content = { type = 'text', text = 'row', style = { foreground = 'red' } } }",
+            "{ id = 'x', content = { type = 'row', children = { { type = 'icon', icon = { kind = 'glyph', value = '' } } } } }",
+            "{ id = 'x', content = { type = 'unknown' } }",
         ] {
             let p = package(&format!("return {{ items = {{ {declaration} }} }}"));
             assert!(test_load(&p, None).is_err(), "should reject {declaration}");
@@ -1113,13 +1128,13 @@ mod tests {
         let merged = merge_updates(
             vec![ItemUpdate {
                 id: "a".into(),
-                text: Some("first".into()),
+                content: Some(text_content("first")),
                 ..empty_update("a")
             }],
             vec![
                 ItemUpdate {
                     id: "a".into(),
-                    icon: Some("!".into()),
+                    visible: Some(true),
                     ..empty_update("a")
                 },
                 ItemUpdate {
@@ -1130,11 +1145,8 @@ mod tests {
             ],
         );
         assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].text.as_deref(), Some("first"));
-        assert_eq!(
-            merged[0].icon.as_ref().and_then(|icon| icon.text()),
-            Some("!")
-        );
+        assert_eq!(content_text(&merged[0]), Some("first"));
+        assert_eq!(merged[0].visible, Some(true));
         assert_eq!(merged[1].visible, Some(false));
     }
 
@@ -1142,8 +1154,7 @@ mod tests {
         ItemUpdate {
             id: id.into(),
             position: None,
-            text: None,
-            icon: None,
+            content: None,
             visible: None,
             padding: None,
             foreground: None,
@@ -1152,13 +1163,19 @@ mod tests {
             states: None,
             state: None,
             menu: None,
-            rows: None,
         }
     }
 
     #[test]
     fn bounded_async_event_delivery_returns_updates_without_blocking_callers() {
-        let p = package("return {items={{id='x', text='start'}}, on_event=function(e) return {{id='x', text=e.type}} end}");
+        let p = package(
+            r#"return {
+                items = { { id = 'x', content = { type = 'text', text = 'start' } } },
+                on_event = function(e)
+                    return { { id = 'x', content = { type = 'text', text = e.type } } }
+                end,
+            }"#,
+        );
         let mut handles = test_load_parallel(vec![(p.clone(), None)], 1);
         let handle = handles.pop().unwrap().unwrap();
         assert!(handle.try_event("tick").unwrap());
@@ -1173,14 +1190,25 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
-        assert_eq!(result[0].text.as_deref(), Some("tick"));
+        assert_eq!(content_text(&result[0]), Some("tick"));
         drop(handle);
         let _ = fs::remove_dir_all(p);
     }
 
     #[test]
     fn item_handler_dispatches_structured_event() {
-        let p = package("return {items={{id='count', text='click me'}}, handlers={count={click=function(e) return {{id='count', text='clicks ' .. e.button}} end}}}");
+        let p = package(
+            r#"return {
+                items = { { id = 'count', content = { type = 'text', text = 'click me' } } },
+                handlers = {
+                    count = {
+                        click = function(e)
+                            return { { id = 'count', content = { type = 'text', text = 'clicks ' .. e.button } } }
+                        end,
+                    },
+                },
+            }"#,
+        );
         let mut handles = test_load_parallel(vec![(p.clone(), None)], 1);
         let handle = handles.pop().unwrap().unwrap();
         let event = PluginEvent {
@@ -1192,7 +1220,7 @@ mod tests {
         };
         assert!(handle.try_event(event).unwrap());
         let updates = wait_event(&handle).unwrap();
-        assert_eq!(updates[0].text.as_deref(), Some("clicks 1"));
+        assert_eq!(content_text(&updates[0]), Some("clicks 1"));
         drop(handle);
         let _ = fs::remove_dir_all(p);
     }
@@ -1202,7 +1230,12 @@ mod tests {
         let bad_path =
             package("return {items={{id='x'}}, on_event=function() error('event broke') end}");
         let good_path = package(
-            "return {items={{id='y'}}, on_event=function() return {{id='y', text='alive'}} end}",
+            r#"return {
+                items = { { id = 'y' } },
+                on_event = function()
+                    return { { id = 'y', content = { type = 'text', text = 'alive' } } }
+                end,
+            }"#,
         );
         let mut handles =
             test_load_parallel(vec![(bad_path.clone(), None), (good_path.clone(), None)], 2);
@@ -1213,7 +1246,7 @@ mod tests {
         let bad_result = wait_event(&bad);
         let good_result = wait_event(&good);
         assert!(bad_result.is_err());
-        assert_eq!(good_result.unwrap()[0].text.as_deref(), Some("alive"));
+        assert_eq!(content_text(&good_result.unwrap()[0]), Some("alive"));
         drop((bad, good));
         let _ = fs::remove_dir_all(bad_path);
         let _ = fs::remove_dir_all(good_path);
@@ -1257,11 +1290,17 @@ mod tests {
     #[test]
     fn user_settings_override_manifest_defaults() {
         let p = package(
-            "local item={id='x'}; return {init=function(s) item.text=s.format end, items={item}}",
+            "local item={id='x'}; return {init=function(s) item.content={type='text', text=s.format} end, items={item}}",
         );
         let settings: toml::Value = toml::from_str("format='user'").unwrap();
         let runtime = test_load(&p, Some(&settings)).unwrap();
-        assert_eq!(runtime.items[0].text, "user");
+        assert_eq!(
+            runtime.items[0].content,
+            barman_core::Content::Text {
+                text: "user".into(),
+                style: Default::default()
+            }
+        );
         let _ = fs::remove_dir_all(p);
     }
     #[test]
@@ -1324,12 +1363,17 @@ mod tests {
     #[test]
     fn worker_owns_runtime_and_dispatches_event() {
         let p = package(
-            "return {items={{id='x'}}, on_event=function(e) return {{id='x', text=e.type}} end}",
+            r#"return {
+                items = { { id = 'x' } },
+                on_event = function(e)
+                    return { { id = 'x', content = { type = 'text', text = e.type } } }
+                end,
+            }"#,
         );
         let mut results = test_load_parallel(vec![(p.clone(), None)], 1);
         let mut handle = results.remove(0).unwrap();
         assert_eq!(
-            handle.event("refresh").unwrap()[0].text.as_deref(),
+            content_text(&handle.event("refresh").unwrap()[0]),
             Some("refresh")
         );
         handle.shutdown().unwrap();
@@ -1435,12 +1479,12 @@ mod tests {
                 end,
                 items = {{ id = 'x' }},
                 on_event = function(event)
-                    return {{ id = 'x', text = ctx.package_dir .. '|' .. ctx.cache_dir .. '|' .. ctx.plugin_id }}
+                    return {{ id = 'x', content = { type = 'text', text = ctx.package_dir .. '|' .. ctx.cache_dir .. '|' .. ctx.plugin_id } }}
                 end,
                 handlers = {
                     x = {
                         click = function(event)
-                            return {{ id = 'x', text = ctx.cache_dir }}
+                            return {{ id = 'x', content = { type = 'text', text = ctx.cache_dir } }}
                         end,
                     },
                 },
@@ -1472,10 +1516,10 @@ mod tests {
             context.package_dir.display(),
             context.cache_dir.display()
         );
-        assert_eq!(update[0].text.as_deref(), Some(expected.as_str()));
+        assert_eq!(content_text(&update[0]), Some(expected.as_str()));
         let clicked = runtime.event(&PluginEvent::item("click", "x")).unwrap();
         assert_eq!(
-            clicked[0].text.as_deref(),
+            content_text(&clicked[0]),
             Some(context.cache_dir.to_string_lossy().as_ref())
         );
         let mode = fs::metadata(&context.cache_dir)
@@ -1530,7 +1574,7 @@ mod tests {
                 end,
                 items = {{ id = 'status' }},
                 on_event = function(event)
-                    return {{ id = 'status', text = read_file(ctx.cache_dir .. '/asset.txt') }}
+                    return {{ id = 'status', content = { type = 'text', text = read_file(ctx.cache_dir .. '/asset.txt') } }}
                 end,
             }
         "#;
@@ -1577,9 +1621,7 @@ mod tests {
         let mut reloaded = crate::load_with_cache_root(&plugin_dir, None, &cache_root).unwrap();
         assert_eq!(reloaded.context.cache_dir, cache_dir);
         assert_eq!(
-            reloaded.event(&PluginEvent::tick()).unwrap()[0]
-                .text
-                .as_deref(),
+            content_text(&reloaded.event(&PluginEvent::tick()).unwrap()[0]),
             Some("v1")
         );
         assert_eq!(

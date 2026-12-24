@@ -132,9 +132,7 @@ pub struct Item {
     #[serde(default)]
     pub position: Position,
     #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub icon: Icon,
+    pub content: Content,
     #[serde(default = "yes")]
     pub visible: bool,
     #[serde(default)]
@@ -151,8 +149,6 @@ pub struct Item {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub menu: Vec<MenuItemSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rows: Option<Vec<Row>>,
 }
 fn yes() -> bool {
     true
@@ -169,10 +165,8 @@ pub struct ItemUpdate {
     pub id: String,
     #[serde(default)]
     pub position: Option<Position>,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub icon: Option<Icon>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Content>,
     #[serde(default)]
     pub visible: Option<bool>,
     #[serde(default)]
@@ -189,8 +183,6 @@ pub struct ItemUpdate {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu: Option<Vec<MenuItemSpec>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rows: Option<Vec<Row>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,66 +331,6 @@ pub fn resolve_path(config_path: &Path, package: &str) -> Result<PathBuf, Error>
 pub fn settings_for<'a>(config: &'a Config, id: &str) -> Option<&'a toml::Value> {
     config.plugins.get(id)
 }
-fn icon_is_empty(icon: &Icon) -> bool {
-    match icon {
-        Icon::Text(value) => value.is_empty(),
-        Icon::Structured(spec) => spec.value.is_empty(),
-    }
-}
-
-fn validate_row_list(item_id: &str, rows: &[Row]) -> Result<(), Error> {
-    for (index, row) in rows.iter().enumerate() {
-        validate_row_style(&row.style)
-            .map_err(|error| Error::Item(format!("item `{item_id}` row {index}: {error}")))?;
-        if let Icon::Structured(spec) = &row.icon {
-            if spec.value.is_empty() {
-                return Err(Error::Item(format!(
-                    "item `{item_id}` row {index} icon value is empty"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn validate_rows(item: &Item) -> Result<(), Error> {
-    let Some(rows) = &item.rows else {
-        return Ok(());
-    };
-    if !item.text.is_empty() || !icon_is_empty(&item.icon) {
-        return Err(Error::Item(format!(
-            "item `{}` cannot combine rows with flat text or icon",
-            item.id
-        )));
-    }
-    validate_row_list(&item.id, rows)
-}
-
-pub fn validate_item_update(item: &Item, update: &ItemUpdate) -> Result<(), Error> {
-    if update.rows.is_some() && (update.text.is_some() || update.icon.is_some()) {
-        return Err(Error::Item(format!(
-            "event update `{}` cannot combine rows with flat text or icon",
-            update.id
-        )));
-    }
-    if let Some(rows) = &update.rows {
-        if item.rows.is_none() {
-            return Err(Error::Item(format!(
-                "event update `{}` cannot set rows on a flat item",
-                update.id
-            )));
-        }
-        validate_row_list(&update.id, rows)?;
-    }
-    if item.rows.is_some() && (update.text.is_some() || update.icon.is_some()) {
-        return Err(Error::Item(format!(
-            "event update `{}` cannot update flat text/icon on a rows item",
-            update.id
-        )));
-    }
-    Ok(())
-}
-
 pub fn validate_layout_groups(
     layout: &Layout,
     items: &[(String, Item)],
@@ -438,8 +370,7 @@ mod tests {
         Item {
             id: id.into(),
             position: Position::Right,
-            text: String::new(),
-            icon: Icon::default(),
+            content: Content::default(),
             visible: true,
             padding: 0,
             foreground: None,
@@ -448,63 +379,71 @@ mod tests {
             states: BTreeMap::new(),
             state: None,
             menu: Vec::new(),
-            rows: None,
         }
     }
     #[test]
-    fn rows_validate_mutual_exclusivity_styles_and_update_modes() {
-        let mut flat = item("flat");
-        flat.text = "flat".into();
-        assert!(validate_rows(&flat).is_ok());
-
-        let mut mixed = item("mixed");
-        mixed.text = "flat".into();
-        mixed.rows = Some(vec![Row::default()]);
-        assert!(matches!(validate_rows(&mixed), Err(Error::Item(_))));
-
-        let mut bad_row = item("bad");
-        bad_row.rows = Some(vec![Row {
-            style: RowStyle {
-                foreground: Some("red".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }]);
-        assert!(matches!(validate_rows(&bad_row), Err(Error::Item(_))));
-
-        let mut rows_item = item("rows");
-        rows_item.rows = Some(vec![Row {
-            text: "one".into(),
-            ..Default::default()
-        }]);
-        let good = ItemUpdate {
-            id: "rows".into(),
-            rows: Some(vec![Row {
-                text: "two".into(),
-                ..Default::default()
-            }]),
-            ..Default::default()
+    fn content_validation_rejects_bad_styles_icons_depth_and_leaf_counts() {
+        let content = Content::Column {
+            gap: Some(1),
+            align: None,
+            children: vec![
+                Content::Text {
+                    text: "one".into(),
+                    style: ContentStyle::default(),
+                },
+                Content::Icon {
+                    icon: "●".into(),
+                    style: ContentStyle {
+                        foreground: Some("#ff0000".into()),
+                        ..Default::default()
+                    },
+                },
+            ],
         };
-        assert!(validate_item_update(&rows_item, &good).is_ok());
-        let mixed_update = ItemUpdate {
-            id: "rows".into(),
-            text: Some("flat".into()),
-            rows: Some(vec![Row::default()]),
-            ..Default::default()
-        };
+        assert!(validate_content(&content).is_ok());
         assert!(matches!(
-            validate_item_update(&rows_item, &mixed_update),
-            Err(Error::Item(_))
+            validate_content(&Content::Text {
+                text: "bad".into(),
+                style: ContentStyle {
+                    foreground: Some("red".into()),
+                    ..Default::default()
+                },
+            }),
+            Err(Error::Style(_))
         ));
-        let flat_to_rows = ItemUpdate {
-            id: "flat".into(),
-            rows: Some(vec![Row::default()]),
-            ..Default::default()
-        };
         assert!(matches!(
-            validate_item_update(&flat, &flat_to_rows),
-            Err(Error::Item(_))
+            validate_content(&Content::Icon {
+                icon: Icon::Structured(IconSpec {
+                    kind: IconKind::Glyph,
+                    value: String::new(),
+                }),
+                style: ContentStyle::default(),
+            }),
+            Err(Error::Style(_))
         ));
+        let mut deep = Content::Text {
+            text: "x".into(),
+            style: ContentStyle::default(),
+        };
+        for _ in 0..MAX_CONTENT_DEPTH {
+            deep = Content::Row {
+                gap: None,
+                align: None,
+                children: vec![deep],
+            };
+        }
+        assert!(matches!(validate_content(&deep), Err(Error::Style(_))));
+        let leaves = Content::Column {
+            gap: None,
+            align: None,
+            children: (0..=MAX_CONTENT_LEAVES)
+                .map(|_| Content::Text {
+                    text: "x".into(),
+                    style: ContentStyle::default(),
+                })
+                .collect(),
+        };
+        assert!(matches!(validate_content(&leaves), Err(Error::Style(_))));
     }
 
     #[test]

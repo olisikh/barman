@@ -217,7 +217,31 @@ os.execute("nohup /usr/bin/afplay " .. path .. " >/dev/null 2>&1 &")
 
 **Done when:** `init` receives safe canonical package and per-plugin cache directories in every execution path; bundled resources, cached downloads and nonblocking audio commands are verified; cache persists safely across lifecycle operations; and host-versus-plugin responsibilities and limitations are documented. **Evidence:** met by the workspace tests and formatting/Clippy gates recorded above.
 
-## 9. MVP hardening and daily-use trial — planned
+<a id="milestone-9-composable-content-layout"></a>
+
+## 9. Composable content layout trees — complete
+
+This milestone replaces root-level `rows`/flat item content fields with one small bounded recursive content tree, so plugins can compose rows and columns without adding a special root mode for each widget shape.
+
+**Scope**
+
+- `row` and `column` containers plus `text` and `icon` leaves, with container gap and cross-axis alignment.
+- Items have a single `content` tree; no flat `text`/`icon` or `rows` compatibility fields.
+- Recursive AppKit measurement/layout, style inheritance for leaves, deterministic clipping, stable leaf views, and full-tree replacement updates.
+- Bounded validation (maximum depth and leaf count) and documentation/example updates.
+
+**Not in scope**
+
+- Absolute positioning, overlapping, per-node backgrounds/borders, arbitrary UI widgets, or full flexbox/CSS behavior.
+- Partial tree updates, per-leaf handlers, and the deferred menu/popup interaction work.
+
+**Status:** implemented. `barman-core` provides the serialized `Content` tree, custom serde decoding compatible with Lua tables, validation, leaf style cascade, recursive measurement, and layout/clipping. `barman-plugin` validates declarations and updates, and the AppKit renderer reconciles stable leaf views by traversal order, measures leaves with AppKit, and lays out nested rows/columns inside item padding/width. All workspace plugins/examples use the new content contract; the old flat fields and root rows API are removed in place.
+
+**Validation:** 137 workspace tests pass; formatting and warning-denied Clippy pass. An isolated host rendered a shared SF Symbol icon beside a two-line column and a colored CPU/memory column, confirming nested layout, per-leaf styles, and item pills. No menu/popup behavior was added.
+
+**Done when:** plugins can express shared icons beside stacked lines, nested columns, and mixed text/icon content with measured layout and safe clipping; existing interaction styling still works; and all examples/docs describe the content tree without legacy fields. **Evidence:** met by the workspace tests, formatting/Clippy gates, and isolated host capture recorded above.
+
+## 10. MVP hardening and daily-use trial — planned
 
 - Test display changes, sleep/wake, full-screen applications and spaces; decide the multi-display behavior required for MVP.
 - Measure startup, idle resource use and visible update latency with realistic plugins.
@@ -228,5 +252,5 @@ os.execute("nohup /usr/bin/afplay " .. path .. " >/dev/null 2>&1 &")
 
 ## Later possibilities
 
-- **Future interaction work (not scheduled):** additional native menu triggers (left-click or hover), nested and dynamic menus, and custom popup/dropdown panels. Existing right-click declarative menus remain supported; these extensions are intentionally outside milestones 7 and 8.
+- **Future interaction work (not scheduled):** additional native menu triggers (left-click or hover), nested and dynamic menus, and custom popup/dropdown panels. Existing right-click declarative menus remain supported; these extensions are intentionally outside milestones 7–9.
 - An optional bar error item could surface plugin failure details. It is not implemented and is not required for the MVP unless explicitly adopted.

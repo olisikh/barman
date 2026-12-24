@@ -42,7 +42,7 @@ fn fixture_with_missing_manifest() -> (TempDir, std::path::PathBuf) {
     .unwrap();
     fs::write(
         healthy.join("init.lua"),
-        "return {items={{id='item', text='ready'}}}",
+        "return {items={{id='item', content={type='text', text='ready'}}}}",
     )
     .unwrap();
     fs::create_dir(root.path().join("broken")).unwrap();

@@ -55,7 +55,13 @@ fn fixture_with_missing_manifest() -> (TempDir, std::path::PathBuf) {
 fn config_view_toml_prints_partial_report_then_fails() {
     let (_root, config) = fixture_with_missing_manifest();
     let output = Command::new(env!("CARGO_BIN_EXE_barman"))
-        .args(["config", "view", "--config", config.to_str().unwrap()])
+        .args([
+            "config",
+            "view",
+            "--effective",
+            "--config",
+            config.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -81,6 +87,7 @@ fn config_view_json_prints_partial_report_then_fails() {
         .args([
             "config",
             "view",
+            "--effective",
             "--json",
             "--config",
             config.to_str().unwrap(),
@@ -143,6 +150,7 @@ fn config_view_suppresses_items_of_known_failed_package() {
         .args([
             "config",
             "view",
+            "--effective",
             "--json",
             "--config",
             config.to_str().unwrap(),
@@ -184,6 +192,7 @@ fn config_view_reports_truly_unknown_reference_when_manifests_are_known() {
         .args([
             "config",
             "view",
+            "--effective",
             "--json",
             "--config",
             config.to_str().unwrap(),
@@ -327,7 +336,13 @@ fn config_view_supports_yaml_and_defaults_to_toml() {
     )
     .unwrap();
     let default = Command::new(env!("CARGO_BIN_EXE_barman"))
-        .args(["config", "view", "--config", config.to_str().unwrap()])
+        .args([
+            "config",
+            "view",
+            "--effective",
+            "--config",
+            config.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -344,6 +359,7 @@ fn config_view_supports_yaml_and_defaults_to_toml() {
         .args([
             "config",
             "view",
+            "--effective",
             "--yaml",
             "--config",
             config.to_str().unwrap(),
@@ -579,4 +595,118 @@ fn empty_environment_without_any_config_is_valid() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn config_view_defaults_to_stored_user_config_and_supports_effective_report() {
+    let root = TempDir::new();
+    let healthy = root.path().join("healthy");
+    fs::create_dir_all(&healthy).unwrap();
+    fs::write(
+        healthy.join("plugin.toml"),
+        "id='healthy'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(healthy.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    fs::write(root.path().join("default.toml"), "[bar]\nheight=30\n").unwrap();
+    let config = root.path().join("config.toml");
+    let raw = "# keep this comment\npackages=['healthy']\n[layout]\nright=['healthy.item']\n";
+    fs::write(&config, raw).unwrap();
+
+    let view = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["config", "view", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(view.status.success());
+    assert_eq!(String::from_utf8_lossy(&view.stdout), raw);
+    assert!(!String::from_utf8_lossy(&view.stdout).contains("[[packages]]"));
+
+    let json = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args([
+            "config",
+            "view",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let stored: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(stored["packages"], serde_json::json!(["healthy"]));
+    assert!(stored.get("bar").is_none(), "{stored}");
+
+    let effective = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args([
+            "config",
+            "view",
+            "--effective",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(effective.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&effective.stdout).unwrap();
+    assert_eq!(report["packages"][0]["id"], "healthy");
+    assert_eq!(report["layout"], serde_json::json!(["healthy.item"]));
+
+    let missing = root.path().join("missing.toml");
+    let missing_toml = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["config", "view", "--config", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(missing_toml.status.success());
+    assert!(missing_toml.stdout.is_empty());
+    let missing_json = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args([
+            "config",
+            "view",
+            "--json",
+            "--config",
+            missing.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(missing_json.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&missing_json.stdout).unwrap();
+    assert_eq!(value, serde_json::json!({}));
+}
+
+#[test]
+fn config_edit_uses_configured_terminal_editor_and_creates_user_config() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = TempDir::new();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let editor = root.path().join("editor.sh");
+    fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '%s\\n' '# edited by fake editor' 'packages = []' > \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env_remove("VISUAL")
+        .env("EDITOR", editor.to_str().unwrap())
+        .env("HOME", &home)
+        .args(["config", "edit"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("edited"));
+    let config = home.join(".config/barman/config.toml");
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "# edited by fake editor\npackages = []\n"
+    );
+    let metadata = fs::metadata(&config).unwrap();
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
 }

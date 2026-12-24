@@ -21,7 +21,7 @@ The entrypoint returns a table:
 ```lua
 local settings = {}
 return {
-  init = function(config) settings = config end,
+  init = function(config, context) settings = config end,
   items = {
     {
       id = "time",
@@ -59,11 +59,23 @@ return {
 }
 ```
 
-`init(settings)` receives a Lua table formed from manifest `[defaults]` merged with `[plugins.<id>]` user values. Nested tables merge recursively: user values override matching defaults and unspecified default keys remain. Arrays and all non-table values are replaced as a whole; an empty user table retains the default table's keys, while an empty user array replaces the default array. When the types differ, the user value replaces the default.
+`init(settings, context)` receives a Lua table formed from manifest `[defaults]` merged with `[plugins.<id>]` user values. Nested tables merge recursively: user values override matching defaults and unspecified default keys remain. Arrays and all non-table values are replaced as a whole; an empty user table retains the default table's keys, while an empty user array replaces the default array. When the types differ, the user value replaces the default. `context` is a table with `plugin_id`, canonical absolute `package_dir`, and canonical absolute `cache_dir`; callbacks can capture it from `init`. `package_dir` is a local package directory or a pinned read-only Git checkout. `cache_dir` is a user-private mode-0700 directory created before `init` under `$XDG_CACHE_HOME/barman/<plugin-id>` when `XDG_CACHE_HOME` is absolute, otherwise `~/.cache/barman/<plugin-id>`. Unsafe package IDs (path separators, traversal or hidden names), symlink/non-directory cache paths, and foreign-owned paths are rejected before plugin code runs. Cache directories survive reloads, updates, and plugin removal; cleanup is the plugin's responsibility.
 
 Items require a nonempty `id`; optional properties are `position` (`left`, `center`, `right`, default `right`), `text` and `icon` (default empty strings), `rows`, `visible` (default true), `padding` (default 0), `foreground`/`background` (optional strings), `style`, `states`, `state`, and `menu`. Full item IDs are namespaced as `<manifest-id>.<item-id>`. `icon` may be a string/glyph or `{ kind = "glyph" | "sf_symbol" | "image", value = "..." }`. `style` accepts `font`, `icon` (`color`, `font`, `size`), `foreground`, `background`, `padding`, `corner_radius`, `border`, `width` (outer item width in points, including horizontal padding), `align` (`left`, `center`, `right`; default `left`), and `row_gap` (points between rows; default 0); `states` maps state names to partial style tables; `menu` is a declarative list of `{ id, title, disabled, checked }` actions and `{ separator = true }` entries. Style overrides in the user's `config.toml` are applied by the host.
 
 An item may declare `rows` instead of flat `text`/`icon`. `rows` is an ordered array of `{ icon, text, style, align }`; row `style` accepts `font`, `icon` (`color`, `font`, `size`), and `foreground`; row `align` overrides the item alignment. Rows inherit resolved item defaults/theme/user styles unless explicitly overridden. `rows` and flat `text`/`icon` are mutually exclusive in declarations and updates: rows-declared items update by replacing the full `rows` list, while flat items update `text`/`icon`. Rows are measured with AppKit fonts/icons and stacked vertically inside the item; content is vertically centered when it fits, and rows overflowing the available bar height are clipped deterministically from the bottom.
+
+## Assets, cache, downloads, and audio
+
+Plugins may read bundled read-only resources under `context.package_dir` (for example `assets/...`) and write/download files under `context.cache_dir`; do not write into a Git package checkout, because Barman treats tracked modifications as an error. Plugins are trusted code with normal user process/network access. Barman does not provide a download API, audio API, media manager, retry policy, or automatic cache cleanup; the host only supplies safe directories and runs no media commands.
+
+Nonblocking commands should be launched from plugin workers without waiting for completion; failures and missing tools are the plugin's responsibility. A typical audio pattern is:
+
+```lua
+os.execute("nohup /usr/bin/afplay " .. path .. " >/dev/null 2>&1 &")
+```
+
+The host does not sandbox plugins or child processes. See [configuration](configuration.md) for the user-facing cache and trust notes.
 
 ## Suggested seed configuration
 

@@ -157,7 +157,7 @@ Expected semantics:
 
 <a id="milestone-8-plugin-resources-and-cache"></a>
 
-## 8. Plugin resource and cache directories — planned
+## 8. Plugin resource and cache directories — complete
 
 This milestone gives trusted plugins a portable way to ship assets, download files, and play audio through normal process execution. It is independent of multi-line rows and does not add menu/popup behavior.
 
@@ -166,6 +166,10 @@ This milestone gives trusted plugins a portable way to ship assets, download fil
 - Plugin execution context with a read-only package directory and a private writable per-plugin cache directory in every execution mode.
 - Safe cache directory resolution, ownership/mode checks, and persistence across reloads, updates, and removal.
 - A verified trusted-plugin workflow for bundled assets, downloads, and nonblocking commands such as `afplay`, with documentation.
+
+**Status:** implemented. `barman-plugin` now canonicalizes package directories, resolves the cache root from absolute `XDG_CACHE_HOME` or `HOME`, validates plugin IDs and entrypoints, creates/tightens private mode-0700 cache directories, rejects symlink/non-directory/foreign-owned paths before Lua execution, and passes `plugin_id`, `package_dir`, and `cache_dir` as the second `init` argument. `load`, `load_parallel`, and their explicit cache-root variants thread the context through local and pinned Git packages; the CLI shares the same inspection path for check/view/start/reload. Cache directories are never deleted by update or removal.
+
+**Validation:** 136 workspace tests pass (including plugin context/callback capture, local and Git canonical path checks, XDG/home resolution, unsafe IDs, symlink/file/foreign-owner rejection, mode tightening, cache reuse across a simulated updated revision, bundled asset copy, nonblocking background-command marker, package-tree immutability, and removal persistence). Formatting and warning-denied Clippy pass. An isolated CLI `config check` smoke with `XDG_CACHE_HOME` created a mode-0700 per-plugin cache, read a bundled asset, and wrote the canonical context/download files. The trusted-plugin workflow and host limitations are documented; no host download/audio/cleanup API or menu/popup behavior was added.
 
 **Not in scope**
 
@@ -206,12 +210,12 @@ os.execute("nohup /usr/bin/afplay " .. path .. " >/dev/null 2>&1 &")
 
 ### Work units
 
-- **8.1 Plugin context and path resolution** — Pass `init(settings, context)` with canonical `package_dir` and `cache_dir` in local/Git modes and throughout `config check`, `config view`, host startup, and reload candidates. Acceptance: tests prove the same absolute paths are available in every execution mode and that local and pinned Git package directories resolve correctly. Depends on: none.
-- **8.2 Cache directory security and lifecycle** — Implement XDG/home cache resolution, safe plugin-ID path derivation, creation with mode 0700, user-ownership and symlink rejection, and persistence across update/removal without automatic deletion. Acceptance: tests cover path traversal/unsafe IDs, tampered symlink/ownership cases, permissions, reload/update persistence, and safe rejection diagnostics. Depends on: 8.1.
-- **8.3 Asset, download, and audio workflow verification** — Add a fixture plugin that reads a bundled resource from `package_dir`, writes/downloads a file to `cache_dir`, verifies cache reuse after reload/update, and launches a nonblocking command/audio pattern (`afplay` or a stub command). Update plugin API/configuration/trust docs. Acceptance: fixture test passes and documentation clearly separates Barman host responsibilities from trusted-plugin behavior; package checkouts remain unmodified. Depends on: 8.1, 8.2.
-- **8.4 End-to-end cache integration and milestone verification** — Exercise the context/cache contract through check/view/start/reload/update/remove, verify existing plugins are unaffected, and run full workspace tests, formatting and warning-denied Clippy. Acceptance: all milestone acceptance criteria have concrete evidence and deferred menu/popup or audio-manager behavior is documented as absent. Depends on: 8.1–8.3.
+- **8.1 Plugin context and path resolution** — Pass `init(settings, context)` with canonical `package_dir` and `cache_dir` in local/Git modes and throughout `config check`, `config view`, host startup, and reload candidates. Acceptance: tests prove the same absolute paths are available in every execution mode and that local and pinned Git package directories resolve correctly. Depends on: none. **Implemented.**
+- **8.2 Cache directory security and lifecycle** — Implement XDG/home cache resolution, safe plugin-ID path derivation, creation with mode 0700, user-ownership and symlink rejection, and persistence across update/removal without automatic deletion. Acceptance: tests cover path traversal/unsafe IDs, tampered symlink/ownership cases, permissions, reload/update persistence, and safe rejection diagnostics. Depends on: 8.1. **Implemented.**
+- **8.3 Asset, download, and audio workflow verification** — Add a fixture plugin that reads a bundled resource from `package_dir`, writes/downloads a file to `cache_dir`, verifies cache reuse after reload/update, and launches a nonblocking command/audio pattern (`afplay` or a stub command). Update plugin API/configuration/trust docs. Acceptance: fixture test passes and documentation clearly separates Barman host responsibilities from trusted-plugin behavior; package checkouts remain unmodified. Depends on: 8.1, 8.2. **Implemented.**
+- **8.4 End-to-end cache integration and milestone verification** — Exercise the context/cache contract through check/view/start/reload/update/remove, verify existing plugins are unaffected, and run full workspace tests, formatting and warning-denied Clippy. Acceptance: all milestone acceptance criteria have concrete evidence and deferred menu/popup or audio-manager behavior is documented as absent. Depends on: 8.1–8.3. **Implemented.**
 
-**Done when:** `init` receives safe canonical package and per-plugin cache directories in every execution path; bundled resources, cached downloads and nonblocking audio commands are verified; cache persists safely across lifecycle operations; and host-versus-plugin responsibilities and limitations are documented.
+**Done when:** `init` receives safe canonical package and per-plugin cache directories in every execution path; bundled resources, cached downloads and nonblocking audio commands are verified; cache persists safely across lifecycle operations; and host-versus-plugin responsibilities and limitations are documented. **Evidence:** met by the workspace tests and formatting/Clippy gates recorded above.
 
 ## 9. MVP hardening and daily-use trial — planned
 

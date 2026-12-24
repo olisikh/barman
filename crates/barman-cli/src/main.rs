@@ -3,6 +3,7 @@ mod bar;
 mod changeset;
 mod config;
 mod daemon;
+mod layers;
 mod management;
 mod packages;
 mod server;
@@ -68,11 +69,9 @@ fn load_resolved_config(
     path: &Path,
     mode: packages::Mode,
 ) -> Result<(Config, Option<packages::Prepared>), String> {
-    let bytes = packages::snapshot(path)?;
-    let text =
-        std::str::from_utf8(&bytes).map_err(|error| format!("invalid config encoding: {error}"))?;
-    let config: Config = toml::from_str(text)
-        .map_err(|error| format!("invalid config {}: {error}", path.display()))?;
+    let user_bytes = packages::snapshot(path)?;
+    let defaults_bytes = layers::read_defaults(path)?;
+    let config = layers::merge(&user_bytes, defaults_bytes.as_deref(), path)?;
     barman_core::validate_bar_config(&config.bar).map_err(|error| error.to_string())?;
     let prepared = if config
         .packages
@@ -80,7 +79,7 @@ fn load_resolved_config(
         .any(|source| source.starts_with("git:"))
     {
         let prepared = packages::prepare(path, &config.packages, mode)?;
-        if !prepared.matches_config(&bytes) {
+        if !prepared.matches_config(&user_bytes, defaults_bytes.as_deref()) {
             return Err("config changed while packages were being prepared".into());
         }
         Some(prepared)
@@ -547,7 +546,11 @@ fn inspect_config_with_paths(
     let mut configuration_errors = Vec::new();
     if manifests_available {
         let known_ids: HashSet<_> = by_id.keys().cloned().collect();
-        for id in config.plugins.keys().filter(|id| !known_ids.contains(*id)) {
+        for id in config
+            .plugins
+            .keys()
+            .filter(|id| !known_ids.contains(*id) && !config.layered_defaults.plugins.contains(*id))
+        {
             configuration_errors.push(format!(
                 "settings supplied for package `{id}` which is not listed in `packages`"
             ));
@@ -626,6 +629,7 @@ fn inspect_config_with_paths(
     for (key, overrides) in &config.style {
         if !package_failed
             && manifests_available
+            && !config.layered_defaults.style.contains(key)
             && !all_items
                 .iter()
                 .any(|(plugin, item)| item.qualified_id(plugin) == *key)

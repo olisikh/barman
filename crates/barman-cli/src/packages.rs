@@ -52,6 +52,7 @@ pub struct Prepared {
     lock_path: PathBuf,
     config_path: PathBuf,
     config_snapshot: Vec<u8>,
+    defaults_snapshot: Option<Vec<u8>>,
     lock_snapshot: Option<Vec<u8>>,
     _writer_lock: Option<StateLock>,
     writable: bool,
@@ -659,6 +660,7 @@ fn prepare_after_lock(
     }
     let config_snapshot =
         fs::read(config_path).map_err(|e| format!("read config {}: {e}", config_path.display()))?;
+    let defaults_snapshot = crate::layers::read_defaults(config_path)?;
     let lock_snapshot = read_optional(&lock_path)?;
     if mode == Mode::ReadOnly && writer_lock.is_none() && file_exists(&writer_lock_path)? {
         return Err("package state changed while acquiring a read lock; retry".into());
@@ -743,6 +745,7 @@ fn prepare_after_lock(
         lock_path,
         config_path: config_path.to_path_buf(),
         config_snapshot,
+        defaults_snapshot,
         lock_snapshot,
         _writer_lock: writer_lock,
         writable: mode != Mode::ReadOnly,
@@ -751,8 +754,8 @@ fn prepare_after_lock(
 }
 
 impl Prepared {
-    pub fn matches_config(&self, bytes: &[u8]) -> bool {
-        self.config_snapshot == bytes
+    pub fn matches_config(&self, bytes: &[u8], defaults: Option<&[u8]>) -> bool {
+        self.config_snapshot == bytes && self.defaults_snapshot.as_deref() == defaults
     }
 
     /// Return indices of Git declarations, excluding local packages.
@@ -803,8 +806,12 @@ impl Prepared {
         }
         let current_config =
             fs::read(&self.config_path).map_err(|e| format!("recheck config: {e}"))?;
+        let current_defaults = crate::layers::read_defaults(&self.config_path)?;
         let current_lock = read_optional(&self.lock_path)?;
-        if current_config != self.config_snapshot || current_lock != self.lock_snapshot {
+        if current_config != self.config_snapshot
+            || current_defaults != self.defaults_snapshot
+            || current_lock != self.lock_snapshot
+        {
             return Err("config or package lock changed while packages were being prepared".into());
         }
         if self.proposed_config.is_none() && self.proposed_lock == self.original_lock {
@@ -1031,8 +1038,12 @@ fn recover_locked(config_path: &Path, lock_path: &Path, journal_path: &Path) -> 
 fn commit_config_and_lock(prepared: &Prepared, config: &[u8], lock: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let current = read_safe_config(&prepared.config_path)?;
+    let current_defaults = crate::layers::read_defaults(&prepared.config_path)?;
     let current_lock = read_optional(&prepared.lock_path)?;
-    if current != prepared.config_snapshot || current_lock != prepared.lock_snapshot {
+    if current != prepared.config_snapshot
+        || current_defaults != prepared.defaults_snapshot
+        || current_lock != prepared.lock_snapshot
+    {
         return Err("config or package lock changed while packages were being prepared".into());
     }
     let metadata =

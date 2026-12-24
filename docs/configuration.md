@@ -40,7 +40,7 @@ The host keeps the usual left/center/right edge and center anchors when measured
 
 `[layout]` is always explicit: `left`, `center`, and `right` are the complete ordered membership of the bar. Only listed items are shown, in array order; unknown or repeated references are errors; empty arrays are allowed. If `[layout]` is absent or a section is omitted, that layout is empty and the bar shows no items. An item's declared `position` is only a default used when `plugin install` creates its layout entries; it never reorders an existing layout. Plugin position updates affect data but not layout order; visibility updates still hide listed items.
 
-Run `barman config check` to validate packages, `barman config view [--toml|--json|--yaml]` to show resolved declarations (TOML is the default), `barman config show` to print the raw user file, or `barman config path` to print its resolved path. Use `barman server start` to run the host. `server run` is internal foreground hosting. With only local packages, startup reports package errors, suppresses failed packages and continues with healthy ones. If any Git source is configured, startup rejects the whole candidate on a package or layout error before publishing its lockfile. A package that misses the 10-second startup result deadline is suppressed but its worker is detached, not terminated.
+Run `barman config check` to validate packages, `barman config view [--toml|--json|--yaml]` to show the stored user config (raw TOML with comments preserved by default), `barman config view --effective [--toml|--json|--yaml]` to inspect the resolved package/item declarations composed from plugins, `barman config edit` to open the user config in a terminal editor, `barman config show` (a raw-file alias), or `barman config path` to print its resolved path. Use `barman server start` to run the host. `server run` is internal foreground hosting. With only local packages, startup reports package errors, suppresses failed packages and continues with healthy ones. If any Git source is configured, startup rejects the whole candidate on a package or layout error before publishing its lockfile. A package that misses the 10-second startup result deadline is suppressed but its worker is detached, not terminated.
 
 ## Themes and item styles
 
@@ -139,12 +139,13 @@ barman config layout move clock.time center
 barman config layout select clock --widget time=center
 ```
 
-All mutating commands accept `--config PATH` or `-c PATH`. `config path`, `config show`, `config check`, and `config view` are read-only; `config layout move` and `config layout select` use the same validated/host-coordinated publication path as plugin management.
+All commands accept `--config PATH` or `-c PATH`. `config path`, `config show`, `config check`, and `config view` are read-only; `config edit` opens the user file directly in an editor; `config layout move` and `config layout select` use the same validated/host-coordinated publication path as plugin management.
 
 - `config path` prints the resolved config path.
 - `config show` prints the current user config file with comments intact (defaults are not expanded, and a missing user config prints nothing).
 - `config check` validates configuration and packages without changing the host.
-- `config view` prints the resolved package/item report; TOML is the default, with JSON and YAML available.
+- `config view` prints the stored user config file with comments intact by default; `--json` and `--yaml` convert that stored TOML, and a missing user config is empty. With `--effective`, it executes each package's Lua entrypoint and prints the resolved package/item report composed from plugins (TOML is the default format, with JSON and YAML available).
+- `config edit` opens the resolved user config in the configured terminal editor (`$VISUAL`, then `$EDITOR`, falling back to `vi`). It creates a missing config directory and private empty config file first. After editing, run `barman server reload` to validate and apply the changes; external editor changes do not participate in Barman's publication journal or locks.
 - `config layout show` prints the effective ordered groups used by the bar, including inherited defaults.
 - `config layout move ITEM --before ITEM` or `--after ITEM` moves an item relative to an anchor; `left`, `center`, or `right` moves it to the end of that group. Unknown, duplicate, or self-relative moves are rejected.
 - `config layout select PLUGIN [--widget ITEM=SECTION ...]` replaces that plugin's layout selection; without `--widget` it removes all of that plugin's item entries while leaving the plugin installed.

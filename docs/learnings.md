@@ -106,3 +106,8 @@ Record discoveries that affect future work, with evidence and limitations. Keep 
 ## Recording future work
 
 For each milestone, add findings that would change a future implementation or investigation. Cite the relevant code, test, command or external source; distinguish verified observations from hypotheses and unresolved issues. Update the roadmap's status and acceptance evidence only when supported by validation. Avoid repeating API reference details or treating a planned feature as implemented.
+
+## Optional user configuration (verified)
+- A fresh nix-darwin host with no `config.toml` failed startup and all read-only commands with `No such file or directory` because config snapshotting and publication required an existing file. Missing user config is now an empty overlay, so `default.toml` alone or built-in defaults provide the effective config and the bar can start with no packages.
+- CLI mutations create a missing config and its parent directory with private ownership; the transaction journal now records absent-vs-existing config and recovery creates or preserves the file with the appropriate mode.
+- The nix-darwin module creates the config directory on activation even when no defaults seed is configured. Validated with workspace tests, isolated-HOME CLI/server runs (no config, defaults-only, running-host plugin install/remove), and `nix flake check --no-build`.

@@ -798,8 +798,10 @@ mod tests {
         Item {
             id: id.into(),
             position,
-            text: id.into(),
-            icon: barman_core::Icon::default(),
+            content: barman_core::Content::Text {
+                text: id.into(),
+                style: Default::default(),
+            },
             visible: true,
             padding: 0,
             foreground: None,
@@ -999,7 +1001,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             package.join("init.lua"),
-            "return { items = { { id = 'time', text = 'ok' } } }",
+            "return { items = { { id = 'time', content = { type = 'text', text = 'ok' } } } }",
         )
         .unwrap();
         let config_path = root.join("config.toml");

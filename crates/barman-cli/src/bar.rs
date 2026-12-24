@@ -2,8 +2,8 @@
 
 use super::daemon::{Command, HostRuntime, Snapshot};
 use barman_core::{
-    BarConfig, FontSpec, Icon, IconKind, Item, ItemStyleOverride, MenuItemSpec, ResolvedRowStyle,
-    ResolvedStyle, RowMetrics, RowStyle, TextAlign, Theme,
+    BarConfig, Content, ContentMetrics, ContentStyle, FontSpec, Icon, IconKind, Item,
+    ItemStyleOverride, MenuItemSpec, ResolvedContentStyle, ResolvedStyle, Theme,
 };
 use std::{
     path::PathBuf,
@@ -803,12 +803,6 @@ fn update_snapshot(
 }
 
 fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
-    if let Some(value) = update.text {
-        item.text = value;
-    }
-    if let Some(value) = update.icon {
-        item.icon = value;
-    }
     if let Some(value) = update.visible {
         item.visible = value;
     }
@@ -838,8 +832,8 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
     if let Some(menu) = update.menu {
         item.menu = menu;
     }
-    if let Some(rows) = update.rows {
-        item.rows = Some(rows);
+    if let Some(content) = update.content {
+        item.content = content;
     }
 }
 
@@ -851,22 +845,13 @@ struct PlacedItem {
 }
 
 #[derive(Clone, Debug)]
-struct RowMeasurement {
-    metrics: RowMetrics,
-    icon_width: f64,
-    icon_height: f64,
-    icon_gap: f64,
-    text_width: f64,
-    text_height: f64,
-}
-
-#[derive(Clone, Debug)]
 struct ItemMeasurement {
     total_width: f64,
-    rows: Vec<RowMeasurement>,
+    content: Content,
+    leaves: Vec<ContentMetrics>,
 }
 
-struct RowView {
+struct LeafView {
     container: id,
     icon_label: id,
     icon_image: id,
@@ -875,33 +860,29 @@ struct RowView {
 
 struct ItemView {
     container: id,
-    rows: Vec<RowView>,
+    leaves: Vec<LeafView>,
 }
 
-struct ContentRowRef<'a> {
-    icon: &'a Icon,
-    text: &'a str,
-    style: Option<&'a RowStyle>,
-    align: Option<TextAlign>,
+enum LeafRef<'a> {
+    Text {
+        text: &'a str,
+        style: &'a ContentStyle,
+    },
+    Icon {
+        icon: &'a Icon,
+        style: &'a ContentStyle,
+    },
 }
 
-fn content_rows(item: &Item) -> Vec<ContentRowRef<'_>> {
-    if let Some(rows) = &item.rows {
-        rows.iter()
-            .map(|row| ContentRowRef {
-                icon: &row.icon,
-                text: &row.text,
-                style: Some(&row.style),
-                align: row.align,
-            })
-            .collect()
-    } else {
-        vec![ContentRowRef {
-            icon: &item.icon,
-            text: &item.text,
-            style: None,
-            align: None,
-        }]
+fn collect_leaves<'a>(content: &'a Content, out: &mut Vec<LeafRef<'a>>) {
+    match content {
+        Content::Row { children, .. } | Content::Column { children, .. } => {
+            for child in children {
+                collect_leaves(child, out);
+            }
+        }
+        Content::Text { text, style } => out.push(LeafRef::Text { text, style }),
+        Content::Icon { icon, style } => out.push(LeafRef::Icon { icon, style }),
     }
 }
 
@@ -998,40 +979,54 @@ unsafe fn measure_text(text: &str, font: id) -> (f64, f64) {
 /// # Safety
 /// Uses AppKit font measurement and must run on the main thread inside a live autorelease
 /// pool.
-unsafe fn measure_row(icon: &Icon, text: &str, style: &ResolvedRowStyle) -> RowMeasurement {
-    let (text_font, _) = make_font(style.font.as_ref(), 13);
-    let icon_spec = style.icon_font.as_ref().or(style.font.as_ref());
-    let (icon_font, default_icon_size) = make_font(icon_spec, 13);
-    let icon_size = f64::from(style.icon_size.unwrap_or(default_icon_size as u32));
-    let (text_width, text_height) = if text.is_empty() {
-        (0.0, 0.0)
-    } else {
-        let (width, height) = measure_text(text, text_font);
-        (width + 2.0, height + 2.0)
-    };
-    let (icon_width, icon_height) = match icon_content(icon) {
-        IconContent::None => (0.0, 0.0),
-        IconContent::Glyph(glyph) => {
-            let (width, height) = measure_text(&glyph, icon_font);
-            (width + 2.0, height + 2.0)
+unsafe fn measure_leaf(
+    leaf: &LeafRef<'_>,
+    item_style: &ResolvedStyle,
+) -> Result<ContentMetrics, String> {
+    let resolved = barman_core::resolve_content_style(
+        item_style,
+        Some(match leaf {
+            LeafRef::Text { style, .. } | LeafRef::Icon { style, .. } => style,
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    match leaf {
+        LeafRef::Text { text, .. } => {
+            let (text_font, _) = make_font(resolved.font.as_ref(), 13);
+            if text.is_empty() {
+                return Ok(ContentMetrics {
+                    width: 0.0,
+                    height: 0.0,
+                });
+            }
+            let (width, height) = measure_text(text, text_font);
+            Ok(ContentMetrics {
+                width: width + 2.0,
+                height: height + 2.0,
+            })
         }
-        IconContent::SfSymbol(_) | IconContent::Image(_) => (icon_size, icon_size),
-    };
-    let icon_gap = if icon_width > 0.0 && text_width > 0.0 {
-        2.0
-    } else {
-        0.0
-    };
-    RowMeasurement {
-        metrics: RowMetrics {
-            width: icon_width + icon_gap + text_width,
-            height: icon_height.max(text_height),
-        },
-        icon_width,
-        icon_height,
-        icon_gap,
-        text_width,
-        text_height,
+        LeafRef::Icon { icon, .. } => {
+            let icon_spec = resolved.icon_font.as_ref().or(resolved.font.as_ref());
+            let (icon_font, default_icon_size) = make_font(icon_spec, 13);
+            let icon_size = f64::from(resolved.icon_size.unwrap_or(default_icon_size as u32));
+            match icon_content(icon) {
+                IconContent::None => Ok(ContentMetrics {
+                    width: 0.0,
+                    height: 0.0,
+                }),
+                IconContent::Glyph(glyph) => {
+                    let (width, height) = measure_text(&glyph, icon_font);
+                    Ok(ContentMetrics {
+                        width: width + 2.0,
+                        height: height + 2.0,
+                    })
+                }
+                IconContent::SfSymbol(_) | IconContent::Image(_) => Ok(ContentMetrics {
+                    width: icon_size,
+                    height: icon_size,
+                }),
+            }
+        }
     }
 }
 
@@ -1039,21 +1034,20 @@ unsafe fn measure_row(icon: &Icon, text: &str, style: &ResolvedRowStyle) -> RowM
 /// Uses AppKit font/icon measurement and must run on the main thread inside a live
 /// autorelease pool.
 unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> Result<ItemMeasurement, String> {
-    let rows = content_rows(item);
-    let mut measurements = Vec::with_capacity(rows.len());
-    let mut widest = 0.0_f64;
-    for row in &rows {
-        let row_style = barman_core::resolve_row_style_with(resolved, row.style, row.align)
-            .map_err(|error| error.to_string())?;
-        let measurement = measure_row(row.icon, row.text, &row_style);
-        widest = widest.max(measurement.metrics.width);
-        measurements.push(measurement);
+    let content = item.content.clone();
+    let mut leaf_refs = Vec::new();
+    collect_leaves(&content, &mut leaf_refs);
+    let mut leaves = Vec::with_capacity(leaf_refs.len());
+    for leaf in &leaf_refs {
+        leaves.push(measure_leaf(leaf, resolved)?);
     }
-    let natural = f64::from(resolved.padding_x) * 2.0 + widest;
+    let root = barman_core::measure_content(&content, &leaves);
+    let natural = f64::from(resolved.padding_x) * 2.0 + root.width;
     let total_width = resolved.width.map(f64::from).unwrap_or(natural).max(1.0);
     Ok(ItemMeasurement {
         total_width,
-        rows: measurements,
+        content,
+        leaves,
     })
 }
 
@@ -1158,20 +1152,17 @@ unsafe fn create_item_view(content: id, height: f64) -> ItemView {
     let _: () = msg_send![container, release];
     ItemView {
         container,
-        rows: Vec::new(),
+        leaves: Vec::new(),
     }
 }
 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `parent` must be a valid
-/// live NSView that remains alive while the returned row view is attached.
-unsafe fn create_row_view(parent: id, height: f64) -> RowView {
+/// live NSView that remains alive while the returned leaf view is attached.
+unsafe fn create_leaf_view(parent: id, height: f64) -> LeafView {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
     let container: id = msg_send![class!(NSView), alloc];
     let container: id = msg_send![container, initWithFrame: frame];
-    let _: () = msg_send![container, setWantsLayer: YES];
-    let layer: id = msg_send![container, layer];
-    let _: () = msg_send![layer, setMasksToBounds: YES];
     let icon_label = new_label(frame);
     let icon_image: id = msg_send![class!(NSImageView), alloc];
     let icon_image: id = msg_send![icon_image, initWithFrame: frame];
@@ -1182,7 +1173,7 @@ unsafe fn create_row_view(parent: id, height: f64) -> RowView {
         let _: () = msg_send![subview, release];
     }
     let _: () = msg_send![container, release];
-    RowView {
+    LeafView {
         container,
         icon_label,
         icon_image,
@@ -1196,8 +1187,8 @@ unsafe fn create_row_view(parent: id, height: f64) -> RowView {
 unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
     let value = NSString::alloc(nil).init_str(text);
     let attributes: id = msg_send![class!(NSMutableDictionary), dictionary];
-    let color_key = NSString::alloc(nil).init_str("NSColor");
-    let ligature_key = NSString::alloc(nil).init_str("NSLigature");
+    let color_key: id = NSString::alloc(nil).init_str("NSColor");
+    let ligature_key: id = NSString::alloc(nil).init_str("NSLigature");
     let ligature: id = msg_send![class!(NSNumber), numberWithInt: 1i32];
     let _: () = msg_send![attributes, setObject: font forKey: NSFontAttributeName];
     let _: () = msg_send![attributes, setObject: text_color forKey: color_key];
@@ -1213,97 +1204,79 @@ unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
 }
 
 /// # Safety
-/// Must run on the main thread inside a live autorelease pool with valid live row views
+/// Must run on the main thread inside a live autorelease pool with valid live leaf views
 /// and finite frame geometry.
-unsafe fn update_row_view(
-    view: &RowView,
+unsafe fn update_leaf_view(
+    view: &LeafView,
     frame: NSRect,
-    icon: &Icon,
-    text: &str,
-    resolved: &ResolvedRowStyle,
-    measurement: &RowMeasurement,
+    leaf: &LeafRef<'_>,
+    resolved: &ResolvedContentStyle,
 ) {
     let _: () = msg_send![view.container, setFrame: frame];
-    let row_height = frame.size.height.max(1.0);
-    let row_width = frame.size.width;
-    let vertical_adjust = -1.25;
-    let (text_font, _) = make_font(resolved.font.as_ref(), 13);
-    let (icon_font, _) = make_font(resolved.icon_font.as_ref().or(resolved.font.as_ref()), 13);
+    let _: () = msg_send![view.icon_label, setHidden: YES];
+    let _: () = msg_send![view.icon_image, setHidden: YES];
+    let _: () = msg_send![view.text_label, setHidden: YES];
+    let content_frame = NSRect::new(
+        NSPoint::new(0.0, -1.25),
+        NSSize::new(frame.size.width, frame.size.height),
+    );
     let text_color = color(&resolved.foreground);
     let icon_color = color(resolved.icon_color.as_ref().unwrap_or(&resolved.foreground));
-    let mut x = 0.0;
-    let icon_height = measurement.icon_height.min(row_height).max(1.0);
-    let icon_width = measurement.icon_width.min(row_width).max(0.0);
-    let icon_y = (row_height - icon_height) / 2.0 + vertical_adjust;
-    let icon_frame = NSRect::new(
-        NSPoint::new(x, icon_y),
-        NSSize::new(icon_width, icon_height),
-    );
-    let _: () = msg_send![view.icon_label, setFrame: icon_frame];
-    let _: () = msg_send![view.icon_image, setFrame: icon_frame];
-    match icon_content(icon) {
-        IconContent::None => {
-            let _: () = msg_send![view.icon_label, setHidden: YES];
-            let _: () = msg_send![view.icon_image, setHidden: YES];
+    match leaf {
+        LeafRef::Text { text, .. } => {
+            let (text_font, _) = make_font(resolved.font.as_ref(), 13);
+            let _: () = msg_send![view.text_label, setFrame: content_frame];
+            set_label(view.text_label, text, text_font, text_color);
         }
-        IconContent::Glyph(glyph) => {
-            let _: () = msg_send![view.icon_image, setHidden: YES];
-            set_label(view.icon_label, &glyph, icon_font, icon_color);
-        }
-        IconContent::SfSymbol(symbol) => {
-            let name = NSString::alloc(nil).init_str(&symbol);
-            let image: id = msg_send![
-                class!(NSImage),
-                imageWithSystemSymbolName: name
-                accessibilityDescription: nil
-            ];
-            let _: () = msg_send![name, release];
-            if image != nil {
-                let _: () = msg_send![view.icon_label, setHidden: YES];
-                let _: () = msg_send![view.icon_image, setImage: image];
-                let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
-                let _: () = msg_send![view.icon_image, setHidden: NO];
-            } else {
-                let _: () = msg_send![view.icon_image, setHidden: YES];
-                set_label(view.icon_label, &symbol, icon_font, icon_color);
-            }
-        }
-        IconContent::Image(path) => {
-            let value = NSString::alloc(nil).init_str(&path);
-            let image: id = msg_send![class!(NSImage), alloc];
-            let image: id = msg_send![image, initWithContentsOfFile: value];
-            let _: () = msg_send![value, release];
-            if image != nil {
-                let _: () = msg_send![view.icon_label, setHidden: YES];
-                let _: () = msg_send![view.icon_image, setImage: image];
-                let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
-                let _: () = msg_send![view.icon_image, setHidden: NO];
-                let _: () = msg_send![image, release];
-            } else {
-                let _: () = msg_send![view.icon_image, setHidden: YES];
-                let _: () = msg_send![view.icon_label, setHidden: YES];
+        LeafRef::Icon { icon, .. } => {
+            let (icon_font, _) =
+                make_font(resolved.icon_font.as_ref().or(resolved.font.as_ref()), 13);
+            let _: () = msg_send![view.icon_label, setFrame: content_frame];
+            let _: () = msg_send![view.icon_image, setFrame: content_frame];
+            match icon_content(icon) {
+                IconContent::None => {}
+                IconContent::Glyph(glyph) => {
+                    set_label(view.icon_label, &glyph, icon_font, icon_color);
+                }
+                IconContent::SfSymbol(symbol) => {
+                    let name = NSString::alloc(nil).init_str(&symbol);
+                    let image: id = msg_send![
+                        class!(NSImage),
+                        imageWithSystemSymbolName: name
+                        accessibilityDescription: nil
+                    ];
+                    let _: () = msg_send![name, release];
+                    if image != nil {
+                        let _: () = msg_send![view.icon_image, setImage: image];
+                        let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
+                        let _: () = msg_send![view.icon_image, setHidden: NO];
+                    } else {
+                        set_label(view.icon_label, &symbol, icon_font, icon_color);
+                    }
+                }
+                IconContent::Image(path) => {
+                    let value = NSString::alloc(nil).init_str(&path);
+                    let image: id = msg_send![class!(NSImage), alloc];
+                    let image: id = msg_send![image, initWithContentsOfFile: value];
+                    let _: () = msg_send![value, release];
+                    if image != nil {
+                        let _: () = msg_send![view.icon_image, setImage: image];
+                        let _: () = msg_send![view.icon_image, setContentTintColor: icon_color];
+                        let _: () = msg_send![view.icon_image, setHidden: NO];
+                        let _: () = msg_send![image, release];
+                    }
+                }
             }
         }
     }
-    x += measurement.icon_width + measurement.icon_gap;
-    let text_width = measurement.text_width.min((row_width - x).max(0.0));
-    let text_height = measurement.text_height.min(row_height).max(1.0);
-    let text_y = (row_height - text_height) / 2.0 + vertical_adjust;
-    let text_frame = NSRect::new(
-        NSPoint::new(x, text_y),
-        NSSize::new(text_width, text_height),
-    );
-    let _: () = msg_send![view.text_label, setFrame: text_frame];
-    set_label(view.text_label, text, text_font, text_color);
 }
 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool with valid live item views,
-/// finite frame geometry, and row views owned by the container.
+/// finite frame geometry, and leaf views owned by the container.
 unsafe fn update_item_view(
     view: &mut ItemView,
     placed: &PlacedItem,
-    item: &Item,
     measurement: &ItemMeasurement,
     resolved: &ResolvedStyle,
     height: f64,
@@ -1336,63 +1309,54 @@ unsafe fn update_item_view(
         let _: () = msg_send![layer, setBorderWidth: 0.0_f64];
     }
 
-    let rows = content_rows(item);
-    let row_count = rows.len();
-    while view.rows.len() > row_count {
-        let row = view.rows.pop().expect("checked row count");
-        let _: () = msg_send![row.container, removeFromSuperview];
+    let mut leaves = Vec::new();
+    collect_leaves(&measurement.content, &mut leaves);
+    while view.leaves.len() > leaves.len() {
+        let leaf = view.leaves.pop().expect("checked leaf count");
+        let _: () = msg_send![leaf.container, removeFromSuperview];
     }
-    while view.rows.len() < row_count {
-        view.rows.push(create_row_view(view.container, height));
+    while view.leaves.len() < leaves.len() {
+        view.leaves.push(create_leaf_view(view.container, height));
     }
-    let mut row_styles = Vec::with_capacity(row_count);
-    let mut row_aligns = Vec::with_capacity(row_count);
-    for row in &rows {
-        let style = barman_core::resolve_row_style_with(resolved, row.style, row.align)
-            .map_err(|error| error.to_string())?;
-        row_aligns.push(style.align);
-        row_styles.push(style);
+    let mut styles = Vec::with_capacity(leaves.len());
+    for leaf in &leaves {
+        let style = match leaf {
+            LeafRef::Text { style, .. } | LeafRef::Icon { style, .. } => style,
+        };
+        styles.push(
+            barman_core::resolve_content_style(resolved, Some(style))
+                .map_err(|error| error.to_string())?,
+        );
     }
-    for row in &view.rows {
-        let _: () = msg_send![row.container, setHidden: YES];
+    for leaf in &view.leaves {
+        let _: () = msg_send![leaf.container, setHidden: YES];
     }
     let padding_x = f64::from(resolved.padding_x);
     let padding_y = f64::from(resolved.padding_y);
     let inner_width = (placed.width - 2.0 * padding_x).max(0.0);
     let inner_height = (height - 2.0 * padding_y).max(0.0);
-    let metrics: Vec<RowMetrics> = measurement.rows.iter().map(|row| row.metrics).collect();
-    let placements = barman_core::layout_rows(
-        &metrics,
+    let placements = barman_core::layout_content(
+        &measurement.content,
+        &measurement.leaves,
         inner_width,
         inner_height,
-        f64::from(resolved.row_gap),
         resolved.align,
-        &row_aligns,
     );
     let content_top = height - padding_y;
     for placement in placements {
-        let index = placement.index;
-        let row = &rows[index];
-        let style = &row_styles[index];
-        let row_measurement = &measurement.rows[index];
-        let row_view = &view.rows[index];
-        let full_height = row_measurement.metrics.height.max(1.0);
-        let row_frame = NSRect::new(
+        let index = placement.leaf;
+        let leaf = &leaves[index];
+        let style = &styles[index];
+        let leaf_view = &view.leaves[index];
+        let leaf_frame = NSRect::new(
             NSPoint::new(
                 padding_x + placement.x,
-                content_top - placement.top - full_height,
+                content_top - placement.top - placement.height,
             ),
-            NSSize::new(placement.width, full_height),
+            NSSize::new(placement.width, placement.height),
         );
-        let _: () = msg_send![row_view.container, setHidden: NO];
-        update_row_view(
-            row_view,
-            row_frame,
-            row.icon,
-            row.text,
-            style,
-            row_measurement,
-        );
+        let _: () = msg_send![leaf_view.container, setHidden: NO];
+        update_leaf_view(leaf_view, leaf_frame, leaf, style);
     }
     Ok(())
 }
@@ -1466,7 +1430,7 @@ unsafe fn render_items(
         let view = views
             .entry(placed_item.id.clone())
             .or_insert_with(|| create_item_view(content, height));
-        update_item_view(view, placed_item, item, &measurement, &resolved, height)?;
+        update_item_view(view, placed_item, &measurement, &resolved, height)?;
     }
     Ok(placed)
 }
@@ -1722,6 +1686,20 @@ fn group_bounds(screen_width: f64, padding: f64, widths: [f64; 3]) -> [GroupBoun
 mod tests {
     use super::*;
 
+    fn text_content(text: &str) -> Content {
+        Content::Text {
+            text: text.into(),
+            style: ContentStyle::default(),
+        }
+    }
+
+    fn update_text(update: &barman_core::ItemUpdate) -> Option<&str> {
+        match update.content.as_ref()? {
+            Content::Text { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     #[test]
     fn hit_testing_routes_clicks_only_to_visible_rendered_items() {
         let mut items = std::collections::BTreeMap::new();
@@ -1730,8 +1708,7 @@ mod tests {
             barman_core::Item {
                 id: "count".into(),
                 position: barman_core::Position::Left,
-                text: "click me".into(),
-                icon: "●".into(),
+                content: Content::default(),
                 visible: true,
                 padding: 0,
                 foreground: None,
@@ -1745,7 +1722,8 @@ mod tests {
             "pulse.count".into(),
             ItemMeasurement {
                 total_width: 100.0,
-                rows: Vec::new(),
+                content: Content::default(),
+                leaves: Vec::new(),
             },
         );
         let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
@@ -1886,8 +1864,7 @@ mod tests {
         let mut item = barman_core::Item {
             id: "time".into(),
             position: barman_core::Position::Right,
-            text: "old".into(),
-            icon: "◷".into(),
+            content: text_content("old"),
             visible: true,
             padding: 2,
             foreground: None,
@@ -1899,8 +1876,7 @@ mod tests {
             barman_core::ItemUpdate {
                 id: "time".into(),
                 position: Some(barman_core::Position::Left),
-                text: Some("now".into()),
-                icon: None,
+                content: Some(text_content("now")),
                 visible: Some(false),
                 padding: None,
                 foreground: None,
@@ -1908,47 +1884,37 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(item.text, "now");
-        assert_eq!(item.icon.to_string(), "◷");
+        assert_eq!(item.content, text_content("now"));
         assert!(!item.visible);
         assert_eq!(item.position, barman_core::Position::Left);
     }
 
     #[test]
-    fn live_update_replaces_full_row_list() {
+    fn live_update_replaces_full_content_tree() {
         let mut item = barman_core::Item {
             id: "stats".into(),
-            rows: Some(vec![barman_core::Row {
-                text: "old".into(),
-                ..Default::default()
-            }]),
+            content: text_content("old"),
             ..Default::default()
         };
-        let replacement = vec![
-            barman_core::Row {
-                text: "one".into(),
-                ..Default::default()
-            },
-            barman_core::Row {
-                text: "two".into(),
-                ..Default::default()
-            },
-            barman_core::Row {
-                text: "three".into(),
-                ..Default::default()
-            },
-        ];
+        let replacement = Content::Column {
+            gap: None,
+            align: None,
+            children: vec![
+                text_content("one"),
+                text_content("two"),
+                text_content("three"),
+            ],
+        };
         apply_update(
             &mut item,
             barman_core::ItemUpdate {
                 id: "stats".into(),
-                rows: Some(replacement),
+                content: Some(replacement.clone()),
                 ..Default::default()
             },
         );
-        let rows = item.rows.unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[2].text, "three");
+        assert_eq!(item.content, replacement);
+        assert_eq!(item.content.leaf_count(), 3);
     }
 
     #[test]
@@ -2030,8 +1996,7 @@ mod tests {
                 format!("p.{id}"),
                 Item {
                     id: id.into(),
-                    text: "x".into(),
-                    icon: "●".into(),
+                    content: text_content("x"),
                     visible: true,
                     ..Default::default()
                 },
@@ -2043,7 +2008,8 @@ mod tests {
                 id.into(),
                 ItemMeasurement {
                     total_width: 50.0,
-                    rows: Vec::new(),
+                    content: Content::default(),
+                    leaves: Vec::new(),
                 },
             );
         }
@@ -2090,7 +2056,16 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("init.lua"),
-            "return {items={{id='widget',text='x'}}, handlers={widget={click=function(e) return {{id='widget',text='clicked '..tostring(e.button)..' '..e.type}} end}}}",
+            r#"return {
+                items = { { id = 'widget', content = { type = 'text', text = 'x' } } },
+                handlers = {
+                    widget = {
+                        click = function(e)
+                            return { { id = 'widget', content = { type = 'text', text = 'clicked '..tostring(e.button)..' '..e.type } } }
+                        end,
+                    },
+                },
+            }"#,
         )
         .unwrap();
         let mut handles = barman_plugin::load_parallel_with_cache_root(
@@ -2115,7 +2090,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
-        assert_eq!(updates[0].text.as_deref(), Some("clicked 1 click"));
+        assert_eq!(update_text(&updates[0]), Some("clicked 1 click"));
         drop(handle);
         let _ = std::fs::remove_dir_all(root);
     }

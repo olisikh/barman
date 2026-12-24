@@ -1,5 +1,7 @@
 # Configuration
 
+Barman is pre-alpha; this schema and the CLI may change incompatibly without version bumps or backward-compatibility layers.
+
 Default path: `~/.config/barman/config.toml`. CLI accepts `--config PATH` or `-c PATH`. Relative package paths resolve relative to the config file; `~` and `~/...` expand using `$HOME`.
 
 ```toml

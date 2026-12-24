@@ -1191,7 +1191,10 @@ unsafe fn update_leaf_view(
     view.icon_label.setHidden(true);
     view.icon_image.setHidden(true);
     view.text_label.setHidden(true);
-    let content_frame = frame;
+    let content_frame = NSRect::new(
+        NSPoint::new(0.0, 1.0),
+        NSSize::new(frame.size.width, frame.size.height + 2.0),
+    );
     let text_color = color(&resolved.foreground);
     let icon_color = color(resolved.icon_color.as_ref().unwrap_or(&resolved.foreground));
     match leaf {

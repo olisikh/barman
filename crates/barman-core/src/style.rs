@@ -158,6 +158,7 @@ pub struct Theme {
     pub padding: Option<Insets>,
     pub item_spacing: Option<u32>,
     pub corner_radius: Option<u32>,
+    pub border: Option<Border>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +399,9 @@ fn apply_theme(resolved: &mut ResolvedStyle, theme: &Theme) {
     }
     if let Some(radius) = theme.corner_radius {
         resolved.corner_radius = radius;
+    }
+    if theme.border.is_some() {
+        resolved.border = theme.border.clone();
     }
 }
 

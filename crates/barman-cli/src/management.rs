@@ -4,16 +4,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::changeset::LayoutMoveTarget;
 use crate::{changeset::Changeset, packages, Config, Inspection};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
-    Add {
+    Install {
         source: String,
         widgets: Vec<Widget>,
-        suggested_layout: bool,
-        explicit_layout: bool,
     },
     Remove {
         id: String,
@@ -22,10 +21,13 @@ pub enum Operation {
         id: String,
     },
     UpdateAll,
-    Widgets {
+    Select {
         id: String,
         widgets: Vec<Widget>,
-        explicit_layout: bool,
+    },
+    LayoutMove {
+        item: String,
+        target: LayoutMoveTarget,
     },
 }
 
@@ -64,11 +66,17 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         std::str::from_utf8(&original).map_err(|e| format!("invalid config encoding: {e}"))?;
     let old_config: Config = toml::from_str(text).map_err(|e| format!("invalid config: {e}"))?;
     let mut changes = Changeset::parse(text)?;
-    if let Operation::Add { source, .. } = operation {
-        if source.is_empty() {
-            return Err("package source must not be empty".into());
+    match operation {
+        Operation::Install { source, .. } => {
+            if source.is_empty() {
+                return Err("package source must not be empty".into());
+            }
+            changes.add_package(source)?;
         }
-        changes.add_package(source)?;
+        Operation::LayoutMove { item, target } => {
+            changes.move_layout_item(&old_config.layout, item, target)?;
+        }
+        _ => {}
     }
     let proposed: Config =
         toml::from_str(&changes.render()).map_err(|e| format!("invalid candidate config: {e}"))?;
@@ -77,7 +85,7 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         return Err("config changed while the candidate was being prepared".into());
     }
     let seed = match operation {
-        Operation::Add { .. } => {
+        Operation::Install { .. } => {
             let added_path = publication
                 .paths
                 .last()
@@ -90,7 +98,7 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
             changes.seed_settings(&seed.plugin_id, &seed.settings)?;
             Some(seed)
         }
-        Operation::Widgets { .. } => None,
+        Operation::Select { .. } | Operation::LayoutMove { .. } => None,
         Operation::Update { id } => {
             let (index, _) = find_manifest(&publication, id)?;
             publication.update_at(index)?;
@@ -154,39 +162,18 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
             .map_err(|e| format!("invalid suggested layout: {e}"))?;
     }
     let selection = match operation {
-        Operation::Add {
-            widgets,
-            suggested_layout,
-            explicit_layout,
-            ..
-        } if !widgets.is_empty() || *suggested_layout || *explicit_layout => Some((
-            &seed.as_ref().expect("add has seed").plugin_id,
-            widgets,
-            *suggested_layout,
-            *explicit_layout,
+        Operation::Install { widgets, .. } => Some((
+            seed.as_ref().expect("install has seed").plugin_id.as_str(),
+            widgets.as_slice(),
+            seed.as_ref()
+                .and_then(|value| value.suggested_layout.as_ref()),
         )),
-        Operation::Widgets {
-            id,
-            widgets,
-            explicit_layout,
-        } => Some((id, widgets, false, *explicit_layout)),
+        Operation::Select { id, widgets } => Some((id.as_str(), widgets.as_slice(), None)),
         _ => None,
     };
-    if let Some((id, widgets, use_suggestions, explicit_layout)) = selection {
-        apply_widget_selection(
-            &mut changes,
-            &config,
-            &inspection,
-            id,
-            widgets,
-            if use_suggestions {
-                seed.as_ref()
-                    .and_then(|value| value.suggested_layout.as_ref())
-            } else {
-                None
-            },
-            explicit_layout,
-        )?;
+    if let Some((id, widgets, suggestions)) = selection {
+        let placements = compute_placements(&inspection, id, widgets, suggestions)?;
+        apply_widget_selection(&mut changes, &inspection, id, &placements)?;
         candidate_text = changes.render();
         config = toml::from_str(&candidate_text)
             .map_err(|e| format!("invalid candidate config: {e}"))?;
@@ -253,14 +240,72 @@ fn find_manifest(
     Ok((index, manifests))
 }
 
-fn apply_widget_selection(
-    changes: &mut Changeset,
-    config: &Config,
+fn compute_placements(
     inspection: &Inspection,
     id: &str,
     widgets: &[Widget],
     suggestions: Option<&barman_core::Layout>,
-    explicit_layout: bool,
+) -> Result<Vec<(String, String)>, String> {
+    let target = inspection
+        .runtimes
+        .iter()
+        .find(|runtime| runtime.manifest.id == id)
+        .ok_or_else(|| format!("plugin `{id}` is not declared or did not initialize"))?;
+    let prefix = format!("{id}.");
+    let mut placements = Vec::new();
+    if !widgets.is_empty() {
+        for widget in widgets {
+            let qualified = widget_qualified_id(&prefix, widget)?;
+            placements.push((qualified, widget.section.clone()));
+        }
+    } else if let Some(layout) = suggestions {
+        for (section, items) in [
+            ("left", &layout.left),
+            ("center", &layout.center),
+            ("right", &layout.right),
+        ] {
+            placements.extend(
+                items
+                    .iter()
+                    .cloned()
+                    .map(|item| (item, section.to_string())),
+            );
+        }
+    } else {
+        for item in &target.items {
+            let section = match item.position {
+                barman_core::Position::Left => "left",
+                barman_core::Position::Center => "center",
+                barman_core::Position::Right => "right",
+            };
+            placements.push((item.qualified_id(id), section.to_string()));
+        }
+    }
+    Ok(placements)
+}
+
+fn widget_qualified_id(prefix: &str, widget: &Widget) -> Result<String, String> {
+    if widget.id.is_empty() {
+        return Err("widget ID must not be empty".into());
+    }
+    if !matches!(widget.section.as_str(), "left" | "center" | "right") {
+        return Err("widget section must be left, center, or right".into());
+    }
+    if let Some(rest) = widget.id.strip_prefix(prefix) {
+        if rest.is_empty() {
+            return Err("widget ID must not be empty".into());
+        }
+        Ok(widget.id.clone())
+    } else {
+        Ok(format!("{prefix}{}", widget.id))
+    }
+}
+
+fn apply_widget_selection(
+    changes: &mut Changeset,
+    inspection: &Inspection,
+    id: &str,
+    placements: &[(String, String)],
 ) -> Result<(), String> {
     let target = inspection
         .runtimes
@@ -273,6 +318,18 @@ fn apply_widget_selection(
         .map(|item| item.qualified_id(id))
         .collect();
     let owned_set: std::collections::HashSet<_> = owned.iter().map(String::as_str).collect();
+    let mut selected = std::collections::HashSet::new();
+    for (item, section) in placements {
+        if !owned_set.contains(item.as_str()) {
+            return Err(format!("widget `{item}` does not belong to plugin `{id}`"));
+        }
+        if !matches!(section.as_str(), "left" | "center" | "right") {
+            return Err(format!("invalid layout section `{section}`"));
+        }
+        if !selected.insert(item.as_str()) {
+            return Err(format!("widget `{item}` was selected more than once"));
+        }
+    }
     for other in inspection
         .runtimes
         .iter()
@@ -289,49 +346,7 @@ fn apply_widget_selection(
             ));
         }
     }
-    if config.layout.is_none() && !explicit_layout {
-        return Err("changing an implicit layout requires --explicit-layout; this freezes current visible widgets".into());
-    }
-    let mut placements = Vec::new();
-    if let Some(layout) = suggestions {
-        for (section, items) in [
-            ("left", &layout.left),
-            ("center", &layout.center),
-            ("right", &layout.right),
-        ] {
-            placements.extend(
-                items
-                    .iter()
-                    .cloned()
-                    .map(|item| (item, section.to_string())),
-            );
-        }
-    }
-    let prefix = format!("{id}.");
-    for widget in widgets {
-        if widget.id.is_empty() {
-            return Err("widget ID must not be empty".into());
-        }
-        let qualified = if widget.id.starts_with(&prefix) {
-            widget.id.clone()
-        } else {
-            format!("{prefix}{}", widget.id)
-        };
-        placements.push((qualified, widget.section.clone()));
-    }
-    let base = if config.layout.is_none() {
-        let groups = crate::render_groups(config, &inspection.report);
-        Some(groups.map(|group| {
-            group
-                .into_iter()
-                .map(|(item, _)| item)
-                .filter(|item| !owned_set.contains(item.as_str()))
-                .collect()
-        }))
-    } else {
-        None
-    };
-    changes.replace_layout(&owned, &placements, base.as_ref())
+    changes.replace_layout(&owned, placements)
 }
 
 fn owned_layout_items(
@@ -340,9 +355,7 @@ fn owned_layout_items(
     manifests: &[barman_core::Manifest],
     inspection: &Inspection,
 ) -> Result<Vec<String>, String> {
-    let Some(layout) = &config.layout else {
-        return Ok(Vec::new());
-    };
+    let layout = &config.layout;
     let prefix = format!("{id}.");
     let mut owned = Vec::new();
     for item in layout
@@ -401,88 +414,24 @@ pub fn canonical_config(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("resolve config {}: {e}", path.display()))
 }
 
-pub fn run(args: &[String]) -> Result<String, String> {
-    let action = args
-        .first()
-        .ok_or("usage: barman plugin <add SOURCE|remove ID|widgets ID|update [ID]> [options]")?;
-    let argument = args
-        .get(1)
-        .filter(|value| !(action == "update" && value.starts_with('-')))
-        .cloned();
-    if argument.is_none() && action != "update" {
-        return Err("plugin command requires a source or ID".into());
+pub(crate) fn parse_widget_value(value: &str) -> Result<Widget, String> {
+    let (id, section) = value
+        .rsplit_once('=')
+        .ok_or("--widget requires ITEM=SECTION")?;
+    if id.is_empty() || !matches!(section, "left" | "center" | "right") {
+        return Err("--widget requires a nonempty ITEM and left, center, or right SECTION".into());
     }
-    let mut config = None;
-    let mut widgets = Vec::new();
-    let mut suggested_layout = false;
-    let mut explicit_layout = false;
-    let mut index = if argument.is_some() { 2 } else { 1 };
-    while index < args.len() {
-        match args[index].as_str() {
-            "--config" | "-c" => {
-                index += 1;
-                config = Some(PathBuf::from(
-                    args.get(index).ok_or("--config requires a path")?,
-                ));
-            }
-            "--widget" => {
-                index += 1;
-                let value = args.get(index).ok_or("--widget requires ITEM=SECTION")?;
-                let (id, section) = value
-                    .rsplit_once('=')
-                    .ok_or("--widget requires ITEM=SECTION")?;
-                if id.is_empty() || !matches!(section, "left" | "center" | "right") {
-                    return Err(
-                        "--widget requires a nonempty ITEM and left, center, or right SECTION"
-                            .into(),
-                    );
-                }
-                widgets.push(Widget {
-                    id: id.into(),
-                    section: section.into(),
-                });
-            }
-            "--suggested-layout" => suggested_layout = true,
-            "--explicit-layout" => explicit_layout = true,
-            value => return Err(format!("unknown argument `{value}`")),
-        }
-        index += 1;
-    }
-    let (operation, verb) = match action.as_str() {
-        "add" => (
-            Operation::Add {
-                source: argument.ok_or("plugin command requires a source or ID")?,
-                widgets,
-                suggested_layout,
-                explicit_layout,
-            },
-            "added",
-        ),
-        "remove" if widgets.is_empty() && !suggested_layout && !explicit_layout => (
-            Operation::Remove {
-                id: argument.ok_or("plugin command requires a source or ID")?,
-            },
-            "removed",
-        ),
-        "update" if widgets.is_empty() && !suggested_layout && !explicit_layout => (
-            argument.map_or(Operation::UpdateAll, |id| Operation::Update { id }),
-            "updated",
-        ),
-        "widgets" if !suggested_layout => (
-            Operation::Widgets {
-                id: argument.ok_or("plugin command requires a source or ID")?,
-                widgets,
-                explicit_layout,
-            },
-            "widgets updated",
-        ),
-        _ => return Err("invalid plugin action or options".into()),
-    };
-    let message = if matches!(operation, Operation::UpdateAll) {
-        "plugin update sweep completed".to_string()
-    } else {
-        format!("plugin {verb}")
-    };
+    Ok(Widget {
+        id: id.into(),
+        section: section.into(),
+    })
+}
+
+pub(crate) fn apply_operation(
+    config: Option<PathBuf>,
+    operation: Operation,
+    message: &str,
+) -> Result<String, String> {
     let path = canonical_config(&config.map(Ok).unwrap_or_else(crate::default_config)?)?;
     match crate::daemon::HostSlot::try_acquire()? {
         Some(_slot) => {
@@ -499,6 +448,67 @@ pub fn run(args: &[String]) -> Result<String, String> {
             Ok(format!("{message} and active host reloaded"))
         }
     }
+}
+
+pub fn run(args: &[String]) -> Result<String, String> {
+    let action = args
+        .first()
+        .ok_or("usage: barman plugin <install SOURCE|remove ID|update [ID]> [options]")?;
+    let argument = args
+        .get(1)
+        .filter(|value| !(action == "update" && value.starts_with('-')))
+        .cloned();
+    if argument.is_none() && action != "update" {
+        return Err("plugin command requires a source or ID".into());
+    }
+    let mut config = None;
+    let mut widgets = Vec::new();
+    let mut index = if argument.is_some() { 2 } else { 1 };
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" | "-c" => {
+                index += 1;
+                config = Some(PathBuf::from(
+                    args.get(index).ok_or("--config requires a path")?,
+                ));
+            }
+            "--widget" => {
+                index += 1;
+                let value = args.get(index).ok_or("--widget requires ITEM=SECTION")?;
+                widgets.push(parse_widget_value(value)?);
+            }
+            value => return Err(format!("unknown argument `{value}`")),
+        }
+        index += 1;
+    }
+    let (operation, message) = match action.as_str() {
+        "install" => (
+            Operation::Install {
+                source: argument.ok_or("plugin command requires a source or ID")?,
+                widgets,
+            },
+            "plugin installed".to_string(),
+        ),
+        "remove" if widgets.is_empty() => (
+            Operation::Remove {
+                id: argument.ok_or("plugin command requires a source or ID")?,
+            },
+            "plugin removed".to_string(),
+        ),
+        "update" if widgets.is_empty() => {
+            let all = argument.is_none();
+            (
+                argument.map_or(Operation::UpdateAll, |id| Operation::Update { id }),
+                if all {
+                    "plugin update sweep completed".to_string()
+                } else {
+                    "plugin updated".to_string()
+                },
+            )
+        }
+        _ => return Err("invalid plugin action or options".into()),
+    };
+    apply_operation(config, operation, &message)
 }
 
 #[cfg(test)]
@@ -547,11 +557,9 @@ mod tests {
             self.0.join("config.toml")
         }
         fn operation(&self) -> Operation {
-            Operation::Add {
+            Operation::Install {
                 source: "clock".into(),
                 widgets: Vec::new(),
-                suggested_layout: false,
-                explicit_layout: false,
             }
         }
     }
@@ -571,7 +579,7 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let candidate = prepare(&path, &fixture.operation()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(candidate.config.layout.is_none());
+        assert_eq!(candidate.config.layout.right, ["clock.time"]);
         candidate.publication.commit().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# retain"));
@@ -582,10 +590,10 @@ mod tests {
             config.plugins["clock"]["format"].as_str(),
             Some("suggested")
         );
-        assert!(config.layout.is_none());
+        assert_eq!(config.layout.right, ["clock.time"]);
     }
     #[test]
-    fn selection_requires_opt_in_and_preserves_implicit_other_widgets() {
+    fn install_selection_is_explicit_and_preserves_other_widgets() {
         let fixture = Fixture::new();
         let other = fixture.0.join("other");
         fs::create_dir(&other).unwrap();
@@ -599,61 +607,54 @@ mod tests {
             "return {items={{id='one',position='left'}}}",
         )
         .unwrap();
-        let original = "# preserve\npackages=['other']\n";
+        let original = "# preserve\npackages=['other']\n[layout]\nleft=['other.one']\n";
         fs::write(fixture.config(), original).unwrap();
-        let make_add = |explicit_layout| Operation::Add {
-            source: "clock".into(),
-            widgets: vec![Widget {
-                id: "time".into(),
-                section: "right".into(),
-            }],
-            suggested_layout: false,
-            explicit_layout,
-        };
-        let error = match prepare(&fixture.config(), &make_add(false)) {
-            Err(error) => error,
-            Ok(_) => panic!("implicit layout changed"),
-        };
-        assert!(error.contains("--explicit-layout"));
-        assert_eq!(fs::read_to_string(fixture.config()).unwrap(), original);
-        let candidate = prepare(&fixture.config(), &make_add(true)).unwrap();
-        let layout = candidate.config.layout.as_ref().unwrap();
+        let candidate = prepare(
+            &fixture.config(),
+            &Operation::Install {
+                source: "clock".into(),
+                widgets: vec![Widget {
+                    id: "time".into(),
+                    section: "right".into(),
+                }],
+            },
+        )
+        .unwrap();
+        let layout = &candidate.config.layout;
         assert_eq!(layout.left, ["other.one"]);
         assert_eq!(layout.right, ["clock.time"]);
         candidate.publication.commit().unwrap();
         let candidate = prepare(
             &fixture.config(),
-            &Operation::Widgets {
+            &Operation::Select {
                 id: "clock".into(),
                 widgets: vec![Widget {
                     id: "time".into(),
                     section: "center".into(),
                 }],
-                explicit_layout: false,
             },
         )
         .unwrap();
-        let layout = candidate.config.layout.as_ref().unwrap();
+        let layout = &candidate.config.layout;
         assert_eq!(layout.left, ["other.one"]);
         assert_eq!(layout.center, ["clock.time"]);
         assert!(layout.right.is_empty());
         candidate.publication.commit().unwrap();
         let candidate = prepare(
             &fixture.config(),
-            &Operation::Widgets {
+            &Operation::Select {
                 id: "clock".into(),
                 widgets: Vec::new(),
-                explicit_layout: false,
             },
         )
         .unwrap();
-        let layout = candidate.config.layout.as_ref().unwrap();
+        let layout = &candidate.config.layout;
         assert_eq!(layout.left, ["other.one"]);
         assert!(layout.center.is_empty());
     }
 
     #[test]
-    fn suggested_layout_is_opt_in_and_preserves_explicit_other_widgets() {
+    fn install_uses_suggested_layout_by_default_and_preserves_explicit_other_widgets() {
         let fixture = Fixture::new();
         let other = fixture.0.join("other");
         fs::create_dir(&other).unwrap();
@@ -670,15 +671,13 @@ mod tests {
         .unwrap();
         let candidate = prepare(
             &fixture.config(),
-            &Operation::Add {
+            &Operation::Install {
                 source: "clock".into(),
                 widgets: Vec::new(),
-                suggested_layout: true,
-                explicit_layout: false,
             },
         )
         .unwrap();
-        let layout = candidate.config.layout.as_ref().unwrap();
+        let layout = &candidate.config.layout;
         assert_eq!(layout.left, ["other.one"]);
         assert_eq!(layout.right, ["clock.time"]);
         candidate.publication.commit().unwrap();
@@ -687,19 +686,84 @@ mod tests {
             .contains("# unrelated"));
         let error = match prepare(
             &fixture.config(),
-            &Operation::Widgets {
+            &Operation::Select {
                 id: "clock".into(),
                 widgets: vec![Widget {
                     id: "missing".into(),
                     section: "left".into(),
                 }],
-                explicit_layout: false,
             },
         ) {
             Err(error) => error,
             Ok(_) => panic!("accepted unknown widget"),
         };
         assert!(error.contains("does not belong"));
+    }
+
+    #[test]
+    fn layout_move_reorders_explicitly_and_rejects_invalid_targets() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.0.join("clock/init.lua"),
+            "return {items={{id='time'},{id='other'}}}",
+        )
+        .unwrap();
+        fs::write(
+            fixture.config(),
+            "packages=['clock']\n[layout]\nleft=['clock.time']\nright=['clock.other']\n",
+        )
+        .unwrap();
+        let moved = prepare(
+            &fixture.config(),
+            &Operation::LayoutMove {
+                item: "clock.other".into(),
+                target: LayoutMoveTarget::Before {
+                    anchor: "clock.time".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.config.layout.left, ["clock.other", "clock.time"]);
+        assert!(moved.config.layout.right.is_empty());
+        moved.publication.commit().unwrap();
+        let moved = prepare(
+            &fixture.config(),
+            &Operation::LayoutMove {
+                item: "clock.time".into(),
+                target: LayoutMoveTarget::After {
+                    anchor: "clock.other".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.config.layout.left, ["clock.other", "clock.time"]);
+        drop(moved);
+        let moved = prepare(
+            &fixture.config(),
+            &Operation::LayoutMove {
+                item: "clock.time".into(),
+                target: LayoutMoveTarget::Section {
+                    section: "right".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.config.layout.left, ["clock.other"]);
+        assert_eq!(moved.config.layout.right, ["clock.time"]);
+        drop(moved);
+        let error = match prepare(
+            &fixture.config(),
+            &Operation::LayoutMove {
+                item: "clock.time".into(),
+                target: LayoutMoveTarget::Before {
+                    anchor: "clock.time".into(),
+                },
+            },
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("accepted self-relative move"),
+        };
+        assert!(error.contains("itself"));
     }
 
     #[test]
@@ -722,7 +786,7 @@ mod tests {
         assert_eq!(parsed.packages, ["other"]);
         assert!(!parsed.plugins.contains_key("clock"));
         assert_eq!(parsed.plugins["clock.extra"]["keep"].as_bool(), Some(true));
-        assert_eq!(parsed.layout.unwrap().left, ["clock.extra.widget"]);
+        assert_eq!(parsed.layout.left, ["clock.extra.widget"]);
         assert!(output.contains("# keep"));
         assert!(fixture.0.join("clock/plugin.toml").exists());
     }
@@ -769,7 +833,7 @@ mod tests {
         let (config, _) =
             crate::load_resolved_config(&fixture.config(), packages::Mode::ReadOnly).unwrap();
         assert!(config.packages.is_empty());
-        assert!(config.layout.unwrap().right.is_empty());
+        assert!(config.layout.right.is_empty());
         assert!(fixture.0.join("clock/plugin.toml").exists());
     }
 
@@ -832,14 +896,12 @@ mod tests {
         );
         packages::with_test_rewrite("https://github.com/test/package.git", &repo, || {
             let source = "git:github.com/test/package";
-            let add = Operation::Add {
+            let add = Operation::Install {
                 source: source.into(),
                 widgets: vec![Widget {
                     id: "time".into(),
                     section: "left".into(),
                 }],
-                suggested_layout: false,
-                explicit_layout: true,
             };
             prepare(&fixture.config(), &add)
                 .unwrap()
@@ -1153,5 +1215,32 @@ mod tests {
         assert!(error.contains("clock.missing"), "{error}");
         assert_eq!(fs::read(fixture.config()).unwrap(), before);
         assert!(!fixture.0.join(".config.toml.barman.lock").exists());
+    }
+    #[test]
+    fn install_without_suggestions_uses_declared_positions_and_appends() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.0.join("clock/config.toml")).unwrap();
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join("plugin.toml"),
+            "id='other'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(other.join("init.lua"), "return {items={{id='one'}}}").unwrap();
+        fs::write(
+            fixture.0.join("clock/init.lua"),
+            "return {items={{id='time',position='right'},{id='hidden',position='center',visible=false}}}",
+        )
+        .unwrap();
+        fs::write(
+            fixture.config(),
+            "packages=['other']\n[layout]\nleft=['other.one']\n",
+        )
+        .unwrap();
+        let candidate = prepare(&fixture.config(), &fixture.operation()).unwrap();
+        assert_eq!(candidate.config.layout.left, ["other.one"]);
+        assert_eq!(candidate.config.layout.center, ["clock.hidden"]);
+        assert_eq!(candidate.config.layout.right, ["clock.time"]);
     }
 }

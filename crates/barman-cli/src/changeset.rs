@@ -1,3 +1,5 @@
+use barman_core::Layout;
+use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 /// A formatting-preserving, in-memory edit to Barman's configuration.
@@ -169,14 +171,12 @@ impl Changeset {
         Ok(())
     }
 
-    /// Replace this plugin's explicit widget selection. `implicit_base` is
-    /// supplied only after the caller has explicitly opted into freezing an
-    /// implicit layout; it contains the other plugins' currently visible items.
+    /// Replace this plugin's explicit widget selection. Existing entries for
+    /// other plugins keep their order; new placements are appended per group.
     pub(crate) fn replace_layout(
         &mut self,
         owned_items: &[String],
         placements: &[(String, String)],
-        implicit_base: Option<&[Vec<String>; 3]>,
     ) -> Result<(), String> {
         let owned: std::collections::HashSet<_> = owned_items.iter().map(String::as_str).collect();
         let mut selected = std::collections::HashSet::new();
@@ -192,15 +192,9 @@ impl Changeset {
             }
         }
         if self.document.get("layout").is_none() {
-            let base =
-                implicit_base.ok_or("changing an implicit layout requires --explicit-layout")?;
             let mut table = Table::new();
-            for (section, items) in ["left", "center", "right"].into_iter().zip(base) {
-                let mut array = Array::new();
-                for item in items {
-                    array.push(item.as_str());
-                }
-                table.insert(section, Item::Value(Value::Array(array)));
+            for section in ["left", "center", "right"] {
+                table.insert(section, Item::Value(Value::Array(Array::new())));
             }
             self.document["layout"] = Item::Table(table);
         }
@@ -254,6 +248,72 @@ impl Changeset {
         Ok(())
     }
 
+    /// Move one configured layout item relative to an anchor or to the end of
+    /// a section. Existing order of other items is preserved.
+    pub(crate) fn move_layout_item(
+        &mut self,
+        current: &Layout,
+        item: &str,
+        target: &LayoutMoveTarget,
+    ) -> Result<(), String> {
+        let sections = [
+            ("left", &current.left),
+            ("center", &current.center),
+            ("right", &current.right),
+        ];
+        let find = |id: &str| -> Result<(&'static str, usize), String> {
+            sections
+                .iter()
+                .find_map(|(section, ids)| {
+                    ids.iter()
+                        .position(|candidate| candidate == id)
+                        .map(|index| (*section, index))
+                })
+                .ok_or_else(|| format!("layout item `{id}` is not configured"))
+        };
+        let (source_section, source_index) = find(item)?;
+        let (target_section, target_index) = match target {
+            LayoutMoveTarget::Section { section } => {
+                if !matches!(section.as_str(), "left" | "center" | "right") {
+                    return Err(format!("invalid layout section `{section}`"));
+                }
+                (section.as_str(), None)
+            }
+            LayoutMoveTarget::Before { anchor } | LayoutMoveTarget::After { anchor } => {
+                if anchor == item {
+                    return Err("cannot move a layout item relative to itself".into());
+                }
+                let (section, mut index) = find(anchor)?;
+                if section == source_section && source_index < index {
+                    index -= 1;
+                }
+                if matches!(target, LayoutMoveTarget::After { .. }) {
+                    index += 1;
+                }
+                (section, Some(index))
+            }
+        };
+        edit_layout_array(&mut self.document, source_section, false, |array| {
+            let index = array
+                .iter()
+                .position(|value| value.as_str() == Some(item))
+                .ok_or_else(|| {
+                    format!("layout item `{item}` is not configured in `{source_section}`")
+                })?;
+            array.remove(index);
+            Ok(())
+        })?;
+        edit_layout_array(&mut self.document, target_section, true, |array| {
+            match target_index {
+                Some(index) if index <= array.len() => {
+                    array.insert(index, item);
+                }
+                _ => array.push(item),
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn render(&self) -> String {
         self.document.to_string()
     }
@@ -269,6 +329,51 @@ impl Changeset {
             .get_mut("packages")
             .and_then(Item::as_array_mut)
             .ok_or_else(|| "`packages` must be an array".to_owned())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LayoutMoveTarget {
+    Before { anchor: String },
+    After { anchor: String },
+    Section { section: String },
+}
+
+fn edit_layout_array<T>(
+    document: &mut DocumentMut,
+    section: &str,
+    create: bool,
+    edit: impl FnOnce(&mut Array) -> Result<T, String>,
+) -> Result<T, String> {
+    match document.get_mut("layout") {
+        Some(Item::Table(table)) => {
+            if !table.contains_key(section) {
+                if !create {
+                    return Err(format!("layout section `{section}` is missing"));
+                }
+                table.insert(section, Item::Value(Value::Array(Array::new())));
+            }
+            let array = table
+                .get_mut(section)
+                .and_then(Item::as_array_mut)
+                .ok_or_else(|| format!("`layout.{section}` must be an array"))?;
+            edit(array)
+        }
+        Some(Item::Value(Value::InlineTable(table))) => {
+            if !table.contains_key(section) {
+                if !create {
+                    return Err(format!("layout section `{section}` is missing"));
+                }
+                table.insert(section, Value::Array(Array::new()));
+            }
+            match table.get_mut(section) {
+                Some(Value::Array(array)) => edit(array),
+                _ => Err(format!("`layout.{section}` must be an array")),
+            }
+        }
+        Some(_) => Err("`layout` must be a table".into()),
+        None => Err("`layout` is not present".into()),
     }
 }
 
@@ -550,5 +655,62 @@ mod tests {
         assert!(changes.seed_settings("clock", &settings("x = 1")).is_err());
         assert!(changes.remove_plugin("clock", &[]).is_err());
         assert_eq!(changes.render(), before);
+    }
+    #[test]
+    fn moves_layout_items_explicitly_and_preserves_unrelated_config() {
+        let current = barman_core::Layout {
+            left: vec!["a.x".into(), "b.y".into()],
+            center: vec![],
+            right: vec!["c.z".into()],
+        };
+        let mut changes = Changeset::parse(
+            "# keep header\n[layout]\nleft = ['a.x', 'b.y'] # keep comment\nright = ['c.z']\n",
+        )
+        .unwrap();
+        changes
+            .move_layout_item(
+                &current,
+                "b.y",
+                &LayoutMoveTarget::Before {
+                    anchor: "a.x".into(),
+                },
+            )
+            .unwrap();
+        let rendered = changes.render();
+        assert!(rendered.contains("# keep header") && rendered.contains("# keep comment"));
+        let parsed: barman_core::Config = toml::from_str(&rendered).unwrap();
+        assert_eq!(parsed.layout.left, ["b.y", "a.x"]);
+        assert_eq!(parsed.layout.right, ["c.z"]);
+
+        let mut changes =
+            Changeset::parse("layout = { left = ['a.x', 'b.y'], right = ['c.z'] }\n").unwrap();
+        changes
+            .move_layout_item(
+                &current,
+                "a.x",
+                &LayoutMoveTarget::After {
+                    anchor: "b.y".into(),
+                },
+            )
+            .unwrap();
+        let parsed: toml::Value = toml::from_str(&changes.render()).unwrap();
+        assert_eq!(
+            parsed["layout"]["left"],
+            toml::Value::Array(vec!["b.y".into(), "a.x".into()])
+        );
+        changes
+            .move_layout_item(
+                &current,
+                "c.z",
+                &LayoutMoveTarget::Section {
+                    section: "center".into(),
+                },
+            )
+            .unwrap();
+        let parsed: toml::Value = toml::from_str(&changes.render()).unwrap();
+        assert_eq!(
+            parsed["layout"]["center"],
+            toml::Value::Array(vec!["c.z".into()])
+        );
     }
 }

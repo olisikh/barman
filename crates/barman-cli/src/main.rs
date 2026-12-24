@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 mod bar;
 mod changeset;
+mod config;
 mod daemon;
 mod management;
 mod packages;
@@ -8,7 +9,7 @@ mod server;
 
 #[cfg(test)]
 use barman_core::load_config;
-use barman_core::{resolve_path, validate_layout, Config, Error, Item, Manifest};
+use barman_core::{resolve_path, Config, Error, Item, Manifest};
 use barman_plugin::{load_parallel, PluginHandle};
 use serde::Serialize;
 use std::{
@@ -24,14 +25,17 @@ use std::{
 struct Report {
     packages: Vec<PackageReport>,
     layout: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     layout_error: Option<String>,
     configuration_errors: Vec<String>,
 }
 #[derive(Serialize)]
 struct PackageReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     path: String,
     items: Vec<Item>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 struct Inspection {
@@ -49,7 +53,6 @@ fn make_session(
         bar: config.bar,
         groups,
         plugins,
-        explicit_layout: config.layout.is_some(),
         publication: None,
     }
 }
@@ -336,7 +339,7 @@ fn main() {
 }
 fn run(args: Vec<String>) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: barman <check|inspect|run|server|plugin> [options]".into());
+        return Err("usage: barman <config|plugin|server> [options]".into());
     }
     let command = &args[0];
     if command == "plugin" {
@@ -350,16 +353,20 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         return Ok(());
     }
-    if command != "check" && command != "inspect" && command != "run" {
-        return Err(format!("unknown command `{command}`"));
+    if command == "config" {
+        let output = config::run(&args[1..])?;
+        if !output.is_empty() {
+            print!("{output}");
+        }
+        return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
-    if command == "run" {
-        return Err("barman run currently requires macOS and AppKit".into());
-    }
+    Err(format!("unknown command `{command}`"))
+}
+
+/// Internal foreground host entry point used by `barman server run` and LaunchAgent.
+pub(crate) fn run_host(args: &[String]) -> Result<(), String> {
     let mut path = None;
-    let mut json = false;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--config" | "-c" => {
@@ -368,33 +375,25 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     args.get(i).ok_or("--config requires a path")?,
                 ));
             }
-            "--json" => json = true,
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 1;
     }
     let path = path.map(Ok).unwrap_or_else(default_config)?;
-    // Claim the per-user host slot before evaluating any Lua package code.
-    let runtime = if command == "run" {
-        Some(daemon::HostRuntime::acquire()?)
-    } else {
-        None
-    };
-    let mode = if command == "run" {
-        packages::Mode::Install
-    } else {
-        packages::Mode::ReadOnly
-    };
-    let (config, mut prepared) = load_resolved_config(&path, mode)?;
-    let Inspection { report, runtimes } = inspect_config_with_paths(
-        &config,
-        &path,
-        prepared
-            .as_ref()
-            .map(|candidate| candidate.paths.as_slice()),
-    );
-    let errors = report_errors(&report);
-    if command == "run" {
+
+    #[cfg(target_os = "macos")]
+    {
+        // Claim the per-user host slot before evaluating any Lua package code.
+        let runtime = daemon::HostRuntime::acquire()?;
+        let (config, mut prepared) = load_resolved_config(&path, packages::Mode::Install)?;
+        let Inspection { report, runtimes } = inspect_config_with_paths(
+            &config,
+            &path,
+            prepared
+                .as_ref()
+                .map(|candidate| candidate.paths.as_slice()),
+        );
+        let errors = report_errors(&report);
         if prepared.is_some() && !errors.is_empty() {
             return Err(errors.join("; "));
         }
@@ -404,60 +403,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
         for error in &errors {
             eprintln!("barman: {error}");
         }
-        let runtime = runtime.expect("run command acquired host runtime");
         let groups = render_groups(&config, &report);
         let session = make_session(config, groups, runtimes);
-        #[cfg(target_os = "macos")]
-        return bar::run_host(session, runtime, path, Arc::new(load_host_candidate));
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = runtime;
-            Err("barman run currently requires macOS and AppKit".into())
-        }
+        bar::run_host(session, runtime, path, Arc::new(load_host_candidate))
     }
-    if command == "check" {
-        if !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
-        println!(
-            "configuration OK: {} package(s), {} visible item(s)",
-            report.packages.len(),
-            report.layout.len()
-        );
-    } else {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-            );
-        } else {
-            for package in &report.packages {
-                let label = package.id.as_deref().unwrap_or("<manifest unavailable>");
-                match &package.error {
-                    Some(error) => println!("{label} ({}): ERROR: {error}", package.path),
-                    None => println!(
-                        "{label} ({}): {} item(s)",
-                        package.path,
-                        package.items.len()
-                    ),
-                }
-            }
-            println!("layout: {}", report.layout.join(", "));
-            if let Some(error) = &report.layout_error {
-                println!("layout error: {error}");
-            }
-            for error in &report.configuration_errors {
-                println!("configuration error: {error}");
-            }
-        }
-        if !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err("barman run currently requires macOS and AppKit".into())
     }
-    for mut runtime in runtimes {
-        let _ = runtime.shutdown();
-    }
-    Ok(())
 }
 
 fn render_groups(config: &Config, report: &Report) -> [Vec<(String, Item)>; 3] {
@@ -473,31 +427,17 @@ fn render_groups(config: &Config, report: &Report) -> [Vec<(String, Item)>; 3] {
             }
         }
     }
-    let mut groups: [Vec<(String, Item)>; 3] = std::array::from_fn(|_| Vec::new());
-    if let Some(layout) = &config.layout {
-        for (index, group) in [&layout.left, &layout.center, &layout.right]
-            .into_iter()
-            .enumerate()
-        {
-            for id in group {
-                if let Some(item) = items.remove(id) {
-                    groups[index].push((id.clone(), item));
-                }
-            }
-        }
-    } else {
-        let position_index = |position: &barman_core::Position| match position {
-            barman_core::Position::Left => 0,
-            barman_core::Position::Center => 1,
-            barman_core::Position::Right => 2,
+    std::array::from_fn(|index| {
+        let group = match index {
+            0 => &config.layout.left,
+            1 => &config.layout.center,
+            _ => &config.layout.right,
         };
-        for id in &report.layout {
-            if let Some(item) = items.remove(id) {
-                groups[position_index(&item.position)].push((id.clone(), item));
-            }
-        }
-    }
-    groups
+        group
+            .iter()
+            .filter_map(|id| items.remove(id).map(|item| (id.clone(), item)))
+            .collect()
+    })
 }
 
 struct PackageSlot {
@@ -650,7 +590,7 @@ fn inspect_config_with_paths(
     let known_ids: HashSet<_> = slots.iter().filter_map(|slot| slot.id.clone()).collect();
     let unknown_manifest_failure = slots.iter().any(|slot| slot.manifest.is_none());
     let (layout, layout_error) = inspection_layout(
-        config.layout.as_ref(),
+        &config.layout,
         &all_items,
         &failed_ids,
         &known_ids,
@@ -687,7 +627,7 @@ fn report_errors(report: &Report) -> Vec<String> {
 }
 
 fn inspection_layout(
-    layout: Option<&barman_core::Layout>,
+    layout: &barman_core::Layout,
     items: &[(String, Item)],
     failed_ids: &HashSet<String>,
     known_ids: &HashSet<String>,
@@ -701,41 +641,37 @@ fn inspection_layout(
         .iter()
         .map(|(plugin, item)| item.qualified_id(plugin))
         .collect();
-    if let Some(layout) = layout {
-        let mut uncertain = false;
-        for id in layout
-            .left
-            .iter()
-            .chain(&layout.center)
-            .chain(&layout.right)
-        {
-            let package_id = id.split_once('.').map(|(package, _)| package);
-            if package_id.is_some_and(|package| failed_ids.contains(package)) {
-                continue;
-            }
-            if !available.contains(id) {
-                let package_is_unknown = match package_id {
-                    Some(package) => !known_ids.contains(package),
-                    None => true,
-                };
-                if unknown_manifest_failure && package_is_unknown {
-                    uncertain = true;
-                    continue;
-                }
-                errors.push(format!("layout references unknown item `{id}`"));
-                continue;
-            }
-            if !seen.insert(id) {
-                errors.push(format!("layout contains duplicate item `{id}`"));
-                continue;
-            }
-            resolved.push(id.clone());
+    let mut uncertain = false;
+    for id in layout
+        .left
+        .iter()
+        .chain(&layout.center)
+        .chain(&layout.right)
+    {
+        let package_id = id.split_once('.').map(|(package, _)| package);
+        if package_id.is_some_and(|package| failed_ids.contains(package)) {
+            continue;
         }
-        if uncertain {
-            errors.push("layout has references that cannot be checked because a package manifest is unavailable".into());
+        if !available.contains(id) {
+            let package_is_unknown = match package_id {
+                Some(package) => !known_ids.contains(package),
+                None => true,
+            };
+            if unknown_manifest_failure && package_is_unknown {
+                uncertain = true;
+                continue;
+            }
+            errors.push(format!("layout references unknown item `{id}`"));
+            continue;
         }
-    } else {
-        resolved = validate_layout(None, items).unwrap_or_default();
+        if !seen.insert(id) {
+            errors.push(format!("layout contains duplicate item `{id}`"));
+            continue;
+        }
+        resolved.push(id.clone());
+    }
+    if uncertain {
+        errors.push("layout has references that cannot be checked because a package manifest is unavailable".into());
     }
     if package_failed {
         errors.push("layout is partial because one or more packages failed".into());
@@ -870,7 +806,7 @@ mod tests {
             ],
         );
         let config_path = root.join("config.toml");
-        let config = "packages=['git:github.com/test/package']\n";
+        let config = "packages=['git:github.com/test/package']\n[layout]\nright=['fixture.alpha','fixture.beta']\n";
         fs::write(&config_path, config).unwrap();
         packages::with_test_rewrite("https://github.com/test/package.git", &repo, || {
             let mut candidate = load_candidate(&config_path).unwrap();
@@ -883,7 +819,7 @@ mod tests {
 
             fs::write(
                 &config_path,
-                format!("{config}[layout]\nright=['fixture.alpha']\n"),
+                "packages=['git:github.com/test/package']\n[layout]\nright=['fixture.alpha']\n",
             )
             .unwrap();
             let explicit = load_candidate(&config_path).unwrap();
@@ -894,7 +830,7 @@ mod tests {
 
             fs::write(
                 &config_path,
-                format!("{config}[layout]\nright=['missing.item']\n"),
+                "packages=['git:github.com/test/package']\n[layout]\nright=['missing.item']\n",
             )
             .unwrap();
             assert!(load_candidate(&config_path)
@@ -931,7 +867,11 @@ mod tests {
         )
         .unwrap();
         let config_path = root.join("config.toml");
-        std::fs::write(&config_path, "packages=['clock']\n").unwrap();
+        std::fs::write(
+            &config_path,
+            "packages=['clock']\n[layout]\nright=['clock.time']\n",
+        )
+        .unwrap();
         let candidate = load_candidate(&config_path).unwrap();
         assert_eq!(candidate.groups[2].len(), 1);
         drop(candidate);

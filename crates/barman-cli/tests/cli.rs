@@ -52,21 +52,18 @@ fn fixture_with_missing_manifest() -> (TempDir, std::path::PathBuf) {
 }
 
 #[test]
-fn inspect_plain_prints_layout_error_and_fails_but_keeps_healthy_package() {
+fn config_view_toml_prints_partial_report_then_fails() {
     let (_root, config) = fixture_with_missing_manifest();
     let output = Command::new(env!("CARGO_BIN_EXE_barman"))
-        .args(["inspect", "--config", config.to_str().unwrap()])
+        .args(["config", "view", "--config", config.to_str().unwrap()])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success());
-    assert!(
-        stdout.contains("healthy (") && stdout.contains("1 item(s)"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("<manifest unavailable>"), "{stdout}");
+    assert!(stdout.contains("[[packages]]"), "{stdout}");
+    assert!(stdout.contains("id = \"healthy\""), "{stdout}");
+    assert!(stdout.contains("text = \"ready\""), "{stdout}");
     assert!(stdout.contains("plugin.toml"), "{stdout}");
-    assert!(stdout.contains("layout error:"), "{stdout}");
     assert!(
         stdout.contains("cannot be checked because a package manifest is unavailable"),
         "{stdout}"
@@ -78,10 +75,16 @@ fn inspect_plain_prints_layout_error_and_fails_but_keeps_healthy_package() {
 }
 
 #[test]
-fn inspect_json_prints_partial_report_then_fails() {
+fn config_view_json_prints_partial_report_then_fails() {
     let (_root, config) = fixture_with_missing_manifest();
     let output = Command::new(env!("CARGO_BIN_EXE_barman"))
-        .args(["inspect", "--json", "--config", config.to_str().unwrap()])
+        .args([
+            "config",
+            "view",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -112,7 +115,7 @@ fn inspect_json_prints_partial_report_then_fails() {
 }
 
 #[test]
-fn inspect_suppresses_items_of_known_failed_package() {
+fn config_view_suppresses_items_of_known_failed_package() {
     let root = TempDir::new();
     let healthy = root.path().join("healthy");
     let broken = root.path().join("broken");
@@ -137,7 +140,13 @@ fn inspect_suppresses_items_of_known_failed_package() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_barman"))
-        .args(["inspect", "--json", "--config", config.to_str().unwrap()])
+        .args([
+            "config",
+            "view",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -155,7 +164,7 @@ fn inspect_suppresses_items_of_known_failed_package() {
 }
 
 #[test]
-fn inspect_reports_truly_unknown_reference_when_manifests_are_known() {
+fn config_view_reports_truly_unknown_reference_when_manifests_are_known() {
     let root = TempDir::new();
     let package = root.path().join("healthy");
     fs::create_dir_all(&package).unwrap();
@@ -172,7 +181,13 @@ fn inspect_reports_truly_unknown_reference_when_manifests_are_known() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_barman"))
-        .args(["inspect", "--json", "--config", config.to_str().unwrap()])
+        .args([
+            "config",
+            "view",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -220,13 +235,7 @@ fn stopped_host_plugin_commands_preserve_config_and_sources() {
             .output()
             .unwrap()
     };
-    let add = run(&[
-        "plugin",
-        "add",
-        "clock",
-        "--suggested-layout",
-        "--explicit-layout",
-    ]);
+    let add = run(&["plugin", "install", "clock"]);
     assert!(
         add.status.success(),
         "{}",
@@ -246,10 +255,24 @@ fn stopped_host_plugin_commands_preserve_config_and_sources() {
         String::from_utf8_lossy(&update_all.stderr)
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), added);
-    let invalid = run(&["plugin", "widgets", "clock", "--widget", "missing=left"]);
+    let invalid = run(&[
+        "config",
+        "layout",
+        "select",
+        "clock",
+        "--widget",
+        "missing=left",
+    ]);
     assert!(!invalid.status.success());
     assert_eq!(fs::read_to_string(&config).unwrap(), added);
-    let move_widget = run(&["plugin", "widgets", "clock", "--widget", "time=center"]);
+    let move_widget = run(&[
+        "config",
+        "layout",
+        "select",
+        "clock",
+        "--widget",
+        "time=center",
+    ]);
     assert!(
         move_widget.status.success(),
         "{}",
@@ -260,17 +283,81 @@ fn stopped_host_plugin_commands_preserve_config_and_sources() {
         parsed["layout"]["center"].as_array().unwrap()[0].as_str(),
         Some("clock.time")
     );
+    let moved = run(&["config", "layout", "move", "clock.time", "right"]);
+    assert!(
+        moved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        parsed["layout"]["right"].as_array().unwrap()[0].as_str(),
+        Some("clock.time")
+    );
     let remove = run(&["plugin", "remove", "clock"]);
     assert!(
         remove.status.success(),
         "{}",
         String::from_utf8_lossy(&remove.stderr)
     );
-    let check = run(&["check"]);
+    let check = run(&["config", "check"]);
     assert!(
         check.status.success(),
         "{}",
         String::from_utf8_lossy(&check.stderr)
     );
     assert!(clock.join("plugin.toml").exists());
+}
+
+#[test]
+fn config_view_supports_yaml_and_defaults_to_toml() {
+    let root = TempDir::new();
+    let package = root.path().join("healthy");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("plugin.toml"),
+        "id='healthy'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        "packages=['healthy']\n[layout]\nright=['healthy.item']\n",
+    )
+    .unwrap();
+    let default = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["config", "view", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    let toml = String::from_utf8_lossy(&default.stdout);
+    assert!(
+        toml.contains("[[packages]]") && toml.contains("layout = [\"healthy.item\"]"),
+        "{toml}"
+    );
+    let yaml = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args([
+            "config",
+            "view",
+            "--yaml",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        yaml.status.success(),
+        "{}",
+        String::from_utf8_lossy(&yaml.stderr)
+    );
+    let yaml = String::from_utf8_lossy(&yaml.stdout);
+    assert!(
+        yaml.contains("packages:") && yaml.contains("layout:"),
+        "{yaml}"
+    );
 }

@@ -85,6 +85,7 @@ Record discoveries that affect future work, with evidence and limitations. Keep 
 - **Internally tagged serde enums did not decode from Lua tables.** mlua's serde deserializer rejected `#[serde(tag = "type")]` with `invalid type: map, expected variant identifier`. A `RawContent` struct plus a manual `Deserialize` implementation accepts `type` tables from Lua while keeping tagged serialization for JSON/TOML/YAML views.
 - **The first row implementation was an intermediate model.** With no compatibility promise, root `rows` and item-flat `text`/`icon` fields were removed rather than retained as shorthands; every workspace example and test now uses content trees. An isolated host capture verified an SF Symbol icon beside two stacked lines and a two-row colored stats column.
 
+<<<<<<< Updated upstream
 ## Milestone 10: AppKit binding migration (implemented on branch)
 
 - **Isolated macOS hosts need a short runtime path.** A temporary home under the default long `TMPDIR` failed to bind the Unix socket (`path must be shorter than SUN_LEN`). A short `/tmp/bmo.*` home allowed the baseline fixture host to start, report its plugin, and reload without stderr errors.
@@ -94,6 +95,13 @@ Record discoveries that affect future work, with evidence and limitations. Keep 
 - **Retained views and callback lifetime replace manual retain/release.** `LeafView`/`ItemView` now own `Retained` AppKit objects, `MainThreadMarker` enforces main-thread construction, autorelease pools drain through `NSAutoreleasePool`, and the menu target is retained for the synchronous popup rather than stored as a raw static pointer.
 - **Live host verification is separate from fixture startup.** Updating the installed host and pinned plugin revisions on macOS passed `config check`, started all nine plugins, and completed a later reload. An immediate reload after startup was rejected because `spaceman-workspaces` exceeded the 10-second startup deadline; the active session stayed intact and a retry succeeded. This is a plugin startup-time limitation, not an `objc2` ownership failure.
 - **Native interaction and capture still need repeatable proof.** A synthetic hover/click/menu sequence posted to the baseline fixture produced no handler markers, despite the helper reporting accessibility trust; the cause is not yet established. `screencapture -R` also returned `could not create image from rect`. Neither result proves the existing UI is broken; the planned visual and interaction baseline remains unverified.
+=======
+## Milestone 10: plugin porting and daily-use trial (in progress)
+
+- **Live sampling is distinct from live-bar verification.** The local `cpu_memory.barman` and `wifi.barman` packages passed deterministic Lua fixtures and an isolated `barman config check`/`config view` with real macOS command output. Neither has been visually verified or installed in the running bar. The Wi-Fi widget measures the default interface, not necessarily a Wi-Fi interface; the CPU formula retains the original fixed divisor of eight.
+- **CodexBar's runtime content requires separate validation.** An isolated Barman check of a fixture-generated tick exposed that `style.icon.font` must be a `FontSpec` table, not a string; checking initial placeholder items alone would miss this. The local port now passes that check and parses a live CLI snapshot, but its fixed window labels do not yet reproduce live reset countdowns. A failed or invalid refresh falls back to the last valid cached snapshot.
+- **The existing Pomodoro interaction still has a host gap.** Barman supports right-click native menus, but not the original hover-triggered custom duration popup. A menu substitution requires an explicit interaction decision; it is not equivalent to the original behavior.
+>>>>>>> Stashed changes
 
 ## Recording future work
 

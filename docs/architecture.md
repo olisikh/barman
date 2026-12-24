@@ -58,7 +58,7 @@ For package-management commands, the running host validates and authorizes publi
 
 ## Widget styling and interaction
 
-The style/theme and interaction contract in [ADR 0001](adr/0001-widget-styling-and-interaction.md) is implemented: typed item style/state/menu data in `barman-core`, theme and per-item/state overrides in config, structured events and per-item handlers in the plugin runtime, and a stable keyed AppKit renderer using measured fonts/icons, host-managed hover/pressed states, and declarative `NSMenu` context menus. Package-local font files are registered with CoreText. The `cocoa` 0.27 bindings remain in use for now; an `objc2` migration was evaluated as deferred because the current public-AppKit selectors cover this surface and the rewrite is independent of feature behavior. See [roadmap milestone 6](roadmap.md#milestone-6-widget-styling-and-interaction) for work units and validation status.
+The style/theme and interaction contract in [ADR 0001](adr/0001-widget-styling-and-interaction.md) is implemented: typed item style/state/menu data in `barman-core`, theme and per-item/state overrides in config, structured events and per-item handlers in the plugin runtime, and a stable keyed AppKit renderer using measured fonts/icons, host-managed hover/pressed states, and declarative `NSMenu` context menus. Package-local font files are registered with CoreText. The renderer uses `objc2` and typed `objc2-app-kit` bindings with `Retained` object ownership and `MainThreadMarker`; AppKit remains main-thread-owned, plugin callbacks stay on workers, and CoreText font registration uses an audited borrowed CFURL / adopted CFError boundary. See [roadmap milestone 6](roadmap.md#milestone-6-widget-styling-and-interaction) for work units and validation status.
 
 ## Multi-line rows and plugin resources
 
@@ -70,6 +70,5 @@ Milestone 8 in the [roadmap](roadmap.md#milestone-8-plugin-resources-and-cache) 
 
 - Possible future UX option: a configurable bar error item showing plugin failure details. This is not implemented; current diagnostics are CLI-only and failed plugin items are suppressed.
 - Additional Git source forms and Git checkout cleanup.
-- `objc2`/`objc2-app-kit` binding migration (evaluated for milestone 6; deferred).
 - Additional display/space behavior beyond the current primary-screen bar.
 - Additional display/space behavior beyond the current primary-screen bar; selection and enforcement of a minimum supported macOS version.

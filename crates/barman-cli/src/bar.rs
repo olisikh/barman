@@ -945,10 +945,14 @@ unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> ItemMeasurement
     let icon_spec = resolved.icon_font.as_ref().or(resolved.font.as_ref());
     let (icon_font, default_icon_size) = make_font(icon_spec, 13);
     let icon_size = f64::from(resolved.icon_size.unwrap_or(default_icon_size as u32));
-    let text_width = measure_text(&item.text, text_font);
+    let text_width = if item.text.is_empty() {
+        0.0
+    } else {
+        measure_text(&item.text, text_font) + 2.0
+    };
     let icon_width = match icon_content(item) {
         IconContent::None => 0.0,
-        IconContent::Glyph(glyph) => measure_text(&glyph, icon_font),
+        IconContent::Glyph(glyph) => measure_text(&glyph, icon_font) + 2.0,
         IconContent::SfSymbol(_) | IconContent::Image(_) => icon_size,
     };
     let icon_gap = if icon_width > 0.0 && text_width > 0.0 {
@@ -1045,6 +1049,9 @@ unsafe fn new_label(frame: NSRect) -> id {
     let _: () = msg_send![label, setBordered: NO];
     let _: () = msg_send![label, setDrawsBackground: NO];
     let _: () = msg_send![label, setAlignment: 0usize];
+    let cell: id = msg_send![label, cell];
+    let _: () = msg_send![cell, setLineBreakMode: 2usize];
+    let _: () = msg_send![cell, setUsesSingleLineMode: YES];
     label
 }
 
@@ -1073,10 +1080,20 @@ unsafe fn create_item_view(content: id, height: f64) -> ItemView {
 
 unsafe fn set_label(label: id, text: &str, font: id, text_color: id) {
     let value = NSString::alloc(nil).init_str(text);
-    let _: () = msg_send![label, setStringValue: value];
+    let attributes: id = msg_send![class!(NSMutableDictionary), dictionary];
+    let color_key = NSString::alloc(nil).init_str("NSColor");
+    let ligature_key = NSString::alloc(nil).init_str("NSLigature");
+    let ligature: id = msg_send![class!(NSNumber), numberWithInt: 1i32];
+    let _: () = msg_send![attributes, setObject: font forKey: NSFontAttributeName];
+    let _: () = msg_send![attributes, setObject: text_color forKey: color_key];
+    let _: () = msg_send![attributes, setObject: ligature forKey: ligature_key];
+    let attributed: id = msg_send![class!(NSAttributedString), alloc];
+    let attributed: id = msg_send![attributed, initWithString: value attributes: attributes];
+    let _: () = msg_send![label, setAttributedStringValue: attributed];
+    let _: () = msg_send![attributed, release];
+    let _: () = msg_send![color_key, release];
+    let _: () = msg_send![ligature_key, release];
     let _: () = msg_send![value, release];
-    let _: () = msg_send![label, setFont: font];
-    let _: () = msg_send![label, setTextColor: text_color];
     let _: () = msg_send![label, setHidden: if text.is_empty() { YES } else { NO }];
 }
 
@@ -1118,7 +1135,7 @@ unsafe fn update_item_view(
 
     let inner_height = (height - 2.0 * f64::from(resolved.padding_y)).max(1.0);
     let inner_y = f64::from(resolved.padding_y);
-    let mut x = placed.x + f64::from(resolved.padding_x);
+    let mut x = f64::from(resolved.padding_x);
     let icon_frame = NSRect::new(
         NSPoint::new(x, inner_y),
         NSSize::new(measurement.icon_width, inner_height),

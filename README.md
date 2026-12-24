@@ -18,12 +18,14 @@ right = []
 
 ```sh
 cargo run -p barman -- config check
-cargo run -p barman -- config view --json
+cargo run -p barman -- config view
+cargo run -p barman -- config view --effective --json
+cargo run -p barman -- config edit
 cargo run -p barman -- config view --config ./config.toml
 cargo run -p barman -- server start --config ./config.toml
 ```
 
-`config check` and `config view` execute each package's Lua entrypoint. `config view` prints TOML by default and also supports `--json` and `--yaml`. Use `barman server start` for the background per-user server; reload validates the full candidate before swapping, and a rejected candidate leaves the active bar and plugins in place. Configure appearance with `[bar]`, `[theme]`, and per-item `[style]` overrides, and order items explicitly with `[layout]` (see [configuration](docs/configuration.md)). Only load trusted packages: Lua runs in-process with the user's privileges, and worker/instruction limits are not a sandbox.
+`config view` prints the stored user config by default (raw TOML with comments preserved, or JSON/YAML conversion). `config view --effective` executes each package's Lua entrypoint and prints the resolved package/item report. `config edit` opens the user config in `$VISUAL`/`$EDITOR` (falling back to `vi`). Use `barman server start` for the background per-user server; reload validates the full candidate before swapping, and a rejected candidate leaves the active bar and plugins in place. Configure appearance with `[bar]`, `[theme]`, and per-item `[style]` overrides, and order items explicitly with `[layout]` (see [configuration](docs/configuration.md)). Only load trusted packages: Lua runs in-process with the user's privileges, and worker/instruction limits are not a sandbox.
 
 ```sh
 barman server status

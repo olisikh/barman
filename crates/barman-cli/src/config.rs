@@ -1,5 +1,5 @@
 //! User-facing configuration commands: inspect, validate, and edit layout.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{
     management::{self, LayoutMoveTarget, Operation, Widget},
@@ -16,12 +16,13 @@ enum Format {
 pub fn run(args: &[String]) -> Result<String, String> {
     let action = args
         .first()
-        .ok_or("usage: barman config <path|show|check|view|layout> [options]")?;
+        .ok_or("usage: barman config <path|show|check|view|edit|layout> [options]")?;
     match action.as_str() {
         "path" => config_path(&args[1..]),
         "show" => config_show(&args[1..]),
         "check" => config_check(&args[1..]),
         "view" => config_view(&args[1..]),
+        "edit" => config_edit(&args[1..]),
         "layout" => layout_command(&args[1..]),
         other => Err(format!("unknown config action `{other}`")),
     }
@@ -100,16 +101,13 @@ fn config_view(args: &[String]) -> Result<String, String> {
     let mut config = None;
     let mut format = Format::Toml;
     let mut format_set = false;
+    let mut effective = false;
     let mut index = 0;
     while index < args.len() {
         let value = args[index].as_str();
-        let requested = match value {
-            "--json" => Some(Format::Json),
-            "--yaml" => Some(Format::Yaml),
-            "--toml" => Some(Format::Toml),
-            _ => None,
-        };
-        if let Some(requested) = requested {
+        if value == "--effective" {
+            effective = true;
+        } else if let Some(requested) = output_format(value) {
             if format_set && !same_format(format, requested) {
                 return Err("only one output format may be specified".into());
             }
@@ -125,24 +123,89 @@ fn config_view(args: &[String]) -> Result<String, String> {
         }
         index += 1;
     }
-    let path = match config {
+    let path = resolve_view_path(config)?;
+    if effective {
+        view_effective_config(&path, format)
+    } else {
+        view_stored_config(&path, format)
+    }
+}
+
+fn output_format(value: &str) -> Option<Format> {
+    match value {
+        "--json" => Some(Format::Json),
+        "--yaml" => Some(Format::Yaml),
+        "--toml" => Some(Format::Toml),
+        _ => None,
+    }
+}
+
+fn resolve_view_path(config: Option<PathBuf>) -> Result<PathBuf, String> {
+    match config {
         Some(path) => {
             if path.is_absolute() {
-                path
+                Ok(path)
             } else {
                 std::env::current_dir()
                     .map(|cwd| cwd.join(&path))
-                    .map_err(|error| format!("resolve config path: {error}"))?
+                    .map_err(|error| format!("resolve config path: {error}"))
             }
         }
-        None => crate::default_config()?,
+        None => crate::default_config(),
+    }
+}
+
+fn view_stored_config(path: &Path, format: Format) -> Result<String, String> {
+    let Some(bytes) = packages::snapshot_optional(path)? else {
+        return match format {
+            Format::Toml => Ok(String::new()),
+            Format::Json | Format::Yaml => {
+                let value = toml::Value::Table(toml::Table::new());
+                serialize_config_value(&value, format)
+            }
+        };
     };
-    let (config, prepared) = crate::load_resolved_config(&path, packages::Mode::ReadOnly)?;
+    let text =
+        String::from_utf8(bytes).map_err(|error| format!("invalid config encoding: {error}"))?;
+    match format {
+        Format::Toml => {
+            let mut text = text;
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            Ok(text)
+        }
+        Format::Json | Format::Yaml => {
+            let value: toml::Value = toml::from_str(&text)
+                .map_err(|error| format!("invalid TOML in {}: {error}", path.display()))?;
+            serialize_config_value(&value, format)
+        }
+    }
+}
+
+fn serialize_config_value(value: &toml::Value, format: Format) -> Result<String, String> {
+    let mut output = match format {
+        Format::Toml => toml::to_string_pretty(value)
+            .map_err(|error| format!("serialize TOML view: {error}"))?,
+        Format::Json => serde_json::to_string_pretty(value)
+            .map_err(|error| format!("serialize JSON view: {error}"))?,
+        Format::Yaml => {
+            serde_yaml::to_string(value).map_err(|error| format!("serialize YAML view: {error}"))?
+        }
+    };
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+fn view_effective_config(path: &Path, format: Format) -> Result<String, String> {
+    let (config, prepared) = crate::load_resolved_config(path, packages::Mode::ReadOnly)?;
     let crate::Inspection {
         report, runtimes, ..
     } = crate::inspect_config_with_paths(
         &config,
-        &path,
+        path,
         prepared
             .as_ref()
             .map(|candidate| candidate.paths.as_slice()),
@@ -158,6 +221,58 @@ fn config_view(args: &[String]) -> Result<String, String> {
         return Err(errors.join("; "));
     }
     Ok(output)
+}
+
+fn config_edit(args: &[String]) -> Result<String, String> {
+    let requested = config_argument(args)?;
+    let path = management::canonical_config(&requested)?;
+    ensure_config_file(&path)?;
+    let editor = configured_editor();
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("exec {editor} \"$1\""))
+        .arg("barman-config-edit")
+        .arg(&path)
+        .status()
+        .map_err(|error| format!("launch editor `{editor}`: {error}"))?;
+    if !status.success() {
+        return Err(format!("editor `{editor}` exited with {status}"));
+    }
+    Ok(format!("edited {}\n", path.display()))
+}
+
+fn configured_editor() -> String {
+    ["VISUAL", "EDITOR"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|value| value.to_string_lossy().into_owned())
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "vi".into())
+}
+
+fn ensure_config_file(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| format!("inspect config {}: {error}", path.display()))?;
+            if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(format!(
+                    "refusing non-regular, symlink, or foreign-owned config {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => Err(format!("create config {}: {error}", path.display())),
+    }
 }
 
 fn same_format(a: Format, b: Format) -> bool {

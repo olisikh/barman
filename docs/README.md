@@ -4,18 +4,18 @@
 
 ## Current milestone
 
-**Implemented:** a Rust workspace; one global TOML config with always-explicit ordered layout; local Lua packages and pinned GitHub package declarations with automatic installation on reload; bounded parallel package startup; `barman config` commands for path/show/check/view (TOML, JSON, YAML) and layout show/move/select; `barman plugin` install/remove/update; and a live AppKit bar; timer/click updates; per-user single-instance host locking; local versioned IPC; strict staged reload; and a `barman server` CLI for direct start and LaunchAgent install/start/status/plugins/reload/restart/stop. Runtime/socket ownership and permissions are checked, and plugin/config diagnostics are sent to stderr (launchd redirects them to `~/Library/Logs/Barman/barman.log`).
+**Implemented:** a Rust workspace; one global TOML config with always-explicit ordered layout; local Lua packages and pinned GitHub package declarations with automatic installation on reload; bounded parallel package startup; `barman config` commands for path/show/check/view (TOML, JSON, YAML) and layout show/move/select; `barman plugin` install/remove/update; and a live AppKit bar with typed item styles/themes, custom fonts/icons/SF Symbols, structured events/handlers, hover/pressed states, declarative context menus, and timer/pointer updates; per-user single-instance host locking; local versioned IPC; strict staged reload; and a `barman server` CLI for direct start and LaunchAgent install/start/status/plugins/reload/restart/stop. Runtime/socket ownership and permissions are checked, and plugin/config diagnostics are sent to stderr (launchd redirects them to `~/Library/Logs/Barman/barman.log`).
 
 **Still unverified or incomplete:** a blocked plugin native call cannot be killed; dropping/retiring its worker is nonblocking, not termination. Milestone 5 package-management acceptance was verified with Git fixtures and the installed release binary; Barman provides no credential-helper or private-repository authentication, so a private source that Git cannot fetch is rejected without loading. Minimum macOS version selection remains future work. Milestone 4's login startup, server controls, staged reload, and recovery paths were verified, including a real logout/login.
 
-**Next planned milestone:** milestone 6, widget styling and interaction. The user-owned theme, typed item style, custom font/icon, and rich event design is recorded in [ADR 0001](adr/0001-widget-styling-and-interaction.md); implementation units are listed in the [roadmap](roadmap.md).
+**Current work:** milestone 6, widget styling and interaction, is implemented and awaiting the final manual live pointer/menu smoke (see [roadmap](roadmap.md)). The design is recorded in [ADR 0001](adr/0001-widget-styling-and-interaction.md).
 
 ## Roadmap and references
 
 - [Roadmap to MVP](roadmap.md): milestone status, scope and completion criteria.
 - [Implementation learnings](learnings.md): evidence-backed discoveries and unresolved issues from milestone work.
 - [Architecture and decisions](architecture.md): trust model, API boundaries, current choices and deferred choices.
-- [ADR 0001: Widget styling and interaction](adr/0001-widget-styling-and-interaction.md): planned user themes, item style contract, fonts/icons, and event/handler model.
+- [ADR 0001: Widget styling and interaction](adr/0001-widget-styling-and-interaction.md): user themes, item style contract, fonts/icons, structured events/handlers, and menus.
 - [Glossary](../GLOSSARY.md): canonical terms for items, themes, styles, states, events, and handlers.
 - [Configuration reference](configuration.md): actual TOML shape and resolution rules, plus operational commands.
 - [Plugin API](plugin-api.md): manifest and Lua entrypoint contract.

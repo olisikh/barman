@@ -40,6 +40,68 @@ The host keeps the usual left/center/right edge and center anchors when estimate
 
 Run `barman config check` to validate packages, `barman config view [--toml|--json|--yaml]` to show resolved declarations (TOML is the default), `barman config show` to print the raw user file, or `barman config path` to print its resolved path. Use `barman server start` to run the host. `server run` is internal foreground hosting. With only local packages, startup reports package errors, suppresses failed packages and continues with healthy ones. If any Git source is configured, startup rejects the whole candidate on a package or layout error before publishing its lockfile. A package that misses the two-second startup result deadline is suppressed but its worker is detached, not terminated.
 
+## Themes and item styles
+
+Barman items declare default style data; users can override appearance globally with `[theme]` and per item with `[style."<plugin>.<item>"]`. The effective cascade is:
+
+`host/bar defaults -> plugin item defaults -> user theme -> user per-item overrides -> runtime named states`
+
+A plugin item can provide style defaults and named states:
+
+```lua
+{
+  id = "battery",
+  text = "82%",
+  icon = { kind = "sf_symbol", value = "battery.75" },
+  style = {
+    font = { name = "Menlo", size = 13 },
+    icon = { color = "#ffcc00", font = { name = "sketchybar-app-font" }, size = 16 },
+    foreground = "#ffffff",
+    background = "#ffffff14",
+    padding = { x = 8, y = 4 },
+    corner_radius = 6,
+    border = { color = "#ffffff33", width = 1 },
+  },
+  states = {
+    hover = { background = "#ffffff33" },
+    warning = { foreground = "#ffcc00" },
+  },
+  menu = {
+    { id = "refresh", title = "Refresh" },
+    { separator = true },
+    { id = "settings", title = "Settings", checked = false },
+  },
+}
+```
+
+`icon` accepts plain text (or a glyph) or `{ kind = "glyph" | "sf_symbol" | "image", value = "..." }`. `padding` is either a number or `{ x = 8, y = 4 }`. Unknown/invalid colors, font sizes, borders, menu shapes and state names are rejected with diagnostics.
+
+Users can style everything without editing plugin code:
+
+```toml
+[theme]
+foreground = "#f0f0f0"
+background = "#1e1e1e"
+item_spacing = 6
+
+[theme.font]
+name = "Menlo"
+size = 13
+
+[theme.icon_font]
+name = "sketchybar-app-font"
+size = 16
+
+[style."battery.status"]
+foreground = "#ffcc00"
+padding = { x = 8, y = 4 }
+
+[style."battery.status".states.hover]
+background = "#ffffff33"
+```
+
+Theme `item_spacing` is the gap between adjacent items; item `padding` is inner spacing. Hover and pressed states are applied by the host without calling Lua; plugins may set a semantic `state = "warning"` (or update `state`) and users can override that state's style. Icon and text are rendered as separate runs with independent fonts/colors; system/user fonts and fonts bundled in package directories are resolved, with a warning and deterministic system fallback when a font is missing. Layout and hit-testing use measured AppKit text/icon widths.
+
 ## Git packages
 
 Add a GitHub repository alongside any existing local packages:

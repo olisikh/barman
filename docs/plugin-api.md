@@ -23,18 +23,45 @@ local settings = {}
 return {
   init = function(config) settings = config end,
   items = {
-    { id = "time", position = "right", text = os.date("%H:%M:%S"), icon = "◷",
-      visible = true, padding = 6, foreground = "#ffffff", background = "#222222" }
+    {
+      id = "time",
+      position = "right",
+      text = os.date("%H:%M:%S"),
+      icon = { kind = "glyph", value = "◷" },
+      visible = true,
+      style = {
+        font = { name = "Menlo", size = 13 },
+        foreground = "#ffffff",
+        background = "#222222",
+        padding = { x = 6, y = 2 },
+      },
+      states = { hover = { background = "#333333" } },
+      menu = { { id = "refresh", title = "Refresh" } },
+    },
+  },
+  handlers = {
+    time = {
+      click = function(event)
+        return { { id = "time", text = "clicked " .. tostring(event.button) } }
+      end,
+      menu_action = function(event)
+        return { { id = "time", text = "action " .. tostring(event.action) } }
+      end,
+    },
   },
   on_event = function(event)
-    if event == "tick" then return { { id = "time", text = os.date("%H:%M:%S") } } end
+    if event.type == "tick" then
+      return { { id = "time", text = os.date("%H:%M:%S") } }
+    end
     return {}
   end,
   shutdown = function() end,
 }
 ```
 
-`init(settings)` receives a Lua table formed from manifest `[defaults]` merged with `[plugins.<id>]` user values. Nested tables merge recursively: user values override matching defaults and unspecified default keys remain. Arrays and all non-table values are replaced as a whole; an empty user table retains the default table's keys, while an empty user array replaces the default array. When the types differ, the user value replaces the default. Items require a nonempty `id`; optional properties are `position` (`left`, `center`, `right`, default `right`), `text` and `icon` (default empty strings), `visible` (default true), `padding` (default 0), and `foreground`/`background` (optional strings). Full item IDs are namespaced as `<manifest-id>.<item-id>`.
+`init(settings)` receives a Lua table formed from manifest `[defaults]` merged with `[plugins.<id>]` user values. Nested tables merge recursively: user values override matching defaults and unspecified default keys remain. Arrays and all non-table values are replaced as a whole; an empty user table retains the default table's keys, while an empty user array replaces the default array. When the types differ, the user value replaces the default.
+
+Items require a nonempty `id`; optional properties are `position` (`left`, `center`, `right`, default `right`), `text` and `icon` (default empty strings), `visible` (default true), `padding` (default 0), `foreground`/`background` (optional strings), `style`, `states`, `state`, and `menu`. Full item IDs are namespaced as `<manifest-id>.<item-id>`. `icon` may be a string/glyph or `{ kind = "glyph" | "sf_symbol" | "image", value = "..." }`. `style` accepts `font`, `icon` (`color`, `font`, `size`), `foreground`, `background`, `padding`, `corner_radius`, and `border`; `states` maps state names to partial style tables; `menu` is a declarative list of `{ id, title, disabled, checked }` actions and `{ separator = true }` entries. Style overrides in the user's `config.toml` are applied by the host.
 
 ## Suggested seed configuration
 
@@ -54,8 +81,19 @@ Preparation checks layout ownership and duplicates, but widget existence can onl
 
 ## Events and lifecycle
 
-`on_event(event)` returns an array of partial item updates containing `id` and any subset of item properties. Updates to undeclared or repeated IDs are rejected. The host emits `tick` immediately and about once per second. Clicking inside a rendered item sends the string event `click` to that item's owning plugin. The current API uses plain string events; Barman evolves this contract in place without API-version bumps or compatibility adapters. `shutdown()` has no arguments. Explicit `PluginHandle::shutdown()` requests it and waits for completion. Dropping a handle attempts to enqueue shutdown without waiting and detaches the worker; if its bounded queue is full, cleanup may not be queued. It does not wait for the callback, since a callback may block in native code.
+The host sends structured event tables. Global `on_event(event)` handles `tick` events (`{ type = "tick" }`); per-item `handlers[item_id][event_type]` functions handle item events. Event tables contain `type`, optional `item`, `button`, `modifiers`, and `action`:
 
-The planned next contract for typed item styles, themes, per-item handlers, structured events, and declarative menus is described in [ADR 0001](adr/0001-widget-styling-and-interaction.md). It will replace the current string-event contract in place; no API-version bump or backward-compatibility adapter is planned.
+```lua
+{ type = "tick" }
+{ type = "click", item = "battery", button = 1, modifiers = { "ctrl" } }
+{ type = "right_click", item = "battery", button = 2 }
+{ type = "hover_enter", item = "battery" }
+{ type = "hover_leave", item = "battery" }
+{ type = "menu_action", item = "battery", action = "refresh" }
+```
+
+Handlers return the same partial item-update arrays as before; updates to undeclared or repeated IDs are rejected. Hover and pressed style states are applied by the host; hover events are sent to plugins that register handlers. Menus are declarative snapshots attached to items; the host renders a native context menu and sends `menu_action` with the selected action ID. Events are queued with bounded capacity, and pending ticks are skipped rather than blocking AppKit or user interactions.
+
+Barman is pre-alpha; this structured contract replaces the earlier string-event API in place without an API-version bump or compatibility adapter. `shutdown()` has no arguments. Explicit `PluginHandle::shutdown()` requests it and waits for completion. Dropping a handle attempts to enqueue shutdown without waiting and detaches the worker; if its bounded queue is full, cleanup may not be queued. It does not wait for the callback, since a callback may block in native code.
 
 Each Lua state is created, called and dropped on its own dedicated worker thread. `PluginHandle::try_event` is the non-blocking host path: each plugin has one queued event slot, and a call returns `false` when that slot is full. This is bounded backpressure; the UI skips that tick for that plugin rather than building an unbounded queue. Event results use one coalescing result slot. If several callbacks finish before the UI drains it, updates are merged per item and field (latest supplied field wins, omitted fields are preserved), so partial updates cannot erase one another; the renderer then applies the merged updates to its complete item snapshot before redrawing. The AppKit main thread polls results and never waits for a plugin callback. A callback error is reported with the package ID and the plugin's items are suppressed; healthy workers and the UI continue. Reload candidates initialize away from AppKit and reject the entire candidate on any package failure; startup remains partial-success. Successful reload drops the previous plugin handles nonblocking. A callback that blocks in native code cannot be stopped or safely declared terminated; its last rendered values can remain visible while other plugins continue. Startup waits at most two seconds per package result. A timed-out startup is reported/suppressed and its worker is detached, not killed. A cooperative instruction hook stops main-state Lua execution after 1,000,000 VM instructions per load/init/event/shutdown operation (checked every 10,000 instructions). It does not impose a wall-clock or memory cap, cannot stop a blocking native/C call, and separate coroutine thread hooks may not be covered. It is an accidental runaway guard, not a sandbox. The bundled Lua runtime is Lua 5.4 via mlua.

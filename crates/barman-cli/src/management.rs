@@ -61,11 +61,12 @@ pub fn prepare(path: &Path, operation: &Operation) -> Result<Candidate, String> 
 }
 
 fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, String> {
-    let original = packages::snapshot(path)?;
+    let original_snapshot = packages::snapshot_optional(path)?;
+    let original = original_snapshot.as_deref().unwrap_or_default();
     let defaults = crate::layers::read_defaults(path)?;
-    let old_config = crate::layers::merge(&original, defaults.as_deref(), path)?;
+    let old_config = crate::layers::merge(original, defaults.as_deref(), path)?;
     let text =
-        std::str::from_utf8(&original).map_err(|e| format!("invalid config encoding: {e}"))?;
+        std::str::from_utf8(original).map_err(|e| format!("invalid config encoding: {e}"))?;
     let mut changes = Changeset::parse(text)?;
     match operation {
         Operation::Install { source, .. } => {
@@ -92,7 +93,7 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     let proposed_text = changes.render();
     let proposed = crate::layers::merge(proposed_text.as_bytes(), defaults.as_deref(), path)?;
     let mut publication = packages::prepare(path, &proposed.packages, packages::Mode::Install)?;
-    if !publication.matches_config(&original, defaults.as_deref()) {
+    if !publication.matches_config(original_snapshot.as_deref(), defaults.as_deref()) {
         return Err("config changed while the candidate was being prepared".into());
     }
     let seed = match operation {
@@ -410,17 +411,52 @@ fn owned_layout_items(
 }
 
 pub fn canonical_config(path: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("inspect config {}: {e}", path.display()))?;
-    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
-        return Err(format!(
-            "refusing non-regular, symlink, or foreign-owned config {}",
-            path.display()
-        ));
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(format!(
+                    "refusing non-regular, symlink, or foreign-owned config {}",
+                    path.display()
+                ));
+            }
+            path.canonicalize()
+                .map_err(|e| format!("resolve config {}: {e}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A fresh installation has no user file. Resolve and prepare its
+            // parent so the first CLI mutation can create the config safely.
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("create config directory {}: {e}", parent.display()))?;
+            let resolved = parent
+                .canonicalize()
+                .map_err(|e| format!("resolve config directory {}: {e}", parent.display()))?;
+            let parent_metadata = std::fs::metadata(&resolved)
+                .map_err(|e| format!("inspect config directory {}: {e}", resolved.display()))?;
+            if !parent_metadata.is_dir()
+                || parent_metadata.uid() != unsafe { libc::geteuid() }
+                || parent_metadata.permissions().mode() & 0o022 != 0
+            {
+                return Err(format!(
+                    "refusing unsafe config directory {}",
+                    resolved.display()
+                ));
+            }
+            let name = path
+                .file_name()
+                .ok_or_else(|| format!("config path {} has no file name", path.display()))?;
+            Ok(resolved.join(name))
+        }
+        Err(error) => Err(format!("inspect config {}: {error}", path.display())),
     }
-    path.canonicalize()
-        .map_err(|e| format!("resolve config {}: {e}", path.display()))
 }
 
 pub(crate) fn parse_widget_value(value: &str) -> Result<Widget, String> {

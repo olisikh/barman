@@ -154,19 +154,21 @@ fn retire_timed_out_reload(reload_result: &mut Option<ReloadResult>) {
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageView,
-    NSLigatureAttributeName, NSLineBreakMode, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSScreen,
-    NSStringDrawing, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSApplication, NSApplicationActivationPolicy, NSAttributedStringNSExtendedStringDrawing,
+    NSBackingStoreType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSImage, NSImageAlignment, NSImageFrameStyle, NSImageScaling,
+    NSImageView, NSLigatureAttributeName, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSScreen,
+    NSStringDrawing, NSStringDrawingOptions, NSView, NSWindow, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedString, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber,
     NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[link(name = "CoreText", kind = "framework")]
@@ -829,9 +831,9 @@ struct ItemMeasurement {
 
 struct LeafView {
     container: Retained<NSView>,
-    icon_label: Retained<NSTextField>,
+    icon_label: Retained<LeafTextView>,
     icon_image: Retained<NSImageView>,
-    text_label: Retained<NSTextField>,
+    text_label: Retained<LeafTextView>,
 }
 
 struct ItemView {
@@ -1101,20 +1103,45 @@ fn main_thread_marker() -> MainThreadMarker {
     MainThreadMarker::new().expect("AppKit host must run on the main thread")
 }
 
-/// # Safety
-/// Must run on the main thread inside a live autorelease pool.
-unsafe fn new_label(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSTextField> {
-    let label = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
-    label.setEditable(false);
-    label.setBezeled(false);
-    label.setBordered(false);
-    label.setDrawsBackground(false);
-    label.setAlignment(NSTextAlignment::Left);
-    if let Some(cell) = label.cell() {
-        cell.setLineBreakMode(NSLineBreakMode::ByClipping);
-        cell.setUsesSingleLineMode(true);
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RefCell<Option<Retained<NSAttributedString>>>]
+    struct LeafTextView;
+
+    unsafe impl NSObjectProtocol for LeafTextView {}
+
+    impl LeafTextView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let text = self.ivars().borrow().clone();
+            if let Some(text) = text {
+                let bounds = self.bounds();
+                text.drawWithRect_options_context(
+                    bounds,
+                    NSStringDrawingOptions::UsesLineFragmentOrigin,
+                    None,
+                );
+            }
+        }
     }
-    label
+);
+
+impl LeafTextView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(RefCell::new(None));
+        unsafe { objc2::msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn set_attributed(&self, value: Option<Retained<NSAttributedString>>) {
+        *self.ivars().borrow_mut() = value;
+        self.setNeedsDisplay(true);
+    }
 }
 
 /// # Safety
@@ -1137,9 +1164,12 @@ unsafe fn create_item_view(content: &NSView, height: f64, mtm: MainThreadMarker)
 unsafe fn create_leaf_view(parent: &NSView, height: f64, mtm: MainThreadMarker) -> LeafView {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
     let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    let icon_label = new_label(frame, mtm);
+    let icon_label = LeafTextView::new(mtm, frame);
     let icon_image = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
-    let text_label = new_label(frame, mtm);
+    icon_image.setImageAlignment(NSImageAlignment::AlignCenter);
+    icon_image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    icon_image.setImageFrameStyle(NSImageFrameStyle::None);
+    let text_label = LeafTextView::new(mtm, frame);
     parent.addSubview(&container);
     container.addSubview(&icon_label);
     container.addSubview(&icon_image);
@@ -1155,7 +1185,7 @@ unsafe fn create_leaf_view(parent: &NSView, height: f64, mtm: MainThreadMarker) 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `label`, `font`, and
 /// `text_color` must be valid live Objective-C objects retained for this call.
-unsafe fn set_label(label: &NSTextField, text: &str, font: &NSFont, text_color: &NSColor) {
+unsafe fn set_label(label: &LeafTextView, text: &str, font: &NSFont, text_color: &NSColor) {
     let value = NSString::from_str(text);
     let font_object: &AnyObject = &*(font as *const NSFont as *const AnyObject);
     let color_object: &AnyObject = &*(text_color as *const NSColor as *const AnyObject);
@@ -1174,7 +1204,7 @@ unsafe fn set_label(label: &NSTextField, text: &str, font: &NSFont, text_color: 
         &value,
         Some(&attributes),
     );
-    label.setAttributedStringValue(&attributed);
+    label.set_attributed(Some(attributed));
     label.setHidden(text.is_empty());
 }
 
@@ -1192,8 +1222,8 @@ unsafe fn update_leaf_view(
     view.icon_image.setHidden(true);
     view.text_label.setHidden(true);
     let content_frame = NSRect::new(
-        NSPoint::new(0.0, 1.0),
-        NSSize::new(frame.size.width, frame.size.height + 2.0),
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(frame.size.width, frame.size.height),
     );
     let text_color = color(&resolved.foreground);
     let icon_color = color(resolved.icon_color.as_ref().unwrap_or(&resolved.foreground));

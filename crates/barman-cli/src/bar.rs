@@ -159,8 +159,9 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
     NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageView,
-    NSLigatureAttributeName, NSLineBreakMode, NSMenu, NSMenuItem, NSScreen, NSStringDrawing,
-    NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSLigatureAttributeName, NSLineBreakMode, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSScreen,
+    NSStringDrawing, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedString, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber,
@@ -265,7 +266,9 @@ pub fn run_host(
             NSBackingStoreType::Buffered,
             false,
         );
-        window.setLevel(25);
+        // Keep the bar above normal/floating windows but below the macOS menu bar
+        // (and status items), so an auto-hidden menu bar can appear over it.
+        window.setLevel(NSMainMenuWindowLevel - 1);
         window.setOpaque(color_alpha(&bar.background) == 255);
         window.setHasShadow(false);
         window.setBackgroundColor(Some(&color(&bar.background)));

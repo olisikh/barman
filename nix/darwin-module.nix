@@ -82,10 +82,10 @@ in
       if [ ! -d ${lib.escapeShellArg logDir} ]; then
         /usr/bin/install -d -o ${lib.escapeShellArg primaryUser} -m 0755 ${lib.escapeShellArg logDir}
       fi
+      if [ ! -d ${lib.escapeShellArg configDir} ]; then
+        /usr/bin/install -d -o ${lib.escapeShellArg primaryUser} -m 0700 ${lib.escapeShellArg configDir}
+      fi
       ${lib.optionalString (seed != null) ''
-        if [ ! -d ${lib.escapeShellArg configDir} ]; then
-          /usr/bin/install -d -o ${lib.escapeShellArg primaryUser} -m 0700 ${lib.escapeShellArg configDir}
-        fi
         target=${lib.escapeShellArg "${configDir}/default.toml"}
         seed=${lib.escapeShellArg (toString seed)}
         if ! { [ -L "$target" ] && [ "$(readlink "$target")" = "$seed" ]; }; then

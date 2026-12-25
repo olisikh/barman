@@ -261,8 +261,8 @@ pub fn run_host(
             ),
             NSSize::new(screen_frame.size.width, height),
         );
-        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
+        let window = BarWindow::new(
+            mtm,
             window_rect,
             NSWindowStyleMask::Borderless,
             NSBackingStoreType::Buffered,
@@ -1101,6 +1101,46 @@ fn hit_test_placed(placed: &[PlacedItem], x: f64) -> Option<&PlacedItem> {
 
 fn main_thread_marker() -> MainThreadMarker {
     MainThreadMarker::new().expect("AppKit host must run on the main thread")
+}
+
+define_class!(
+    // NSWindow's default frame constraint moves borderless windows below the
+    // menu bar. Barman intentionally anchors its bar at the physical top edge,
+    // so preserve the requested frame exactly.
+    #[unsafe(super = NSWindow)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct BarWindow;
+
+    unsafe impl NSObjectProtocol for BarWindow {}
+
+    impl BarWindow {
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect(&self, frame_rect: NSRect, _screen: Option<&NSScreen>) -> NSRect {
+            frame_rect
+        }
+    }
+);
+
+impl BarWindow {
+    fn new(
+        mtm: MainThreadMarker,
+        content_rect: NSRect,
+        style_mask: NSWindowStyleMask,
+        backing: NSBackingStoreType,
+        defer: bool,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe {
+            objc2::msg_send![
+                super(this),
+                initWithContentRect: content_rect,
+                styleMask: style_mask,
+                backing: backing,
+                defer: defer
+            ]
+        }
+    }
 }
 
 define_class!(

@@ -85,6 +85,9 @@ in
       if [ ! -d ${lib.escapeShellArg configDir} ]; then
         /usr/bin/install -d -o ${lib.escapeShellArg primaryUser} -m 0700 ${lib.escapeShellArg configDir}
       fi
+      if [ ! -e ${lib.escapeShellArg cfg.configFile} ] && [ ! -L ${lib.escapeShellArg cfg.configFile} ]; then
+        /usr/bin/install -m 0600 -o ${lib.escapeShellArg primaryUser} /dev/null ${lib.escapeShellArg cfg.configFile}
+      fi
       ${lib.optionalString (seed != null) ''
         target=${lib.escapeShellArg "${configDir}/default.toml"}
         seed=${lib.escapeShellArg (toString seed)}

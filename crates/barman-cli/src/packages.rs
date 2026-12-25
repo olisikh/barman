@@ -340,13 +340,7 @@ fn checkout_path(cache: &Path, declaration: &str, revision: &str) -> PathBuf {
     cache.join(format!("{hash:016x}")).join(revision)
 }
 
-fn fetch_checkout(
-    cache: &Path,
-    declaration: &str,
-    owner: &str,
-    repo: &str,
-) -> Result<(PathBuf, String), String> {
-    ensure_private_directory(cache)?;
+fn remote_head(declaration: &str, owner: &str, repo: &str) -> Result<String, String> {
     let url = format!("https://github.com/{owner}/{repo}.git");
     let output = git(["ls-remote", &url, "HEAD"], None)?;
     if !output.status.success() {
@@ -360,11 +354,88 @@ fn fetch_checkout(
         .next()
         .unwrap_or("")
         .to_string();
-    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !valid_revision(&revision) {
         return Err(format!(
             "Git source {declaration} returned an invalid HEAD revision"
         ));
     }
+    Ok(revision)
+}
+
+/// A Git package whose configured lock pin differs from the current remote HEAD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginUpdate {
+    pub source: String,
+    pub locked: Option<String>,
+    pub latest: String,
+}
+
+/// Compare configured Git package pins with their remote HEAD without modifying
+/// the config, package cache, or lockfile. Local packages are ignored.
+pub fn check_updates(config_path: &Path, sources: &[String]) -> Result<Vec<PluginUpdate>, String> {
+    let mut git_sources = Vec::new();
+    for declaration in sources {
+        match source(declaration)? {
+            Source::Local(_) => {}
+            Source::Git {
+                declaration,
+                owner,
+                repo,
+            } => git_sources.push((declaration.to_string(), owner.to_string(), repo.to_string())),
+        }
+    }
+    if git_sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (lock_path, _, writer_lock_path) = paths_for_config(config_path)?;
+    let lock = {
+        let _reader = acquire_reader(&writer_lock_path)?;
+        let snapshot = read_optional(&lock_path)?;
+        match snapshot {
+            Some(bytes) => {
+                let lock: LockFile = toml::from_str(
+                    std::str::from_utf8(&bytes)
+                        .map_err(|e| format!("lockfile is not UTF-8: {e}"))?,
+                )
+                .map_err(|e| format!("parse lockfile: {e}"))?;
+                if lock.version != 1 {
+                    return Err(format!("unsupported package lock version {}", lock.version));
+                }
+                lock
+            }
+            None => LockFile {
+                version: 1,
+                packages: BTreeMap::new(),
+            },
+        }
+    };
+    let mut updates = Vec::new();
+    for (declaration, owner, repo) in git_sources {
+        let latest = remote_head(&declaration, &owner, &repo)?;
+        let locked = lock
+            .packages
+            .get(&declaration)
+            .map(|package| package.revision.clone());
+        if locked.as_deref() != Some(latest.as_str()) {
+            updates.push(PluginUpdate {
+                source: declaration,
+                locked,
+                latest,
+            });
+        }
+    }
+    Ok(updates)
+}
+
+fn fetch_checkout(
+    cache: &Path,
+    declaration: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<(PathBuf, String), String> {
+    ensure_private_directory(cache)?;
+    let url = format!("https://github.com/{owner}/{repo}.git");
+    let revision = remote_head(declaration, owner, repo)?;
     let destination = checkout_path(cache, declaration, &revision);
     let parent = destination
         .parent()
@@ -1724,6 +1795,40 @@ mod tests {
         fs::write(fixture.config(), "packages=['changed']\\n").unwrap();
         assert!(staged.commit().is_err());
         assert!(!paths_for_config(&fixture.config()).unwrap().0.exists());
+    }
+
+    #[test]
+    fn check_updates_reports_updated_remote_head_without_mutating_state() {
+        let fixture = Fixture::new();
+        let repo = fixture.repo();
+        Fixture::push(&repo, &fixture.0, "v1");
+        let _guard = RewriteGuard::new(&repo);
+        let declaration = Fixture::declaration();
+        let sources = vec![declaration.clone()];
+
+        let unpinned = check_updates(&fixture.config(), &sources).unwrap();
+        assert_eq!(unpinned.len(), 1);
+        assert!(unpinned[0].locked.is_none());
+        let first = unpinned[0].latest.clone();
+        assert_eq!(unpinned[0].source, declaration);
+
+        let staged = prepare(&fixture.config(), &sources, Mode::Install).unwrap();
+        staged.commit().unwrap();
+        assert!(check_updates(&fixture.config(), &sources)
+            .unwrap()
+            .is_empty());
+        let lock_path = paths_for_config(&fixture.config()).unwrap().0;
+        let before = fs::read(&lock_path).unwrap();
+
+        Fixture::push(&repo, &fixture.0, "v2");
+        let updates = check_updates(&fixture.config(), &sources).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].locked.as_deref(), Some(first.as_str()));
+        assert_ne!(updates[0].latest, first);
+        assert_eq!(fs::read(&lock_path).unwrap(), before);
+        assert!(check_updates(&fixture.config(), &["local".into()])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

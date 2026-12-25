@@ -41,30 +41,139 @@ pub struct FontDetails {
     pub weight: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Insets {
+    /// Compatibility shorthand: apply one value to all four edges.
     Uniform(u32),
-    Axes {
-        #[serde(default)]
-        x: Option<u32>,
-        #[serde(default)]
-        y: Option<u32>,
-    },
+    Edges(InsetEdges),
+}
+
+impl<'de> Deserialize<'de> for Insets {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct InsetsVisitor;
+        impl<'de> serde::de::Visitor<'de> for InsetsVisitor {
+            type Value = Insets;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a nonnegative integer or a table with left/right/top/bottom")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                u32::try_from(value)
+                    .map(Insets::Uniform)
+                    .map_err(|_| E::custom("inset value exceeds u32 range"))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                u32::try_from(value)
+                    .map(Insets::Uniform)
+                    .map_err(|_| E::custom("inset value must be nonnegative and fit in u32"))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut edges = InsetEdges::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let slot = match key.as_str() {
+                        "left" => &mut edges.left,
+                        "right" => &mut edges.right,
+                        "top" => &mut edges.top,
+                        "bottom" => &mut edges.bottom,
+                        _ => {
+                            return Err(serde::de::Error::unknown_field(
+                                &key,
+                                &["left", "right", "top", "bottom"],
+                            ))
+                        }
+                    };
+                    if slot.is_some() {
+                        return Err(serde::de::Error::duplicate_field(match key.as_str() {
+                            "left" => "left",
+                            "right" => "right",
+                            "top" => "top",
+                            _ => "bottom",
+                        }));
+                    }
+                    *slot = Some(map.next_value()?);
+                }
+                Ok(Insets::Edges(edges))
+            }
+        }
+        deserializer.deserialize_any(InsetsVisitor)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InsetEdges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<u32>,
 }
 
 impl Insets {
-    pub fn x(&self) -> Option<u32> {
-        match self {
-            Self::Uniform(value) => Some(*value),
-            Self::Axes { x, .. } => *x,
+    fn merge(&mut self, patch: &Insets) {
+        match patch {
+            Self::Uniform(value) => *self = Self::Uniform(*value),
+            Self::Edges(patch) => {
+                let edges = match self {
+                    Self::Uniform(value) => InsetEdges {
+                        left: Some(*value),
+                        right: Some(*value),
+                        top: Some(*value),
+                        bottom: Some(*value),
+                    },
+                    Self::Edges(edges) => edges.clone(),
+                };
+                *self = Self::Edges(InsetEdges {
+                    left: patch.left.or(edges.left),
+                    right: patch.right.or(edges.right),
+                    top: patch.top.or(edges.top),
+                    bottom: patch.bottom.or(edges.bottom),
+                });
+            }
         }
     }
 
-    pub fn y(&self) -> Option<u32> {
+    fn apply_to(&self, left: &mut u32, right: &mut u32, top: &mut u32, bottom: &mut u32) {
         match self {
-            Self::Uniform(value) => Some(*value),
-            Self::Axes { y, .. } => *y,
+            Self::Uniform(value) => {
+                *left = *value;
+                *right = *value;
+                *top = *value;
+                *bottom = *value;
+            }
+            Self::Edges(edges) => {
+                if let Some(value) = edges.left {
+                    *left = value;
+                }
+                if let Some(value) = edges.right {
+                    *right = value;
+                }
+                if let Some(value) = edges.top {
+                    *top = value;
+                }
+                if let Some(value) = edges.bottom {
+                    *bottom = value;
+                }
+            }
         }
     }
 }
@@ -82,7 +191,7 @@ fn default_border_width() -> u32 {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IconStyle {
     pub color: Option<String>,
     pub font: Option<FontSpec>,
@@ -107,13 +216,14 @@ pub enum ContentAlign {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Style {
     pub font: Option<FontSpec>,
     pub icon: Option<IconStyle>,
     pub foreground: Option<String>,
     pub background: Option<String>,
     pub padding: Option<Insets>,
+    pub margin: Option<Insets>,
     pub corner_radius: Option<u32>,
     pub border: Option<Border>,
     pub width: Option<u32>,
@@ -127,6 +237,7 @@ impl Style {
             && self.foreground.is_none()
             && self.background.is_none()
             && self.padding.is_none()
+            && self.margin.is_none()
             && self.corner_radius.is_none()
             && self.border.is_none()
             && self.width.is_none()
@@ -155,8 +266,19 @@ impl Style {
         if patch.background.is_some() {
             self.background = patch.background.clone();
         }
-        if patch.padding.is_some() {
-            self.padding = patch.padding.clone();
+        if let Some(padding) = &patch.padding {
+            if let Some(current) = &mut self.padding {
+                current.merge(padding);
+            } else {
+                self.padding = Some(padding.clone());
+            }
+        }
+        if let Some(margin) = &patch.margin {
+            if let Some(current) = &mut self.margin {
+                current.merge(margin);
+            } else {
+                self.margin = Some(margin.clone());
+            }
         }
         if patch.corner_radius.is_some() {
             self.corner_radius = patch.corner_radius;
@@ -174,7 +296,7 @@ impl Style {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Theme {
     pub font: Option<FontSpec>,
     pub icon_font: Option<FontSpec>,
@@ -183,17 +305,23 @@ pub struct Theme {
     pub foreground: Option<String>,
     pub background: Option<String>,
     pub padding: Option<Insets>,
+    pub margin: Option<Insets>,
     pub item_spacing: Option<u32>,
     pub corner_radius: Option<u32>,
     pub border: Option<Border>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ItemStyleOverride {
-    #[serde(flatten)]
+#[serde(default, deny_unknown_fields)]
+pub struct ItemConfig {
     pub style: Style,
-    pub states: BTreeMap<String, Style>,
+    pub states: BTreeMap<String, StateConfig>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StateConfig {
+    pub style: Style,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,8 +562,14 @@ pub struct ResolvedStyle {
     pub icon_size: Option<u32>,
     pub foreground: String,
     pub background: Option<String>,
-    pub padding_x: u32,
-    pub padding_y: u32,
+    pub padding_left: u32,
+    pub padding_right: u32,
+    pub padding_top: u32,
+    pub padding_bottom: u32,
+    pub margin_left: u32,
+    pub margin_right: u32,
+    pub margin_top: u32,
+    pub margin_bottom: u32,
     pub corner_radius: u32,
     pub border: Option<Border>,
     pub item_spacing: u32,
@@ -468,8 +602,8 @@ pub struct LeafPlacement {
 }
 
 /// Resolve the visual style for one item using the documented cascade:
-/// host defaults -> plugin item defaults -> user theme -> user per-item
-/// overrides -> runtime named states (plugin state then user state).
+/// host defaults -> plugin item defaults -> user theme -> plugin current-state
+/// defaults -> user item style -> user matching state overrides.
 pub fn resolve_style(
     config: &Config,
     qualified_id: &str,
@@ -479,7 +613,7 @@ pub fn resolve_style(
     resolve_style_with(
         &config.bar,
         &config.theme,
-        &config.style,
+        &config.items,
         qualified_id,
         item,
         active_states,
@@ -489,7 +623,7 @@ pub fn resolve_style(
 pub fn resolve_style_with(
     bar: &crate::BarConfig,
     theme: &Theme,
-    style_overrides: &BTreeMap<String, ItemStyleOverride>,
+    item_configs: &BTreeMap<String, ItemConfig>,
     qualified_id: &str,
     item: &Item,
     active_states: &[&str],
@@ -501,8 +635,14 @@ pub fn resolve_style_with(
         icon_size: None,
         foreground: bar.foreground.clone(),
         background: None,
-        padding_x: 0,
-        padding_y: 0,
+        padding_left: 0,
+        padding_right: 0,
+        padding_top: 0,
+        padding_bottom: 0,
+        margin_left: 0,
+        margin_right: 0,
+        margin_top: 0,
+        margin_bottom: 0,
         corner_radius: 0,
         border: None,
         item_spacing: 0,
@@ -516,23 +656,23 @@ pub fn resolve_style_with(
         resolved.background = Some(background.clone());
     }
     if item.padding > 0 {
-        resolved.padding_x = item.padding;
-        resolved.padding_y = item.padding;
+        resolved.padding_left = item.padding;
+        resolved.padding_right = item.padding;
+        resolved.padding_top = item.padding;
+        resolved.padding_bottom = item.padding;
     }
     apply_style(&mut resolved, &item.style);
     apply_theme(&mut resolved, theme);
-    if let Some(overrides) = style_overrides.get(qualified_id) {
-        apply_style(&mut resolved, &overrides.style);
-    }
     for state in active_states {
         if let Some(style) = item.states.get(*state) {
             apply_style(&mut resolved, style);
         }
     }
-    for state in active_states {
-        if let Some(overrides) = style_overrides.get(qualified_id) {
-            if let Some(style) = overrides.states.get(*state) {
-                apply_style(&mut resolved, style);
+    if let Some(item_config) = item_configs.get(qualified_id) {
+        apply_style(&mut resolved, &item_config.style);
+        for state in active_states {
+            if let Some(state_config) = item_config.states.get(*state) {
+                apply_style(&mut resolved, &state_config.style);
             }
         }
     }
@@ -597,12 +737,20 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
         resolved.background = style.background.clone();
     }
     if let Some(padding) = &style.padding {
-        if let Some(x) = padding.x() {
-            resolved.padding_x = x;
-        }
-        if let Some(y) = padding.y() {
-            resolved.padding_y = y;
-        }
+        padding.apply_to(
+            &mut resolved.padding_left,
+            &mut resolved.padding_right,
+            &mut resolved.padding_top,
+            &mut resolved.padding_bottom,
+        );
+    }
+    if let Some(margin) = &style.margin {
+        margin.apply_to(
+            &mut resolved.margin_left,
+            &mut resolved.margin_right,
+            &mut resolved.margin_top,
+            &mut resolved.margin_bottom,
+        );
     }
     if let Some(radius) = style.corner_radius {
         resolved.corner_radius = radius;
@@ -638,12 +786,20 @@ fn apply_theme(resolved: &mut ResolvedStyle, theme: &Theme) {
         resolved.background = theme.background.clone();
     }
     if let Some(padding) = &theme.padding {
-        if let Some(x) = padding.x() {
-            resolved.padding_x = x;
-        }
-        if let Some(y) = padding.y() {
-            resolved.padding_y = y;
-        }
+        padding.apply_to(
+            &mut resolved.padding_left,
+            &mut resolved.padding_right,
+            &mut resolved.padding_top,
+            &mut resolved.padding_bottom,
+        );
+    }
+    if let Some(margin) = &theme.margin {
+        margin.apply_to(
+            &mut resolved.margin_left,
+            &mut resolved.margin_right,
+            &mut resolved.margin_top,
+            &mut resolved.margin_bottom,
+        );
     }
     if let Some(spacing) = theme.item_spacing {
         resolved.item_spacing = spacing;
@@ -1027,7 +1183,7 @@ mod tests {
     #[test]
     fn style_cascade_uses_theme_then_user_item_then_state_override() {
         let config: Config = toml::from_str(
-            "packages=[]\n[theme]\nforeground='#aaaaaa'\nbackground='#333333'\nitem_spacing=4\n[theme.font]\nfamily='Menlo'\nsize=12\n[style.\"clock.time\"]\nforeground='#bbbbbb'\n[style.\"clock.time\".states.hover]\nbackground='#444444'\n",
+            "packages=[]\n[theme]\nforeground='#aaaaaa'\nbackground='#333333'\nitem_spacing=4\n[theme.font]\nfamily='Menlo'\nsize=12\n[items.\"clock.time\".style]\nforeground='#bbbbbb'\n[items.\"clock.time\".states.hover.style]\nbackground='#444444'\n",
         )
         .unwrap();
         let mut item = item();
@@ -1045,6 +1201,217 @@ mod tests {
         assert_eq!(normal.font.as_ref().and_then(FontSpec::name), Some("Menlo"));
         let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
         assert_eq!(hover.background.as_deref(), Some("#444444"));
+    }
+
+    #[test]
+    fn normal_item_style_overrides_plugin_state_defaults_but_user_states_win() {
+        let config: Config = toml::from_str(
+            r#"packages=[]
+[items."clock.time".style]
+padding={left=20}
+foreground='#abcdef'
+[items."clock.time".states.active.style]
+padding={left=25}
+"#,
+        )
+        .unwrap();
+        let mut item = item();
+        item.states.insert(
+            "active".into(),
+            Style {
+                padding: Some(Insets::Edges(InsetEdges {
+                    left: Some(1),
+                    right: Some(2),
+                    top: Some(3),
+                    bottom: Some(4),
+                })),
+                foreground: Some("#111111".into()),
+                ..Style::default()
+            },
+        );
+        let active = resolve_style(&config, "clock.time", &item, &["active"]).unwrap();
+        assert_eq!(active.foreground, "#abcdef");
+        assert_eq!(active.padding_left, 25);
+        assert_eq!(active.padding_right, 2);
+    }
+
+    #[test]
+    fn item_configuration_requires_style_blocks_and_rejects_legacy_top_level_style() {
+        assert!(toml::from_str::<Config>(
+            "packages=[]\n[style.\"clock.time\"]\nforeground='#ffffff'\n"
+        )
+        .is_err());
+        assert!(toml::from_str::<Config>(
+            "packages=[]\n[items.\"clock.time\"]\nforeground='#ffffff'\n"
+        )
+        .is_err());
+        assert!(toml::from_str::<Config>(
+            "packages=[]\n[items.\"clock.time\".states.hover]\nbackground='#ffffff'\n"
+        )
+        .is_err());
+        let config: Config = toml::from_str(
+            "packages=[]\n[items.\"clock.time\".style]\nforeground='#ffffff'\n[items.\"clock.time\".states.hover.style]\nbackground='#222222'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.items["clock.time"].states["hover"]
+                .style
+                .background
+                .as_deref(),
+            Some("#222222")
+        );
+    }
+
+    #[test]
+    fn box_insets_accept_uniform_or_edges_and_reject_axis_aliases() {
+        assert_eq!(
+            toml::from_str::<Style>("padding = 6").unwrap().padding,
+            Some(Insets::Uniform(6))
+        );
+        assert_eq!(
+            toml::from_str::<Style>("padding = { left = 20, right = 0, top = 2, bottom = 3 }")
+                .unwrap()
+                .padding,
+            Some(Insets::Edges(InsetEdges {
+                left: Some(20),
+                right: Some(0),
+                top: Some(2),
+                bottom: Some(3),
+            }))
+        );
+        let rejected_x = toml::from_str::<Style>("padding = { x = 6 }")
+            .unwrap_err()
+            .to_string();
+        assert!(rejected_x.contains("unknown field"), "{rejected_x}");
+        assert!(toml::from_str::<Style>("margin = { y = 2 }").is_err());
+        assert!(toml::from_str::<Style>("padding = { left = 1, horizontal = 2 }").is_err());
+    }
+
+    #[test]
+    fn inset_styles_serialize_and_roundtrip_in_the_public_shape() {
+        for input in [
+            "padding = 10\nmargin = 4",
+            "padding = { left = 20 }\nmargin = { right = 3 }",
+        ] {
+            let style: Style = toml::from_str(input).unwrap();
+            let serialized = toml::to_string(&style).unwrap();
+            assert!(!serialized.contains("Uniform"), "{serialized}");
+            assert!(!serialized.contains("Edges"), "{serialized}");
+            assert_eq!(toml::from_str::<Style>(&serialized).unwrap(), style);
+        }
+    }
+
+    #[test]
+    fn uniform_padding_and_margin_apply_to_all_four_edges() {
+        let config: Config = toml::from_str(
+            r#"packages=[]
+[items."clock.time".style]
+padding=10
+margin=4
+"#,
+        )
+        .unwrap();
+        let resolved = resolve_style(&config, "clock.time", &item(), &[]).unwrap();
+        assert_eq!(
+            (
+                resolved.padding_left,
+                resolved.padding_right,
+                resolved.padding_top,
+                resolved.padding_bottom
+            ),
+            (10, 10, 10, 10)
+        );
+        assert_eq!(
+            (
+                resolved.margin_left,
+                resolved.margin_right,
+                resolved.margin_top,
+                resolved.margin_bottom
+            ),
+            (4, 4, 4, 4)
+        );
+    }
+
+    #[test]
+    fn inset_partial_updates_preserve_omitted_edges() {
+        let mut style: Style =
+            toml::from_str("padding = { left = 20, right = 6, top = 2 }").unwrap();
+        style.merge(&toml::from_str("padding = { bottom = 4 }").unwrap());
+        let mut resolved = resolve_style_with(
+            &crate::BarConfig::default(),
+            &Theme::default(),
+            &BTreeMap::new(),
+            "clock.time",
+            &Item { style, ..item() },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(resolved.padding_left, 20);
+        assert_eq!(resolved.padding_right, 6);
+        assert_eq!(resolved.padding_top, 2);
+        assert_eq!(resolved.padding_bottom, 4);
+        resolved.padding_left = 0;
+        assert_eq!(resolved.padding_right, 6);
+    }
+
+    #[test]
+    fn style_and_icon_unknown_fields_are_rejected() {
+        assert!(toml::from_str::<Style>("padding = { left = 1, x = 2 }").is_err());
+        assert!(toml::from_str::<Style>("icon = { padding = 2 }").is_err());
+        assert!(toml::from_str::<Style>("icon = { color = '#ffffff', size = 14 }").is_ok());
+        assert!(toml::from_str::<Style>("corner_radius = 4").is_ok());
+        assert!(toml::from_str::<Theme>("item_spacing = 4").is_ok());
+        assert!(toml::from_str::<Theme>("padding = 4\nunknown_theme_key = 1").is_err());
+        let unknown_style =
+            toml::from_str::<Config>("packages=[]\n[items.item.style]\nunknown_style_key=1\n")
+                .unwrap_err()
+                .to_string();
+        assert!(unknown_style.contains("unknown field"), "{unknown_style}");
+        let invalid_icon =
+            toml::from_str::<Config>("packages=[]\n[items.item.states.active.icon]\npadding=2\n")
+                .unwrap_err()
+                .to_string();
+        assert!(invalid_icon.contains("unknown field"), "{invalid_icon}");
+    }
+
+    #[test]
+    fn padding_margin_and_state_overrides_cascade_by_edge() {
+        let config: Config = toml::from_str(
+            r#"packages=[]
+[theme]
+padding=3
+margin=1
+[items."clock.time".style]
+padding={left=8, top=2}
+margin={right=5}
+[items."clock.time".states.active.style]
+padding={left=10,right=9}
+[items."clock.time".states.hover.style]
+margin={top=7}
+"#,
+        )
+        .unwrap();
+        let item = item();
+        let normal = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        assert_eq!((normal.padding_left, normal.padding_right), (8, 3));
+        assert_eq!((normal.padding_top, normal.padding_bottom), (2, 3));
+        assert_eq!((normal.margin_left, normal.margin_right), (1, 5));
+        let mut item = item;
+        item.states.insert(
+            "active".into(),
+            Style {
+                padding: Some(Insets::Edges(InsetEdges {
+                    left: Some(6),
+                    ..Default::default()
+                })),
+                ..Style::default()
+            },
+        );
+        let active = resolve_style(&config, "clock.time", &item, &["active"]).unwrap();
+        assert_eq!((active.padding_left, active.padding_right), (10, 9));
+        assert_eq!(active.padding_bottom, 3);
+        let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
+        assert_eq!((hover.margin_top, hover.margin_bottom), (7, 1));
     }
 
     #[test]

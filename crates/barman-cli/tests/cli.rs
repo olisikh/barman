@@ -392,7 +392,7 @@ fn config_check_reports_unknown_style_override_and_invalid_style() {
     let config = root.path().join("config.toml");
     fs::write(
         &config,
-        "packages=['healthy']\n[layout]\nright=['healthy.item']\n[style.\"healthy.missing\"]\nforeground='#ffffff'\n",
+        "packages=['healthy']\n[layout]\nright=['healthy.item']\n[items.\"healthy.missing\".style]\nforeground='#ffffff'\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_barman"))

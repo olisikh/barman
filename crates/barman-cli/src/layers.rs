@@ -73,22 +73,22 @@ pub fn merge(
     config_path: &Path,
 ) -> Result<Config, String> {
     let user = parse_table(user_bytes, config_path)?;
-    let (defaults, default_only_plugins, default_only_style) = match defaults_bytes {
+    let (defaults, default_only_plugins, default_only_items) = match defaults_bytes {
         Some(bytes) => {
             let defaults_path = defaults_path(config_path);
             let mut defaults = parse_table(bytes, &defaults_path)?;
             let default_plugins = table_keys(&defaults, "plugins");
-            let default_style = table_keys(&defaults, "style");
+            let default_items = table_keys(&defaults, "items");
             let user_plugins = table_keys(&user, "plugins");
-            let user_style = table_keys(&user, "style");
+            let user_items = table_keys(&user, "items");
             let default_only_plugins = default_plugins.difference(&user_plugins).cloned().collect();
-            let default_only_style = default_style.difference(&user_style).cloned().collect();
+            let default_only_items = default_items.difference(&user_items).cloned().collect();
             let mut merged = defaults.clone();
             merge_tables(&mut merged, user.clone());
             // Return the merged table; defaults itself is only used to keep the
             // borrow simple before moving it into `merged`.
             defaults = merged;
-            (defaults, default_only_plugins, default_only_style)
+            (defaults, default_only_plugins, default_only_items)
         }
         None => (user, HashSet::new(), HashSet::new()),
     };
@@ -97,7 +97,7 @@ pub fn merge(
         .map_err(|error| format!("invalid layered configuration: {error}"))?;
     config.layered_defaults = LayeredDefaults {
         plugins: default_only_plugins,
-        style: default_only_style,
+        items: default_only_items,
     };
     Ok(config)
 }
@@ -128,7 +128,7 @@ name = "Default"
 size = 10
 [plugins.clock]
 format = "%H"
-[style."clock.time"]
+[items."clock.time".style]
 foreground = "#ffffff"
 [layout]
 left = ["clock.time"]
@@ -154,7 +154,7 @@ right = []
         assert!(config.layout.right.is_empty());
         assert_eq!(config.plugins["clock"]["format"].as_str(), Some("%M"));
         assert!(!config.layered_defaults.plugins.contains("clock"));
-        assert!(config.layered_defaults.style.contains("clock.time"));
+        assert!(config.layered_defaults.items.contains("clock.time"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -169,7 +169,7 @@ right = []
             [barman_core::PackageSpec::Single("one".into())]
         );
         assert!(config.layered_defaults.plugins.is_empty());
-        assert!(config.layered_defaults.style.is_empty());
+        assert!(config.layered_defaults.items.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }

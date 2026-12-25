@@ -14,8 +14,8 @@ pub struct LayeredDefaults {
     /// Plugin settings that came from a lower-priority defaults file and
     /// therefore may be ignored if the user overrides packages to remove them.
     pub plugins: HashSet<String>,
-    /// Style overrides that came from a lower-priority defaults file.
-    pub style: HashSet<String>,
+    /// Item configuration tables that came from a lower-priority defaults file.
+    pub items: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -167,7 +167,7 @@ pub struct Config {
     #[serde(default)]
     pub theme: Theme,
     #[serde(default)]
-    pub style: BTreeMap<String, ItemStyleOverride>,
+    pub items: BTreeMap<String, ItemConfig>,
     #[serde(default)]
     pub bar: BarConfig,
     #[serde(skip)]

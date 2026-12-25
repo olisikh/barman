@@ -25,7 +25,7 @@ items = {
       font = { family = "SF Pro Text", size = 13, weight = "medium" },
       foreground = "#ffffff",
       background = "#ffffff14",
-      padding = { x = 8, y = 4 },
+      padding = { left = 8, right = 8, top = 4, bottom = 4 },
       corner_radius = 6,
       border = { color = "#ffffff33", width = 1 },
     },
@@ -43,19 +43,20 @@ items = {
 }
 ```
 
-The initial schema should stay finite and typed: typography, text and icon colors, background, padding/insets, width/size where needed, corner radius, border, and named states. It is not a CSS engine or arbitrary AppKit exposure. Colors, dimensions, font references, and menu data are validated with plugin diagnostics.
+The schema stays finite and typed: typography, text and icon colors, background, per-edge padding and margin, width/size where needed, corner radius, a uniform solid border, and named states. Item width describes the border box; padding is inside that border and margin is outside the painted and clickable box. Margin and inter-item spacing are additive. Corners are square unless a radius is specified. Future border styles may extend the typed model, but it is not a CSS engine or arbitrary AppKit exposure. Colors, dimensions, font references, and menu data are validated with plugin diagnostics.
 
 User-facing style layers:
 
 1. Built-in host defaults.
-2. Plugin item defaults and plugin state defaults.
+2. Plugin item style defaults.
 3. A selected user theme, including bar-wide defaults such as default font, icon font, text/background colors, item padding, and **item spacing** between adjacent items.
-4. User per-item overrides keyed by qualified item ID.
-5. Runtime named states: plugin state style followed by the user's state override.
+4. Plugin current-state style defaults.
+5. User base item style under `[items."<plugin>.<item>".style]`.
+6. User matching state styles under `[items."<plugin>.<item>".states.<state>.style]`.
 
-The user theme is the place for uniform visual choices, including item spacing between widgets, so plugins inherit a consistent look by default. Plugin runtime updates may change item content and named state; they must not silently replace a user's chosen base style. Exact state-composition order for overlapping states (for example hover plus warning) is resolved in unit 6.1.
+The user theme is the place for uniform visual choices, including item spacing between widgets, so plugins inherit a consistent look by default. The user’s ordinary item style overrides plugin state defaults, so changing padding does not require knowing a plugin’s semantic state names. A user state block is needed only to request a different appearance in that state. Multiple active states compose in host `hover`, host `pressed`, then plugin semantic state order; later matches win. A plugin’s normal appearance belongs in `style`; `states` is reserved for conditional differences rather than being used to hold always-on defaults. Plugin runtime updates may change item content and active state; they must not silently replace a user's chosen base style. Layout membership and order remain separate under `[layout]`.
 
-**Theme storage (initial choice):** use dedicated `[theme]` and per-item/state override sections in the existing user config for the first implementation, avoiding another file and reload path. Moving the same schema to a separate `theme.toml` is deferred; if adopted later, the resolver and schema stay the same. Exact section names and field names are settled in unit 6.1/6.3.
+**Theme storage (initial choice):** use `[theme]` and per-item/state sections `[items."<plugin>.<item>".style]` and `[items."<plugin>.<item>".states.<state>.style]` in the existing user config, avoiding another file and reload path. Moving the same schema to a separate `theme.toml` is deferred; if adopted later, the resolver and schema stay the same.
 
 ## Fonts and icons
 

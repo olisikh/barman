@@ -2,8 +2,8 @@
 
 use super::daemon::{Command, HostRuntime, Snapshot};
 use barman_core::{
-    BarConfig, Content, ContentMetrics, ContentStyle, FontSpec, Icon, IconKind, Item,
-    ItemStyleOverride, MenuItemSpec, ResolvedContentStyle, ResolvedStyle, Theme,
+    BarConfig, Content, ContentMetrics, ContentStyle, FontSpec, Icon, IconKind, Item, ItemConfig,
+    MenuItemSpec, ResolvedContentStyle, ResolvedStyle, Theme,
 };
 use std::{
     path::PathBuf,
@@ -13,7 +13,7 @@ use std::{
 pub struct Session {
     pub bar: BarConfig,
     pub theme: barman_core::Theme,
-    pub style: std::collections::BTreeMap<String, barman_core::ItemStyleOverride>,
+    pub item_configs: std::collections::BTreeMap<String, barman_core::ItemConfig>,
     pub groups: [Vec<(String, Item)>; 3],
     pub plugins: Vec<barman_plugin::PluginHandle>,
     pub font_files: Vec<PathBuf>,
@@ -272,7 +272,7 @@ pub fn run_host(
     let Session {
         mut bar,
         mut theme,
-        mut style,
+        mut item_configs,
         mut groups,
         mut plugins,
         mut font_files,
@@ -350,7 +350,7 @@ pub fn run_host(
             height,
             &bar,
             &theme,
-            &style,
+            &item_configs,
             &items,
             &group_ids,
             &mut views,
@@ -440,7 +440,7 @@ pub fn run_host(
                                             candidate,
                                             &mut bar,
                                             &mut theme,
-                                            &mut style,
+                                            &mut item_configs,
                                             &mut groups,
                                             &mut plugins,
                                             &mut items,
@@ -492,7 +492,7 @@ pub fn run_host(
                                     candidate,
                                     &mut bar,
                                     &mut theme,
-                                    &mut style,
+                                    &mut item_configs,
                                     &mut groups,
                                     &mut plugins,
                                     &mut items,
@@ -566,7 +566,8 @@ pub fn run_host(
                     NSEventType::LeftMouseDown => {
                         // Left mouse down.
                         let location = event.locationInWindow();
-                        if let Some(hit) = hit_test_placed(&placed, location.x) {
+                        if let Some(hit) = hit_test_placed(&placed, location.x, location.y, height)
+                        {
                             let id = hit.id.clone();
                             pressed = Some(id.clone());
                             interaction_changed = true;
@@ -589,7 +590,8 @@ pub fn run_host(
                     NSEventType::RightMouseDown => {
                         // Right mouse down: show the item's menu, or send right_click.
                         let location = event.locationInWindow();
-                        if let Some(hit) = hit_test_placed(&placed, location.x) {
+                        if let Some(hit) = hit_test_placed(&placed, location.x, location.y, height)
+                        {
                             let id = hit.id.clone();
                             if let Some(item) = items.get(&id) {
                                 if !item.menu.is_empty() {
@@ -621,8 +623,8 @@ pub fn run_host(
                     NSEventType::MouseMoved => {
                         // Mouse moved: update the host-managed hover state.
                         let location = event.locationInWindow();
-                        let new_hover =
-                            hit_test_placed(&placed, location.x).map(|hit| hit.id.clone());
+                        let new_hover = hit_test_placed(&placed, location.x, location.y, height)
+                            .map(|hit| hit.id.clone());
                         if new_hover != hovered {
                             if let Some(old) = hovered.take() {
                                 dispatch_item_event(
@@ -714,7 +716,7 @@ pub fn run_host(
                     height,
                     &bar,
                     &theme,
-                    &style,
+                    &item_configs,
                     &items,
                     &group_ids,
                     &mut views,
@@ -738,7 +740,7 @@ unsafe fn apply_session(
     candidate: Session,
     bar: &mut BarConfig,
     theme: &mut barman_core::Theme,
-    style: &mut std::collections::BTreeMap<String, barman_core::ItemStyleOverride>,
+    item_configs: &mut std::collections::BTreeMap<String, barman_core::ItemConfig>,
     groups: &mut [Vec<(String, Item)>; 3],
     plugins: &mut Vec<barman_plugin::PluginHandle>,
     items: &mut std::collections::BTreeMap<String, Item>,
@@ -759,7 +761,7 @@ unsafe fn apply_session(
     unsafe {
         *bar = candidate.bar;
         *theme = candidate.theme;
-        *style = candidate.style;
+        *item_configs = candidate.item_configs;
         *font_files = candidate.font_files;
         register_font_files(font_files, registered_fonts);
         *height = f64::from(bar.height);
@@ -792,7 +794,7 @@ unsafe fn apply_session(
                 *height,
                 bar,
                 theme,
-                style,
+                item_configs,
                 items,
                 group_ids,
                 views,
@@ -870,13 +872,26 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
 #[derive(Clone, Debug, PartialEq)]
 struct PlacedItem {
     id: String,
+    /// Full transparent layout allocation, including margins.
     x: f64,
     width: f64,
+    /// Painted and clickable border-box geometry, excluding margins.
+    box_x: f64,
+    box_width: f64,
+    margin_top: f64,
+    margin_bottom: f64,
 }
 
 #[derive(Clone, Debug)]
 struct ItemMeasurement {
+    /// Border-box width (the configured `width` applies to this box).
+    box_width: f64,
+    /// Outer width including transparent margins and additive item spacing.
     total_width: f64,
+    margin_left: f64,
+    margin_right: f64,
+    margin_top: f64,
+    margin_bottom: f64,
     content: Content,
     leaves: Vec<ContentMetrics>,
 }
@@ -1057,6 +1072,59 @@ unsafe fn measure_leaf(
     }
 }
 
+fn item_content_geometry(
+    box_width: f64,
+    box_height: f64,
+    resolved: &ResolvedStyle,
+) -> (f64, f64, f64, f64) {
+    let border = resolved
+        .border
+        .as_ref()
+        .map_or(0.0, |border| f64::from(border.width));
+    let left = border + f64::from(resolved.padding_left);
+    let top = border + f64::from(resolved.padding_top);
+    let inner_width = (box_width
+        - f64::from(resolved.padding_left)
+        - f64::from(resolved.padding_right)
+        - border * 2.0)
+        .max(0.0);
+    let inner_height = (box_height
+        - f64::from(resolved.padding_top)
+        - f64::from(resolved.padding_bottom)
+        - border * 2.0)
+        .max(0.0);
+    (left, top, inner_width, inner_height)
+}
+
+fn item_measurement_from_content(
+    content: Content,
+    leaves: Vec<ContentMetrics>,
+    resolved: &ResolvedStyle,
+) -> ItemMeasurement {
+    let root = barman_core::measure_content(&content, &leaves);
+    let border = resolved
+        .border
+        .as_ref()
+        .map_or(0.0, |border| f64::from(border.width));
+    let natural = f64::from(resolved.padding_left)
+        + f64::from(resolved.padding_right)
+        + root.width
+        + border * 2.0;
+    let box_width = resolved.width.map(f64::from).unwrap_or(natural).max(1.0);
+    let margin_left = f64::from(resolved.margin_left);
+    let margin_right = f64::from(resolved.margin_right);
+    ItemMeasurement {
+        box_width,
+        total_width: box_width + margin_left + margin_right,
+        margin_left,
+        margin_right,
+        margin_top: f64::from(resolved.margin_top),
+        margin_bottom: f64::from(resolved.margin_bottom),
+        content,
+        leaves,
+    }
+}
+
 /// # Safety
 /// Uses AppKit font/icon measurement and must run on the main thread inside a live
 /// autorelease pool.
@@ -1068,14 +1136,7 @@ unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> Result<ItemMeas
     for leaf in &leaf_refs {
         leaves.push(measure_leaf(leaf, resolved)?);
     }
-    let root = barman_core::measure_content(&content, &leaves);
-    let natural = f64::from(resolved.padding_x) * 2.0 + root.width;
-    let total_width = resolved.width.map(f64::from).unwrap_or(natural).max(1.0);
-    Ok(ItemMeasurement {
-        total_width,
-        content,
-        leaves,
-    })
+    Ok(item_measurement_from_content(content, leaves, resolved))
 }
 
 fn layout_placed(
@@ -1128,10 +1189,18 @@ fn layout_placed(
                 break;
             }
             let width = measurement.total_width.min(remaining);
+            let box_x = x + measurement.margin_left;
+            let box_width = (width - measurement.margin_left - measurement.margin_right)
+                .max(0.0)
+                .min(measurement.box_width);
             placed.push(PlacedItem {
                 id: (*id).clone(),
                 x,
                 width,
+                box_x,
+                box_width,
+                margin_top: measurement.margin_top,
+                margin_bottom: measurement.margin_bottom,
             });
             remaining -= width;
             x += width;
@@ -1145,10 +1214,13 @@ fn layout_placed(
     placed
 }
 
-fn hit_test_placed(placed: &[PlacedItem], x: f64) -> Option<&PlacedItem> {
-    placed
-        .iter()
-        .find(|item| x >= item.x && x < item.x + item.width)
+fn hit_test_placed(placed: &[PlacedItem], x: f64, y: f64, bar_height: f64) -> Option<&PlacedItem> {
+    placed.iter().find(|item| {
+        x >= item.box_x
+            && x < item.box_x + item.box_width
+            && y >= item.margin_bottom
+            && y < bar_height - item.margin_top
+    })
 }
 
 fn main_thread_marker() -> MainThreadMarker {
@@ -1371,9 +1443,10 @@ unsafe fn update_item_view(
     height: f64,
     mtm: MainThreadMarker,
 ) -> Result<(), String> {
+    let box_height = (height - measurement.margin_top - measurement.margin_bottom).max(0.0);
     let frame = NSRect::new(
-        NSPoint::new(placed.x, 0.0),
-        NSSize::new(placed.width, height),
+        NSPoint::new(placed.box_x, measurement.margin_bottom),
+        NSSize::new(placed.box_width, box_height),
     );
     view.container.setFrame(frame);
     let layer = view
@@ -1418,10 +1491,8 @@ unsafe fn update_item_view(
     for leaf in &view.leaves {
         leaf.container.setHidden(true);
     }
-    let padding_x = f64::from(resolved.padding_x);
-    let padding_y = f64::from(resolved.padding_y);
-    let inner_width = (placed.width - 2.0 * padding_x).max(0.0);
-    let inner_height = (height - 2.0 * padding_y).max(0.0);
+    let (content_left, content_top_inset, inner_width, inner_height) =
+        item_content_geometry(placed.box_width, box_height, resolved);
     let placements = barman_core::layout_content(
         &measurement.content,
         &measurement.leaves,
@@ -1429,7 +1500,7 @@ unsafe fn update_item_view(
         inner_height,
         resolved.align,
     );
-    let content_top = height - padding_y;
+    let content_top = box_height - content_top_inset;
     for placement in placements {
         let index = placement.leaf;
         let leaf = &leaves[index];
@@ -1437,7 +1508,7 @@ unsafe fn update_item_view(
         let leaf_view = &view.leaves[index];
         let leaf_frame = NSRect::new(
             NSPoint::new(
-                padding_x + placement.x,
+                content_left + placement.x,
                 content_top - placement.top - placement.height,
             ),
             NSSize::new(placement.width, placement.height),
@@ -1458,7 +1529,7 @@ unsafe fn render_items(
     height: f64,
     bar: &BarConfig,
     theme: &Theme,
-    style_overrides: &std::collections::BTreeMap<String, ItemStyleOverride>,
+    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     items: &std::collections::BTreeMap<String, Item>,
     groups: &[Vec<String>; 3],
     views: &mut std::collections::BTreeMap<String, ItemView>,
@@ -1471,7 +1542,7 @@ unsafe fn render_items(
         if let Some(item) = items.get(id).filter(|item| item.visible) {
             let states = active_states(id, item, hovered, pressed);
             let resolved =
-                barman_core::resolve_style_with(bar, theme, style_overrides, id, item, &states)
+                barman_core::resolve_style_with(bar, theme, item_configs, id, item, &states)
                     .map_err(|error| error.to_string())?;
             measurements.insert(id.clone(), measure_item(item, &resolved)?);
         }
@@ -1505,7 +1576,7 @@ unsafe fn render_items(
         let resolved = barman_core::resolve_style_with(
             bar,
             theme,
-            style_overrides,
+            item_configs,
             &placed_item.id,
             item,
             &states,
@@ -1865,20 +1936,25 @@ mod tests {
         measurements.insert(
             "pulse.count".into(),
             ItemMeasurement {
+                box_width: 100.0,
                 total_width: 100.0,
+                margin_left: 0.0,
+                margin_right: 0.0,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
                 content: Content::default(),
                 leaves: Vec::new(),
             },
         );
         let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
         assert_eq!(
-            hit_test_placed(&placed, 20.0).map(|item| item.id.as_str()),
+            hit_test_placed(&placed, 20.0, 15.0, 30.0).map(|item| item.id.as_str()),
             Some("pulse.count")
         );
-        assert_eq!(hit_test_placed(&placed, 900.0), None);
+        assert_eq!(hit_test_placed(&placed, 900.0, 15.0, 30.0), None);
         items.get_mut("pulse.count").unwrap().visible = false;
         let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
-        assert_eq!(hit_test_placed(&placed, 20.0), None);
+        assert_eq!(hit_test_placed(&placed, 20.0, 15.0, 30.0), None);
     }
 
     #[test]
@@ -1958,7 +2034,7 @@ mod tests {
             Session {
                 bar: BarConfig::default(),
                 theme: barman_core::Theme::default(),
-                style: std::collections::BTreeMap::new(),
+                item_configs: std::collections::BTreeMap::new(),
                 groups: std::array::from_fn(|_| Vec::new()),
                 plugins: Vec::new(),
                 font_files: Vec::new(),
@@ -2133,6 +2209,140 @@ mod tests {
         );
     }
     #[test]
+    fn box_measurement_includes_border_padding_and_outer_margins() {
+        let config: barman_core::Config = toml::from_str(
+            r##"packages=[]
+[items."p.item".style]
+padding={left=3,right=4,top=2,bottom=5}
+margin={left=7,right=5,top=4,bottom=6}
+border={color="#ffffff",width=2}
+"##,
+        )
+        .unwrap();
+        let item = Item {
+            id: "item".into(),
+            ..Default::default()
+        };
+        let resolved = barman_core::resolve_style(&config, "p.item", &item, &[]).unwrap();
+        let measurement = item_measurement_from_content(
+            text_content("x"),
+            vec![ContentMetrics {
+                width: 30.0,
+                height: 10.0,
+            }],
+            &resolved,
+        );
+        assert_eq!(measurement.box_width, 41.0); // 30 content + 7 padding + 4 border
+        assert_eq!(measurement.total_width, 53.0); // border box + 12 transparent margin
+        assert_eq!(
+            (measurement.margin_top, measurement.margin_bottom),
+            (4.0, 6.0)
+        );
+        assert_eq!(
+            item_content_geometry(41.0, 30.0, &resolved),
+            (5.0, 4.0, 30.0, 19.0)
+        );
+
+        let fixed: barman_core::Config = toml::from_str(
+            r#"packages=[]
+[items."p.item".style]
+width=50
+margin=10
+"#,
+        )
+        .unwrap();
+        let fixed_style = barman_core::resolve_style(&fixed, "p.item", &item, &[]).unwrap();
+        let fixed_measurement = item_measurement_from_content(
+            text_content("x"),
+            vec![ContentMetrics {
+                width: 30.0,
+                height: 10.0,
+            }],
+            &fixed_style,
+        );
+        assert_eq!(fixed_measurement.box_width, 50.0);
+        assert_eq!(fixed_measurement.total_width, 70.0);
+        assert_eq!(
+            (
+                fixed_measurement.margin_left,
+                fixed_measurement.margin_right
+            ),
+            (10.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn margins_are_transparent_non_clickable_and_clipping_respects_box_edges() {
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            "p.item".into(),
+            Item {
+                visible: true,
+                ..Default::default()
+            },
+        );
+        let groups = [vec!["p.item".into()], Vec::new(), Vec::new()];
+        let mut measurements = std::collections::BTreeMap::new();
+        measurements.insert(
+            "p.item".into(),
+            ItemMeasurement {
+                box_width: 50.0,
+                total_width: 62.0,
+                margin_left: 7.0,
+                margin_right: 5.0,
+                margin_top: 4.0,
+                margin_bottom: 6.0,
+                content: Content::default(),
+                leaves: Vec::new(),
+            },
+        );
+        let placed = layout_placed(50.0, 0.0, &groups, &items, &measurements, 3.0);
+        assert_eq!(placed.len(), 1);
+        assert_eq!((placed[0].x, placed[0].width), (0.0, 50.0));
+        assert_eq!((placed[0].box_x, placed[0].box_width), (7.0, 38.0));
+        assert_eq!(hit_test_placed(&placed, 6.0, 15.0, 30.0), None);
+        assert_eq!(
+            hit_test_placed(&placed, 7.0, 15.0, 30.0).map(|p| p.id.as_str()),
+            Some("p.item")
+        );
+        assert_eq!(hit_test_placed(&placed, 20.0, 5.9, 30.0), None);
+        assert_eq!(
+            hit_test_placed(&placed, 20.0, 6.0, 30.0).map(|p| p.id.as_str()),
+            Some("p.item")
+        );
+        assert_eq!(hit_test_placed(&placed, 20.0, 26.0, 30.0), None);
+
+        let mut with_next = items.clone();
+        with_next.insert(
+            "p.next".into(),
+            Item {
+                visible: true,
+                ..Default::default()
+            },
+        );
+        let groups = [
+            vec!["p.item".into(), "p.next".into()],
+            Vec::new(),
+            Vec::new(),
+        ];
+        measurements.insert(
+            "p.next".into(),
+            ItemMeasurement {
+                box_width: 10.0,
+                total_width: 10.0,
+                margin_left: 0.0,
+                margin_right: 0.0,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
+                content: Content::default(),
+                leaves: Vec::new(),
+            },
+        );
+        let placed = layout_placed(100.0, 0.0, &groups, &with_next, &measurements, 3.0);
+        assert_eq!(placed[1].x, 65.0); // item outer width 62 + additive spacing 3
+    }
+
+    #[test]
     fn layout_placed_applies_spacing_clipping_and_hit_testing() {
         let mut items = std::collections::BTreeMap::new();
         for id in ["a", "b"] {
@@ -2151,7 +2361,12 @@ mod tests {
             measurements.insert(
                 id.into(),
                 ItemMeasurement {
+                    box_width: 50.0,
                     total_width: 50.0,
+                    margin_left: 0.0,
+                    margin_right: 0.0,
+                    margin_top: 0.0,
+                    margin_bottom: 0.0,
                     content: Content::default(),
                     leaves: Vec::new(),
                 },
@@ -2163,7 +2378,7 @@ mod tests {
         assert_eq!(placed[0].x, 10.0);
         assert_eq!(placed[1].x, 66.0);
         assert_eq!(
-            hit_test_placed(&placed, 70.0).map(|item| item.id.as_str()),
+            hit_test_placed(&placed, 70.0, 15.0, 30.0).map(|item| item.id.as_str()),
             Some("p.b")
         );
         let clipped = layout_placed(80.0, 10.0, &groups, &items, &measurements, 6.0);

@@ -57,7 +57,7 @@ fn make_session(
     bar::Session {
         bar: config.bar,
         theme: config.theme,
-        style: config.style,
+        item_configs: config.items,
         groups,
         plugins,
         font_files,
@@ -663,24 +663,24 @@ fn inspect_config_with_paths(
             }
         }
     }
-    for (key, overrides) in &config.style {
+    for (key, item_config) in &config.items {
         if !package_failed
             && manifests_available
-            && !config.layered_defaults.style.contains(key)
+            && !config.layered_defaults.items.contains(key)
             && !all_items
                 .iter()
                 .any(|(plugin, item)| item.qualified_id(plugin) == *key)
         {
             configuration_errors.push(format!(
-                "style override `{key}` does not match a configured item"
+                "item configuration `{key}` does not match a configured item"
             ));
         }
-        if let Err(error) = barman_core::validate_style(&overrides.style) {
-            configuration_errors.push(format!("style `{key}`: {error}"));
+        if let Err(error) = barman_core::validate_style(&item_config.style) {
+            configuration_errors.push(format!("item `{key}` style: {error}"));
         }
-        for (state, style) in &overrides.states {
-            if let Err(error) = barman_core::validate_style(style) {
-                configuration_errors.push(format!("style `{key}` state `{state}`: {error}"));
+        for (state, state_config) in &item_config.states {
+            if let Err(error) = barman_core::validate_style(&state_config.style) {
+                configuration_errors.push(format!("item `{key}` state `{state}`: {error}"));
             }
         }
     }

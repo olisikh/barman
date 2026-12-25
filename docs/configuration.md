@@ -4,7 +4,7 @@ Barman is pre-alpha; this schema and the CLI may change incompatibly without ver
 
 Default path: `~/.config/barman/config.toml`. CLI accepts `--config PATH` or `-c PATH`. Relative package paths resolve relative to the config file; `~` and `~/...` expand using `$HOME`.
 
-If a sibling `default.toml` exists beside the config file, Barman reads it as a lower-priority defaults layer and applies `config.toml` on top. Both files are optional independently: a missing `config.toml` is an empty user layer, so Barman starts with `default.toml` alone or with built-in defaults and no packages/layout when neither file exists. `default.toml` is normally read-only (for example a Nix store symlink). Tables such as `[bar]`, `[theme]`, `[plugins.<id>]`, and `[style."<item>"]` merge recursively; arrays and scalar values in `config.toml` replace the default value (so an empty array explicitly clears a default array). Default-only plugin settings and style overrides for removed packages are ignored during validation, allowing the user layer to remove a default package without editing `default.toml`. `barman config show` prints the raw user file (no output when absent), while `config check`, `config view`, `config layout show`, and the running server use the merged effective configuration. CLI mutations to packages or layout create a missing `config.toml` and its parent directory with private ownership if needed, materialize the effective packages/layout into it before editing, preserve comments, and keep `default.toml` untouched.
+If a sibling `default.toml` exists beside the config file, Barman reads it as a lower-priority defaults layer and applies `config.toml` on top. Both files are optional independently: a missing `config.toml` is an empty user layer, so Barman starts with `default.toml` alone or with built-in defaults and no packages/layout when neither file exists. `default.toml` is normally read-only (for example a Nix store symlink). Tables such as `[bar]`, `[theme]`, `[plugins.<id>]`, and `[items."<item>"]` merge recursively; arrays and scalar values in `config.toml` replace the default value (so an empty array explicitly clears a default array). Default-only plugin settings and item configurations for removed packages are ignored during validation, allowing the user layer to remove a default package without editing `default.toml`. `barman config show` prints the raw user file (no output when absent), while `config check`, `config view`, `config layout show`, and the running server use the merged effective configuration. CLI mutations to packages or layout create a missing `config.toml` and its parent directory with private ownership if needed, materialize the effective packages/layout into it before editing, preserve comments, and keep `default.toml` untouched.
 
 ```toml
 packages = ["~/plugins/clock", "~/plugins/system"]
@@ -44,9 +44,11 @@ Run `barman config check` to validate packages, `barman config view [--toml|--js
 
 ## Themes and item styles
 
-Barman items declare default style data; users can override appearance globally with `[theme]` and per item with `[style."<plugin>.<item>"]`. The effective cascade is:
+Barman items declare default style data; users override appearance globally with `[theme]`, then configure individual items under `[items."<plugin>.<item>"]`. An item’s ordinary appearance lives under `.style`; conditional appearance lives under `.states.<state>.style`. Layout membership and order are separate and always live under `[layout]`. The effective cascade is:
 
-`host/bar defaults -> plugin item defaults -> user theme -> user per-item overrides -> runtime named states`
+`host/bar defaults -> plugin item style defaults -> user theme -> plugin current-state style defaults -> user item style -> user matching state styles`
+
+This means an ordinary user item style overrides a plugin’s state style: changing `[items."spotify.icon".style]` padding works without knowing which semantic state the plugin currently uses. A user state style is needed only to request a different appearance while that state is active. Multiple active states apply in `hover`, `pressed`, then plugin semantic state order; a later matching block overrides an earlier one.
 
 A plugin item can provide style defaults and named states:
 
@@ -60,7 +62,7 @@ A plugin item can provide style defaults and named states:
     icon = { color = "#ffcc00", font = { name = "sketchybar-app-font" }, size = 16 },
     foreground = "#ffffff",
     background = "#ffffff14",
-    padding = { x = 8, y = 4 },
+    padding = { left = 8, right = 8, top = 4, bottom = 4 },
     corner_radius = 6,
     border = { color = "#ffffff33", width = 1 },
   },
@@ -76,9 +78,9 @@ A plugin item can provide style defaults and named states:
 }
 ```
 
-`icon` accepts plain text (or a glyph) or `{ kind = "glyph" | "sf_symbol" | "image", value = "..." }`. `padding` is either a number or `{ x = 8, y = 4 }`. Unknown/invalid colors, font sizes, borders, menu shapes and state names are rejected with diagnostics.
+`icon` accepts plain text (or a glyph) or `{ kind = "glyph" | "sf_symbol" | "image", value = "..." }`. `states` defines named conditions. The host provides `hover` and `pressed`; plugins may define semantic states such as `pending`, `error`, or `warning`. A plugin’s normal appearance belongs in `style`; use `states` only for an appearance that differs while a condition is active. Plugins should not put an always-on default appearance inside a state merely to name it. Item `padding` and `margin` accept a nonnegative integer for all four edges, or a table with `left`, `right`, `top`, and `bottom`. Omitted edges retain their values from the preceding style layer. The former `{ x, y }` padding form is no longer supported: replace `x` with `left` and `right`, and `y` with `top` and `bottom`. Unknown style and inset fields, invalid colors, font sizes, borders, menu shapes and state names are rejected with diagnostics.
 
-Item content is a small recursive layout tree: `row` and `column` containers hold `text` and `icon` leaves. Container `gap` controls spacing and container `align` (`start`, `center`, `end`) controls cross-axis alignment. Leaves inherit the resolved item/theme/user style and may override `font`, `foreground`, or icon style. `style.width` sets the outer item width in points including horizontal padding, and `style.align` aligns the root content within that width. Content is measured and laid out recursively; when it fits it is vertically centered, and overflow is clipped deterministically at the item's right/bottom edges. Increase `[bar].height` if a widget needs more vertical space. A shared icon beside stacked text is a `row` containing an `icon` leaf and a `column` of `text` leaves. `content` updates replace the full tree.
+Item content is a small recursive layout tree: `row` and `column` containers hold `text` and `icon` leaves. Container `gap` controls spacing and container `align` (`start`, `center`, `end`) controls cross-axis alignment. Leaves inherit the resolved item/theme/user style and may override `font`, `foreground`, or icon style. `style.width` sets the border-box width in points, including border and horizontal padding but excluding margin; `style.align` aligns the root content within the box. Content is measured and laid out recursively; when it fits it is vertically centered, and overflow is clipped deterministically at the item's right/bottom edges. Increase `[bar].height` if a widget needs more vertical space. A shared icon beside stacked text is a `row` containing an `icon` leaf and a `column` of `text` leaves. `content` updates replace the full tree.
 
 Users can style everything without editing plugin code:
 
@@ -96,15 +98,30 @@ size = 13
 name = "sketchybar-app-font"
 size = 16
 
-[style."battery.status"]
+[items."battery.status".style]
 foreground = "#ffcc00"
-padding = { x = 8, y = 4 }
+padding = { left = 8, right = 8, top = 4, bottom = 4 }
 
-[style."battery.status".states.hover]
+[items."battery.status".states.hover.style]
 background = "#ffffff33"
 ```
 
-Theme `item_spacing` is the gap between adjacent items; item `padding` is inner spacing. Hover and pressed states are applied by the host without calling Lua; plugins may set a semantic `state = "warning"` (or update `state`) and users can override that state's style. Icon and text are rendered as separate runs with independent fonts/colors; system/user fonts and fonts bundled in package directories are resolved, with a warning and deterministic system fallback when a font is missing. Layout and hit-testing use measured AppKit text/icon widths.
+Item padding is inside the border; margin is transparent space outside the item and is excluded from its click target. Adjacent margins and theme `item_spacing` add together. Borders use a single color and thickness (`border = { color = "#89b4fa", width = 1 }`); corners are square by default and `corner_radius` rounds them. Border styles such as dashed lines are not supported. Hover and pressed states are applied by the host without calling Lua; plugins may set a semantic `state = "warning"` (or update `state`) and users can override that state's style. Because the user’s base item style applies after plugin state defaults, ordinary item overrides do not need to know a plugin’s state names. Use a user state block when you want a different value only in that state:
+
+```toml
+[items."spotify.icon".style]
+padding = { left = 20, right = 0, top = 2, bottom = 2 }
+margin = { right = 4 }
+border = { color = "#89b4fa", width = 1 }
+corner_radius = 4
+
+[items."spotify.icon".states.pending.style]
+foreground = "#9399b2"
+```
+
+Here `pending` is a Spotify-defined semantic condition. `hover` and `pressed` are host conditions, so they work on any item without the plugin declaring them. The `.style` suffix is required at every level: base appearance is `items.<id>.style`, and conditional appearance is `items.<id>.states.<state>.style`.
+
+Icon and text are rendered as separate runs with independent fonts/colors; system/user fonts and fonts bundled in package directories are resolved, with a warning and deterministic system fallback when a font is missing. Layout and hit-testing use measured AppKit text/icon widths.
 
 ## Plugin resources and cache
 

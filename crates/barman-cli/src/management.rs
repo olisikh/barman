@@ -1,6 +1,7 @@
 //! Validated package-management candidates. Publication is owned by the host
 //! when running, or by the caller while it holds the host slot when stopped.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,8 @@ pub struct Widget {
 pub struct Request {
     pub config_path: String,
     pub operation: Operation,
+    #[serde(default)]
+    pub verbose: bool,
 }
 
 pub struct Candidate {
@@ -51,13 +54,26 @@ pub struct Candidate {
     pub publication: packages::Prepared,
 }
 
+#[cfg(test)]
 pub fn prepare(path: &Path, operation: &Operation) -> Result<Candidate, String> {
-    if matches!(operation, Operation::UpdateAll) {
-        return packages::with_update_deadline(std::time::Duration::from_secs(38), || {
+    prepare_with_progress(path, operation, None, false)
+}
+
+pub fn prepare_with_progress(
+    path: &Path,
+    operation: &Operation,
+    progress: Option<packages::ProgressHandler>,
+    verbose: bool,
+) -> Result<Candidate, String> {
+    packages::with_progress(progress, verbose, || {
+        if matches!(operation, Operation::UpdateAll) {
+            packages::with_update_deadline(std::time::Duration::from_secs(38), || {
+                prepare_candidate(path, operation)
+            })
+        } else {
             prepare_candidate(path, operation)
-        });
-    }
-    prepare_candidate(path, operation)
+        }
+    })
 }
 
 fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, String> {
@@ -67,6 +83,10 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     let old_config = crate::layers::merge(original, defaults.as_deref(), path)?;
     let text =
         std::str::from_utf8(original).map_err(|e| format!("invalid config encoding: {e}"))?;
+    let updating = matches!(operation, Operation::Update { .. } | Operation::UpdateAll);
+    if updating {
+        packages::progress_message("Preparing plugin update...");
+    }
     let mut changes = Changeset::parse(text)?;
     match operation {
         Operation::Install { source, .. } => {
@@ -113,7 +133,11 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         Operation::Select { .. } | Operation::LayoutMove { .. } => None,
         Operation::Update { id } => {
             let (index, _) = find_manifest(&publication, id)?;
+            let previous = publication.locked_revision(index);
+            packages::progress_message(format!("Updating plugin `{id}`..."));
             publication.update_at(index)?;
+            let current = publication.locked_revision(index);
+            report_update_progress(id, previous.as_deref(), current.as_deref());
             let manifest =
                 barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
                     .map_err(|e| format!("cannot load updated plugin manifest: {e}"))?;
@@ -127,9 +151,22 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         }
         Operation::UpdateAll => {
             let manifests = load_manifests(&publication)?;
-            for index in publication.git_indices()? {
+            let git_indices = publication.git_indices()?;
+            if git_indices.is_empty() {
+                packages::progress_message("No Git plugins to update; reloading configuration...");
+            }
+            let total = git_indices.len();
+            for (position, index) in git_indices.into_iter().enumerate() {
                 let expected_id = &manifests[index].id;
+                let previous = publication.locked_revision(index);
+                packages::progress_message(format!(
+                    "[{}/{}] Updating plugin `{expected_id}`...",
+                    position + 1,
+                    total
+                ));
                 publication.update_at(index)?;
+                let current = publication.locked_revision(index);
+                report_update_progress(expected_id, previous.as_deref(), current.as_deref());
                 let manifest =
                     barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
                         .map_err(|e| {
@@ -158,6 +195,9 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     let mut candidate_text = changes.render();
     let mut config = crate::layers::merge(candidate_text.as_bytes(), defaults.as_deref(), path)?;
     barman_core::validate_bar_config(&config.bar).map_err(|e| e.to_string())?;
+    if updating {
+        packages::progress_message("Validating updated configuration...");
+    }
     let mut inspection = crate::inspect_config_with_paths(&config, path, Some(&publication.paths));
     let errors = crate::report_errors(&inspection.report);
     if !errors.is_empty() {
@@ -207,6 +247,9 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         || !matches!(operation, Operation::Update { .. } | Operation::UpdateAll)
     {
         publication.set_config(candidate_text.into_bytes());
+    }
+    if updating {
+        packages::progress_message("Publishing updated plugin state...");
     }
     Ok(Candidate {
         config,
@@ -474,15 +517,57 @@ pub(crate) fn parse_widget_value(value: &str) -> Result<Widget, String> {
     })
 }
 
+fn report_update_progress(id: &str, previous: Option<&str>, current: Option<&str>) {
+    fn short(revision: &str) -> &str {
+        &revision[..revision.len().min(7)]
+    }
+    match (previous, current) {
+        (Some(before), Some(after)) if before == after => {
+            packages::progress_message(format!("  `{id}` is up to date ({})", short(after)));
+        }
+        (Some(before), Some(after)) => {
+            packages::progress_message(format!(
+                "  `{id}` updated {} -> {}",
+                short(before),
+                short(after)
+            ));
+        }
+        (None, Some(after)) => {
+            packages::progress_message(format!("  `{id}` pinned at {}", short(after)));
+        }
+        _ => {}
+    }
+}
+
+fn print_progress(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
+}
+
 pub(crate) fn apply_operation(
     config: Option<PathBuf>,
     operation: Operation,
     message: &str,
 ) -> Result<String, String> {
+    apply_operation_with_progress(config, operation, message, false)
+}
+
+fn apply_operation_with_progress(
+    config: Option<PathBuf>,
+    operation: Operation,
+    message: &str,
+    verbose: bool,
+) -> Result<String, String> {
+    let updating = matches!(operation, Operation::Update { .. } | Operation::UpdateAll);
     let path = canonical_config(&config.map(Ok).unwrap_or_else(crate::default_config)?)?;
     match crate::daemon::HostSlot::try_acquire()? {
         Some(_slot) => {
-            let candidate = prepare(&path, &operation)?;
+            let progress = updating.then(|| {
+                Arc::new(|line: String| print_progress(&line)) as packages::ProgressHandler
+            });
+            let candidate = prepare_with_progress(&path, &operation, progress, verbose)?;
             candidate.publication.commit()?;
             Ok(format!("{message}; Barman is not running"))
         }
@@ -490,8 +575,15 @@ pub(crate) fn apply_operation(
             let request = Request {
                 config_path: path.to_str().ok_or("config path is not UTF-8")?.into(),
                 operation,
+                verbose,
             };
-            crate::daemon::request_management(request)?;
+            if updating {
+                crate::daemon::request_management_with_progress(request, |line| {
+                    print_progress(&line)
+                })?;
+            } else {
+                crate::daemon::request_management(request)?;
+            }
             Ok(format!("{message} and active host reloaded"))
         }
     }
@@ -527,10 +619,10 @@ fn format_plugin_updates(updates: &[packages::PluginUpdate]) -> String {
 }
 
 pub fn run(args: &[String]) -> Result<String, String> {
-    let action = args
-        .first()
-        .ok_or("usage: barman plugin <install SOURCE|remove ID|update [ID]|check> [options]")?;
-    let argument = args
+    let action = args.first().ok_or(
+        "usage: barman plugin <install SOURCE|remove ID|update [ID] [--verbose]|check> [options]",
+    )?;
+    let mut argument = args
         .get(1)
         .filter(|value| !((action == "update" || action == "check") && value.starts_with('-')))
         .cloned();
@@ -539,6 +631,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
     }
     let mut config = None;
     let mut widgets = Vec::new();
+    let mut verbose = false;
     let mut index = if argument.is_some() { 2 } else { 1 };
     while index < args.len() {
         match args[index].as_str() {
@@ -553,9 +646,16 @@ pub fn run(args: &[String]) -> Result<String, String> {
                 let value = args.get(index).ok_or("--widget requires ITEM=SECTION")?;
                 widgets.push(parse_widget_value(value)?);
             }
+            "--verbose" => verbose = true,
+            value if action == "update" && argument.is_none() && !value.starts_with('-') => {
+                argument = Some(value.to_string());
+            }
             value => return Err(format!("unknown argument `{value}`")),
         }
         index += 1;
+    }
+    if verbose && action != "update" {
+        return Err("--verbose is only supported for `plugin update`".into());
     }
     if action == "check" {
         if argument.is_some() || !widgets.is_empty() {
@@ -593,7 +693,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
         }
         _ => return Err("invalid plugin action or options".into()),
     };
-    apply_operation(config, operation, &message)
+    apply_operation_with_progress(config, operation, &message, verbose)
 }
 
 #[cfg(test)]
@@ -1102,13 +1202,33 @@ mod tests {
             )
             .unwrap();
             push("v2");
-            let candidate = prepare(
+            let progress_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let sink = std::sync::Arc::clone(&progress_lines);
+            let candidate = prepare_with_progress(
                 &fixture.config(),
                 &Operation::Update {
                     id: "gitclock".into(),
                 },
+                Some(std::sync::Arc::new(move |line: String| {
+                    sink.lock().unwrap().push(line);
+                })),
+                true,
             )
             .unwrap();
+            let progress = progress_lines.lock().unwrap().join("");
+            assert!(progress.contains("Preparing plugin update"), "{progress}");
+            assert!(
+                progress.contains("Updating plugin `gitclock`"),
+                "{progress}"
+            );
+            assert!(progress.contains("updated"), "{progress}");
+            assert!(progress.contains("$ git"), "{progress}");
+            assert!(
+                progress.contains("git version")
+                    || progress.contains("ls-remote")
+                    || progress.contains("rev-parse"),
+                "{progress}"
+            );
             assert_eq!(
                 item_text(&candidate.inspection.report.packages[0].items[0]),
                 "v2"

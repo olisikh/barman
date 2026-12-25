@@ -21,7 +21,11 @@ pub struct Session {
 }
 
 type CandidateLoader = Arc<
-    dyn Fn(&std::path::Path, Option<crate::management::Request>) -> Result<Session, String>
+    dyn Fn(
+            &std::path::Path,
+            Option<crate::management::Request>,
+            Option<mpsc::Sender<String>>,
+        ) -> Result<Session, String>
         + Send
         + Sync,
 >;
@@ -55,6 +59,7 @@ fn request_stop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_candidate_load(
     reply: mpsc::Sender<Result<(), String>>,
     publication_in_progress: bool,
@@ -63,6 +68,7 @@ fn start_candidate_load(
     config_path: &std::path::Path,
     loader: &CandidateLoader,
     operation: Option<crate::management::Request>,
+    progress: Option<mpsc::Sender<String>>,
 ) {
     if publication_in_progress {
         let _ = reply.send(Err("a package publication is in progress".into()));
@@ -76,7 +82,7 @@ fn start_candidate_load(
             .name("barman-reload".into())
             .spawn(move || {
                 let _permit = permit;
-                let _ = tx.send(load(&path, operation));
+                let _ = tx.send(load(&path, operation, progress));
             }) {
             Ok(_) => *reload_result = Some((rx, Some(reply), std::time::Instant::now())),
             Err(error) => {
@@ -377,9 +383,10 @@ pub fn run_host(
                         &config_path,
                         &loader,
                         None,
+                        None,
                     );
                 }
-                Ok(Command::Manage(operation, reply)) => {
+                Ok(Command::Manage(operation, reply, progress)) => {
                     start_candidate_load(
                         reply,
                         publication_result.is_some(),
@@ -388,6 +395,7 @@ pub fn run_host(
                         &config_path,
                         &loader,
                         Some(operation),
+                        Some(progress),
                     );
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {

@@ -158,6 +158,7 @@ barman plugin install github:OWNER/REPOSITORY
 barman plugin install ~/plugins/clock --widget time=right
 barman plugin update                  # all declared Git plugins
 barman plugin update clock            # one Git plugin
+barman plugin update --verbose        # include raw git command output
 barman plugin check                   # compare locked revisions with remote HEAD
 barman plugin remove clock
 ```
@@ -169,6 +170,8 @@ All commands accept `--config PATH` or `-c PATH`. The user config may be absent;
 `remove` takes the manifest ID, removes its package entry, settings, style overrides and layout references, and leaves source directories and cached checkouts intact. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported. When `default.toml` is present, package/layout mutations first copy the effective packages/layout into `config.toml` so later defaults changes do not silently undo explicit user changes; settings and style overrides belonging only to the defaults layer are ignored once their package is removed.
 
 `plugin check` is read-only: it queries the remote HEAD for each declared Git plugin, compares it with the pinned lockfile revision, and lists available updates with a hint to run `barman plugin update` or `barman plugin update <plugin-id>`. It does not modify the config, package cache, or lockfile, and it does not run automatically in the background. Local packages are ignored; network or Git errors are reported normally.
+
+`plugin update` prints progress while it runs, both when the host is stopped and when the active host performs the reload. Progress reports each Git plugin, revision changes or up-to-date results, validation, and publication. Pass `--verbose` to include each git command and its captured stdout/stderr output; `--verbose` is only supported for `plugin update`.
 
 When no user `config.toml` exists, mutating plugin commands including `plugin update` create an empty private `config.toml` while leaving `default.toml` as the baseline, so the managed user file exists for later CLI edits.
 

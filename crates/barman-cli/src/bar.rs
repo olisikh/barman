@@ -18,6 +18,8 @@ pub struct Session {
     pub plugins: Vec<barman_plugin::PluginHandle>,
     pub font_files: Vec<PathBuf>,
     pub publication: Option<crate::packages::Prepared>,
+    pub diagnostics: Vec<String>,
+    pub failed_plugins: Vec<(String, String)>,
 }
 
 type CandidateLoader = Arc<
@@ -276,6 +278,8 @@ pub fn run_host(
         mut groups,
         mut plugins,
         mut font_files,
+        mut diagnostics,
+        mut failed_plugins,
         publication: _, // The caller has already published the initial session.
     } = session;
     let mut registered_fonts = std::collections::HashSet::new();
@@ -293,7 +297,15 @@ pub fn run_host(
     let mut stop_after_publication = false;
     let reload_worker_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut failed = std::collections::HashSet::<String>::new();
-    update_snapshot(&snapshot, &config_path, &plugins, "running", &failed);
+    update_snapshot(
+        &snapshot,
+        &config_path,
+        &plugins,
+        "running",
+        &failed,
+        &failed_plugins,
+        &diagnostics,
+    );
     let mtm = MainThreadMarker::new().expect("AppKit host must run on the main thread");
     unsafe {
         let _pool = NSAutoreleasePool::new();
@@ -447,6 +459,8 @@ pub fn run_host(
                                             &mut group_ids,
                                             &mut height,
                                             &mut failed,
+                                            &mut diagnostics,
+                                            &mut failed_plugins,
                                             &window,
                                             screen_frame,
                                             &mut views,
@@ -499,6 +513,8 @@ pub fn run_host(
                                     &mut group_ids,
                                     &mut height,
                                     &mut failed,
+                                    &mut diagnostics,
+                                    &mut failed_plugins,
                                     &window,
                                     screen_frame,
                                     &mut views,
@@ -704,7 +720,15 @@ pub fn run_host(
                 }
             }
             if changed {
-                update_snapshot(&snapshot, &config_path, &plugins, "running", &failed);
+                update_snapshot(
+                    &snapshot,
+                    &config_path,
+                    &plugins,
+                    "running",
+                    &failed,
+                    &failed_plugins,
+                    &diagnostics,
+                );
                 // Explicit layout stays authoritative: updates affect appearance,
                 // not membership or order.
                 for group in &mut group_ids {
@@ -747,6 +771,8 @@ unsafe fn apply_session(
     group_ids: &mut [Vec<String>; 3],
     height: &mut f64,
     failed: &mut std::collections::HashSet<String>,
+    diagnostics: &mut Vec<String>,
+    failed_plugins: &mut Vec<(String, String)>,
     window: &NSWindow,
     screen_frame: NSRect,
     views: &mut std::collections::BTreeMap<String, ItemView>,
@@ -767,6 +793,8 @@ unsafe fn apply_session(
         *height = f64::from(bar.height);
         *groups = candidate.groups;
         *plugins = candidate.plugins;
+        *diagnostics = candidate.diagnostics;
+        *failed_plugins = candidate.failed_plugins;
         let frame = NSRect::new(
             NSPoint::new(
                 screen_frame.origin.x,
@@ -806,7 +834,15 @@ unsafe fn apply_session(
             },
             None => eprintln!("barman: render error: AppKit window has no content view"),
         }
-        update_snapshot(snapshot, config_path, plugins, "running", failed);
+        update_snapshot(
+            snapshot,
+            config_path,
+            plugins,
+            "running",
+            failed,
+            failed_plugins,
+            diagnostics,
+        );
     }
 }
 
@@ -816,21 +852,26 @@ fn update_snapshot(
     plugins: &[barman_plugin::PluginHandle],
     state: &str,
     failed: &std::collections::HashSet<String>,
+    failed_plugins: &[(String, String)],
+    diagnostics: &[String],
 ) {
     if let Ok(mut value) = snapshot.write() {
-        value.state = state.into();
+        value.state = if diagnostics.is_empty() && failed.is_empty() {
+            state.into()
+        } else {
+            "degraded".into()
+        };
         value.config = config_path.display().to_string();
-        value.plugins = plugins
-            .iter()
-            .map(|p| {
-                let status = if failed.contains(&p.manifest.id) {
-                    "failed"
-                } else {
-                    "running"
-                };
-                (p.manifest.id.clone(), status.to_string())
-            })
-            .collect();
+        value.diagnostics = diagnostics.to_vec();
+        value.plugins = failed_plugins.to_vec();
+        value.plugins.extend(plugins.iter().map(|p| {
+            let status = if failed.contains(&p.manifest.id) {
+                "failed"
+            } else {
+                "running"
+            };
+            (p.manifest.id.clone(), status.to_string())
+        }));
     }
 }
 
@@ -1850,6 +1891,25 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reports_failed_startup_plugins_and_diagnostics() {
+        let snapshot = Arc::new(RwLock::new(Snapshot::default()));
+        update_snapshot(
+            &snapshot,
+            std::path::Path::new("/tmp/config.toml"),
+            &[],
+            "running",
+            &std::collections::HashSet::new(),
+            &[("/plugins/broken".into(), "failed".into())],
+            &["broken plugin manifest".into()],
+        );
+        let value = snapshot.read().unwrap();
+        assert_eq!(value.state, "degraded");
+        assert_eq!(value.plugins, [("/plugins/broken".into(), "failed".into())]);
+        assert_eq!(value.diagnostics, ["broken plugin manifest"]);
+        assert_eq!(value.config, "/tmp/config.toml");
+    }
+
+    #[test]
     fn animation_dispatch_is_opt_in_and_does_not_replace_tick_delivery() {
         let root =
             std::env::temp_dir().join(format!("barman-animation-test-{}", std::process::id()));
@@ -2039,6 +2099,8 @@ mod tests {
                 plugins: Vec::new(),
                 font_files: Vec::new(),
                 publication: Some(publication),
+                diagnostics: Vec::new(),
+                failed_plugins: Vec::new(),
             }
         }
 

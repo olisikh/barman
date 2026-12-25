@@ -53,6 +53,8 @@ fn make_session(
     groups: [Vec<(String, Item)>; 3],
     plugins: Vec<PluginHandle>,
     font_files: Vec<PathBuf>,
+    diagnostics: Vec<String>,
+    failed_plugins: Vec<(String, String)>,
 ) -> bar::Session {
     bar::Session {
         bar: config.bar,
@@ -62,7 +64,26 @@ fn make_session(
         plugins,
         font_files,
         publication: None,
+        diagnostics,
+        failed_plugins,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn session_failures(report: &Report) -> (Vec<String>, Vec<(String, String)>) {
+    let failed_plugins = report
+        .packages
+        .iter()
+        .filter_map(|package| {
+            package.error.as_ref().map(|_| {
+                (
+                    package.id.clone().unwrap_or_else(|| package.path.clone()),
+                    "failed".to_string(),
+                )
+            })
+        })
+        .collect();
+    (report_errors(report), failed_plugins)
 }
 
 fn load_resolved_config(
@@ -95,6 +116,39 @@ fn load_resolved_config(
 }
 
 #[cfg(target_os = "macos")]
+fn load_startup_session(path: &Path) -> Result<bar::Session, String> {
+    let (config, mut prepared) = load_resolved_config(path, packages::Mode::Install)?;
+    let Inspection {
+        report,
+        runtimes,
+        font_files,
+    } = inspect_config_with_paths(
+        &config,
+        path,
+        prepared
+            .as_ref()
+            .map(|candidate| candidate.paths.as_slice()),
+    );
+    let errors = report_errors(&report);
+    if let Some(candidate) = prepared.take() {
+        candidate.commit()?;
+    }
+    for error in &errors {
+        eprintln!("barman: {error}");
+    }
+    let groups = render_groups(&config, &report);
+    let failed_plugins = session_failures(&report).1;
+    Ok(make_session(
+        config,
+        groups,
+        runtimes,
+        font_files,
+        errors,
+        failed_plugins,
+    ))
+}
+
+#[cfg(target_os = "macos")]
 fn load_candidate(path: &Path) -> Result<bar::Session, String> {
     let (config, prepared) = load_resolved_config(path, packages::Mode::Install)?;
     let Inspection {
@@ -116,7 +170,7 @@ fn load_candidate(path: &Path) -> Result<bar::Session, String> {
         return Err(errors.join("; "));
     }
     let groups = render_groups(&config, &report);
-    let mut session = make_session(config, groups, runtimes, font_files);
+    let mut session = make_session(config, groups, runtimes, font_files, Vec::new(), Vec::new());
     session.publication = prepared;
     Ok(session)
 }
@@ -141,11 +195,14 @@ fn load_host_candidate(
     let candidate =
         management::prepare_with_progress(path, &request.operation, progress, request.verbose)?;
     let groups = render_groups(&candidate.config, &candidate.inspection.report);
+    let (diagnostics, failed_plugins) = session_failures(&candidate.inspection.report);
     let mut session = make_session(
         candidate.config,
         groups,
         candidate.inspection.runtimes,
         candidate.inspection.font_files,
+        diagnostics,
+        failed_plugins,
     );
     session.publication = Some(candidate.publication);
     Ok(session)
@@ -416,30 +473,7 @@ pub(crate) fn run_host(args: &[String]) -> Result<(), String> {
     {
         // Claim the per-user host slot before evaluating any Lua package code.
         let runtime = daemon::HostRuntime::acquire()?;
-        let (config, mut prepared) = load_resolved_config(&path, packages::Mode::Install)?;
-        let Inspection {
-            report,
-            runtimes,
-            font_files,
-        } = inspect_config_with_paths(
-            &config,
-            &path,
-            prepared
-                .as_ref()
-                .map(|candidate| candidate.paths.as_slice()),
-        );
-        let errors = report_errors(&report);
-        if prepared.is_some() && !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
-        if let Some(candidate) = prepared.take() {
-            candidate.commit()?;
-        }
-        for error in &errors {
-            eprintln!("barman: {error}");
-        }
-        let groups = render_groups(&config, &report);
-        let session = make_session(config, groups, runtimes, font_files);
+        let session = load_startup_session(&path)?;
         bar::run_host(session, runtime, path, Arc::new(load_host_candidate))
     }
     #[cfg(not(target_os = "macos"))]
@@ -1022,6 +1056,97 @@ mod tests {
                 Some(git_package_dir.to_string_lossy().as_ref())
             );
             drop(offline);
+        });
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w", root.to_str().unwrap()])
+            .status();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn startup_session_keeps_healthy_items_when_git_plugin_schema_is_broken() {
+        use std::{fs, process::Command, time::SystemTime};
+        let root = env::temp_dir().join(format!(
+            "barman-startup-partial-{}-{:?}",
+            process::id(),
+            SystemTime::now()
+        ));
+        fs::create_dir(&root).unwrap();
+        let repo = root.join("repo.git");
+        let work = root.join("work");
+        fs::create_dir(&work).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&root, &["init", "--bare", repo.to_str().unwrap()]);
+        run(&work, &["init"]);
+        run(&work, &["config", "user.name", "Barman Test"]);
+        run(&work, &["config", "user.email", "test@example.invalid"]);
+        fs::write(
+            work.join("plugin.toml"),
+            "id='broken'\nversion='1'\napi_version=1\nunknown_field='bad'\n",
+        )
+        .unwrap();
+        fs::write(work.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+        run(&work, &["add", "."]);
+        run(&work, &["commit", "-m", "broken schema"]);
+        run(&work, &["branch", "-M", "main"]);
+        run(&work, &["push", repo.to_str().unwrap(), "main"]);
+        run(
+            &root,
+            &[
+                "--git-dir",
+                repo.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ],
+        );
+        let healthy = root.join("healthy");
+        fs::create_dir(&healthy).unwrap();
+        fs::write(
+            healthy.join("plugin.toml"),
+            "id='healthy'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(
+            healthy.join("init.lua"),
+            "return {items={{id='item',content={type='text',text='ok'}}}}",
+        )
+        .unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            "packages=['healthy','git:github.com/test/package']\n[layout]\nright=['healthy.item','broken.item']\n",
+        )
+        .unwrap();
+        packages::with_test_rewrite("https://github.com/test/package.git", &repo, || {
+            let session = load_startup_session(&config_path).unwrap();
+            assert_eq!(session.plugins.len(), 1);
+            assert_eq!(session.plugins[0].manifest.id, "healthy");
+            assert_eq!(session.groups[2].len(), 1);
+            assert_eq!(session.groups[2][0].0, "healthy.item");
+            assert!(
+                session
+                    .diagnostics
+                    .iter()
+                    .any(|error| error.contains("cannot load manifest")),
+                "{:?}",
+                session.diagnostics
+            );
+            assert_eq!(session.failed_plugins.len(), 1);
+            assert_eq!(session.failed_plugins[0].1, "failed");
+            assert!(root.join(".config.toml.barman.lock").exists());
         });
         let _ = Command::new("chmod")
             .args(["-R", "u+w", root.to_str().unwrap()])

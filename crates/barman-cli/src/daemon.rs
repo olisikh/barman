@@ -39,6 +39,8 @@ pub struct Snapshot {
     pub state: String,
     pub config: String,
     pub plugins: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
 }
 pub enum Command {
     Reload(mpsc::Sender<Result<(), String>>),

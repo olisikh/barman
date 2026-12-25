@@ -18,6 +18,10 @@ pub struct ServerStatus {
     pub launch_agent_loaded: bool,
     pub launch_agent_running: bool,
     pub host_running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
     pub detail: String,
 }
 
@@ -187,8 +191,25 @@ fn is_not_loaded(output: &LaunchctlResult) -> bool {
 fn server_status(plist: &Path, runner: &Runner<'_>) -> Result<ServerStatus, String> {
     let (_, target) = domain_and_target();
     let launch_agent = launch_agent_status(plist, &target, runner)?;
-    let host_running = host_status()?.is_some();
-    let detail = match (
+    let host = host_status()?;
+    let host_running = host.is_some();
+    let host_state = host
+        .as_ref()
+        .and_then(|value| value.get("state"))
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let diagnostics: Vec<String> = host
+        .as_ref()
+        .and_then(|value| value.get("diagnostics"))
+        .and_then(|value| value.as_array())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut detail = match (
         launch_agent.installed,
         launch_agent.loaded,
         launch_agent.running,
@@ -204,13 +225,19 @@ fn server_status(plist: &Path, runner: &Runner<'_>) -> Result<ServerStatus, Stri
         (false, _, _, false) => "Barman is stopped; no LaunchAgent installed",
         (true, true, _, true) => "LaunchAgent loaded; Barman host responding",
         (true, true, _, false) => "LaunchAgent loaded but Barman host is not responding",
-    };
+    }
+    .to_string();
+    if host_running && !diagnostics.is_empty() {
+        detail.push_str("; host is running with errors");
+    }
     Ok(ServerStatus {
         launch_agent_installed: launch_agent.installed,
         launch_agent_loaded: launch_agent.loaded,
         launch_agent_running: launch_agent.running,
         host_running,
-        detail: detail.into(),
+        host_state,
+        diagnostics,
+        detail,
     })
 }
 

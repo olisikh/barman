@@ -173,6 +173,16 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     if !publication.matches_config(original_snapshot.as_deref(), defaults.as_deref()) {
         return Err("config changed while the candidate was being prepared".into());
     }
+    let baseline_errors: std::collections::HashSet<String> = if updating {
+        let old_inspection =
+            crate::inspect_config_with_paths(&old_config, path, Some(&publication.paths));
+        report_error_fragments(&old_inspection.report)
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mut updated_indices = Vec::new();
     let seed = match operation {
         Operation::Install { .. } => {
             let (target_spec, target_plugin) =
@@ -199,10 +209,11 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         }
         Operation::Select { .. } | Operation::LayoutMove { .. } => None,
         Operation::Update { id } => {
-            let (index, _) = find_manifest(&publication, id)?;
+            let index = find_update_index(&proposed, &publication, id)?;
             let previous = publication.locked_revision(index);
             packages::progress_message(format!("Updating plugin `{id}`..."));
             publication.update_at(index)?;
+            updated_indices.push(index);
             let current = publication.locked_revision(index);
             report_update_progress(id, previous.as_deref(), current.as_deref());
             let manifest =
@@ -217,33 +228,46 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
             None
         }
         Operation::UpdateAll => {
-            let manifests = load_manifests(&publication)?;
             let git_indices = publication.git_indices()?;
             if git_indices.is_empty() {
                 packages::progress_message("No Git plugins to update; reloading configuration...");
             }
+            let effective = proposed.effective_packages();
             let total = git_indices.len();
             for (position, index) in git_indices.into_iter().enumerate() {
-                let expected_id = &manifests[index].id;
+                let expected_id = effective
+                    .get(index)
+                    .and_then(|package| package.plugin_id.clone())
+                    .or_else(|| {
+                        barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
+                            .ok()
+                            .map(|manifest| manifest.id)
+                    });
+                let label = expected_id
+                    .clone()
+                    .unwrap_or_else(|| format!("package {}", index + 1));
                 let previous = publication.locked_revision(index);
                 packages::progress_message(format!(
-                    "[{}/{}] Updating plugin `{expected_id}`...",
+                    "[{}/{}] Updating plugin `{label}`...",
                     position + 1,
                     total
                 ));
                 publication.update_at(index)?;
+                updated_indices.push(index);
                 let current = publication.locked_revision(index);
-                report_update_progress(expected_id, previous.as_deref(), current.as_deref());
+                report_update_progress(&label, previous.as_deref(), current.as_deref());
                 let manifest =
                     barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
                         .map_err(|e| {
-                            format!("cannot load updated plugin manifest for `{expected_id}`: {e}")
+                            format!("cannot load updated plugin manifest for `{label}`: {e}")
                         })?;
-                if manifest.id != *expected_id {
-                    return Err(format!(
-                        "updated plugin ID changed from `{expected_id}` to `{}`",
-                        manifest.id
-                    ));
+                if let Some(expected) = expected_id {
+                    if manifest.id != expected {
+                        return Err(format!(
+                            "updated plugin ID changed from `{expected}` to `{}`",
+                            manifest.id
+                        ));
+                    }
                 }
             }
             None
@@ -287,7 +311,9 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     }
     let mut inspection = crate::inspect_config_with_paths(&config, path, Some(&publication.paths));
     let errors = crate::report_errors(&inspection.report);
-    if !errors.is_empty() {
+    if updating {
+        validate_updated_candidate(&inspection, &updated_indices, &baseline_errors)?;
+    } else if !errors.is_empty() {
         return Err(errors.join("; "));
     }
     if let Some(seed) = &seed {
@@ -380,6 +406,71 @@ fn find_manifest(
         .position(|manifest| manifest.id == id)
         .ok_or_else(|| format!("plugin `{id}` is not declared"))?;
     Ok((index, manifests))
+}
+
+fn find_update_index(
+    config: &Config,
+    publication: &packages::Prepared,
+    id: &str,
+) -> Result<usize, String> {
+    let effective = config.effective_packages();
+    for (index, path) in publication.paths.iter().enumerate() {
+        if effective
+            .get(index)
+            .and_then(|package| package.plugin_id.as_deref())
+            == Some(id)
+        {
+            return Ok(index);
+        }
+        if let Ok(manifest) = barman_core::load_manifest(&path.join("plugin.toml")) {
+            if manifest.id == id {
+                return Ok(index);
+            }
+        }
+    }
+    Err(format!(
+        "plugin `{id}` is not declared or its manifest cannot be read; run `barman plugin update` to refresh all Git packages"
+    ))
+}
+
+fn report_error_fragments(report: &crate::Report) -> Vec<String> {
+    report
+        .packages
+        .iter()
+        .filter_map(|package| package.error.clone())
+        .chain(report.configuration_errors.iter().cloned())
+        .chain(
+            report
+                .layout_error
+                .iter()
+                .flat_map(|error| error.split("; ").map(str::to_owned)),
+        )
+        .collect()
+}
+
+fn validate_updated_candidate(
+    inspection: &Inspection,
+    updated_indices: &[usize],
+    baseline_errors: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    for index in updated_indices {
+        let package =
+            inspection.report.packages.get(*index).ok_or_else(|| {
+                format!("updated package index {index} is missing from inspection")
+            })?;
+        if let Some(error) = &package.error {
+            let label = package.id.as_deref().unwrap_or(&package.path);
+            return Err(format!("updated plugin `{label}` failed: {error}"));
+        }
+    }
+    let new_errors: Vec<String> = report_error_fragments(&inspection.report)
+        .into_iter()
+        .filter(|error| !baseline_errors.contains(error))
+        .collect();
+    if !new_errors.is_empty() {
+        return Err(new_errors.join("; "));
+    }
+    Ok(())
 }
 
 fn compute_placements(
@@ -1386,6 +1477,134 @@ mod tests {
                     .unwrap()
                     .contains("v2")
             );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_all_recovers_broken_git_manifest_with_unrelated_broken_local() {
+        use std::process::Command;
+        let fixture = Fixture::new();
+        let remotes = fixture.0.join("remotes");
+        fs::create_dir(&remotes).unwrap();
+        let remote = remotes.join("package.git");
+        let work = fixture.0.join("work-package");
+        fs::create_dir(&work).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let result = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        run(&fixture.0, &["init", "--bare", remote.to_str().unwrap()]);
+        run(&work, &["init"]);
+        run(&work, &["config", "user.email", "test@example.com"]);
+        run(&work, &["config", "user.name", "Test"]);
+        run(&work, &["branch", "-M", "main"]);
+        run(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        fs::write(
+            work.join("plugin.toml"),
+            "id='gitbroken'\nversion='1'\napi_version=1\nunknown_field='bad'\n",
+        )
+        .unwrap();
+        fs::write(work.join("init.lua"), "return {items={{id='time'}}}").unwrap();
+        run(&work, &["add", "."]);
+        run(&work, &["commit", "-m", "broken v1"]);
+        run(&work, &["push", "-u", "origin", "main"]);
+        run(
+            &fixture.0,
+            &[
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ],
+        );
+        let broken_local = fixture.0.join("brokenlocal");
+        fs::create_dir(&broken_local).unwrap();
+        fs::write(
+            broken_local.join("plugin.toml"),
+            "id='brokenlocal'\nversion='1'\napi_version=1\n",
+        )
+        .unwrap();
+        fs::write(
+            broken_local.join("init.lua"),
+            "error('expected local plugin failure')",
+        )
+        .unwrap();
+        let config = "# keep\npackages=['clock','brokenlocal','git:github.com/test/package']\n[plugins.clock]\nformat='suggested'\n[layout]\nright=['clock.time','gitbroken.time']\n";
+        fs::write(fixture.config(), config).unwrap();
+        let rewrite_path = PathBuf::from(format!("{}/", remotes.display()));
+        packages::with_test_rewrite("https://github.com/test/", &rewrite_path, || {
+            let sources = [
+                "clock".to_string(),
+                "brokenlocal".to_string(),
+                "git:github.com/test/package".to_string(),
+            ];
+            let pinned =
+                packages::prepare(&fixture.config(), &sources, packages::Mode::Update).unwrap();
+            pinned.commit().unwrap();
+            let lock_path = fixture.0.join(".config.toml.barman.lock");
+            let broken_lock = fs::read(&lock_path).unwrap();
+            let error = match prepare(&fixture.config(), &Operation::UpdateAll) {
+                Ok(_) => panic!("accepted still-broken upstream plugin"),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains("cannot load updated plugin manifest"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&lock_path).unwrap(), broken_lock);
+
+            fs::write(
+                work.join("plugin.toml"),
+                "id='gitbroken'\nversion='1'\napi_version=1\n",
+            )
+            .unwrap();
+            fs::write(
+                work.join("init.lua"),
+                "return {items={{id='time',content={type='text',text='fixed'}}}}",
+            )
+            .unwrap();
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", "fixed v2"]);
+            run(&work, &["push"]);
+            let candidate = prepare(&fixture.config(), &Operation::UpdateAll).unwrap();
+            let fixed = candidate
+                .inspection
+                .report
+                .packages
+                .iter()
+                .find(|p| p.id.as_deref() == Some("gitbroken"))
+                .unwrap();
+            assert_eq!(item_text(&fixed.items[0]), "fixed");
+            let unrelated = candidate
+                .inspection
+                .report
+                .packages
+                .iter()
+                .find(|p| p.id.as_deref() == Some("brokenlocal"))
+                .unwrap();
+            assert!(unrelated.error.is_some());
+            assert!(candidate
+                .inspection
+                .report
+                .layout_error
+                .as_deref()
+                .is_some_and(|error| error.contains("partial")));
+            candidate.publication.commit().unwrap();
+            assert_ne!(fs::read(&lock_path).unwrap(), broken_lock);
+            assert_eq!(fs::read_to_string(fixture.config()).unwrap(), config);
         });
     }
 

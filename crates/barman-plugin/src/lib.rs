@@ -219,6 +219,9 @@ pub fn load_with_cache_root(
             message: "package ID must not be empty".into(),
         });
     }
+    manifest
+        .animation_interval_ms()
+        .map_err(|message| decl(&manifest.id, message))?;
     if manifest.api_version != API_VERSION {
         return Err(barman_core::Error::ApiVersion {
             package: manifest.id,
@@ -311,6 +314,18 @@ pub fn load_with_cache_root(
             .map_err(|e| decl(&manifest.id, e))?;
         lua_context
             .set("run", run_command)
+            .map_err(|e| decl(&manifest.id, e))?;
+        let monotonic = lua
+            .create_function(|_, ()| {
+                static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                Ok(ORIGIN
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs_f64())
+            })
+            .map_err(|e| decl(&manifest.id, e))?;
+        lua_context
+            .set("monotonic", monotonic)
             .map_err(|e| decl(&manifest.id, e))?;
         init.call::<()>((
             lua.to_value(&config).map_err(|e| decl(&manifest.id, e))?,
@@ -648,6 +663,48 @@ enum Command {
     Shutdown(Option<std::sync::mpsc::Sender<Result<(), String>>>),
 }
 
+fn mark_event_dequeued(event: &PluginEvent, animation_queued: &std::sync::atomic::AtomicBool) {
+    if event.kind == "animation" {
+        animation_queued.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_enqueue_event(
+    commands: &std::sync::mpsc::SyncSender<Command>,
+    animation_queued: &std::sync::atomic::AtomicBool,
+    event: PluginEvent,
+    package: &str,
+) -> Result<bool, String> {
+    let is_animation = event.kind == "animation";
+    if is_animation
+        && animation_queued
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+    {
+        return Ok(false);
+    }
+    match commands.try_send(Command::Event(event)) {
+        Ok(()) => Ok(true),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            if is_animation {
+                animation_queued.store(false, std::sync::atomic::Ordering::Release);
+            }
+            Ok(false)
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            if is_animation {
+                animation_queued.store(false, std::sync::atomic::Ordering::Release);
+            }
+            Err(format!("plugin `{package}` worker stopped"))
+        }
+    }
+}
+
 /// The worker overwrites this single slot instead of accumulating results if
 /// the UI is temporarily busy. Item updates are partial; the renderer applies
 /// each result to its own complete item snapshot before the next redraw.
@@ -657,20 +714,20 @@ pub struct PluginHandle {
     pub manifest: Manifest,
     pub items: Vec<Item>,
     commands: std::sync::mpsc::SyncSender<Command>,
+    animation_queued: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event_result: EventResult,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl PluginHandle {
-    /// Queue at most one event. Returns false when a prior event is still queued;
-    /// callers should treat this as intentional backpressure, not a plugin fault.
+    /// Queue an event without blocking. Animation events are coalesced to at most
+    /// one queued event per plugin; other event types retain the shared queue policy.
     pub fn try_event(&self, event: impl Into<PluginEvent>) -> Result<bool, String> {
-        match self.commands.try_send(Command::Event(event.into())) {
-            Ok(()) => Ok(true),
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(false),
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                Err(format!("plugin `{}` worker stopped", self.manifest.id))
-            }
-        }
+        try_enqueue_event(
+            &self.commands,
+            &self.animation_queued,
+            event.into(),
+            &self.manifest.id,
+        )
     }
 
     /// Take the most recently completed event result, if any.
@@ -761,6 +818,8 @@ pub fn load_parallel_with_cache_root(
                 let cache_root = cache_root.clone();
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
                 let (command_tx, command_rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+                let animation_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let worker_animation_queued = animation_queued.clone();
                 let event_result: EventResult = std::sync::Arc::default();
                 let worker_result = event_result.clone();
                 let worker = std::thread::spawn(move || {
@@ -782,6 +841,7 @@ pub fn load_parallel_with_cache_root(
                             while let Ok(command) = command_rx.recv() {
                                 match command {
                                     Command::Event(event) => {
+                                        mark_event_dequeued(&event, &worker_animation_queued);
                                         let result = runtime.event(&event).map_err(|e| e.to_string());
                                         let failed = result.is_err();
                                         if let Ok(mut slot) = worker_result.lock() {
@@ -811,12 +871,12 @@ pub fn load_parallel_with_cache_root(
                         }
                     }
                 });
-                Ok((ready_rx, command_tx, event_result, worker))
+                Ok((ready_rx, command_tx, animation_queued, event_result, worker))
             })
             .collect();
         let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for started in started {
-            let (ready, commands, event_result, worker) = match started {
+            let (ready, commands, animation_queued, event_result, worker) = match started {
                 Ok(started) => started,
                 Err(error) => {
                     output.push(Err(error));
@@ -830,6 +890,7 @@ pub fn load_parallel_with_cache_root(
                     manifest,
                     items,
                     commands,
+                    animation_queued,
                     event_result,
                     worker: Some(worker),
                 })),
@@ -865,6 +926,72 @@ pub fn load_parallel_with_cache_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_queue_coalesces_while_worker_is_busy_and_does_not_block_interaction() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let animation_queued = std::sync::atomic::AtomicBool::new(false);
+
+        // The worker is deliberately not receiving: model a callback blocked in Lua/native code.
+        assert!(
+            try_enqueue_event(&sender, &animation_queued, PluginEvent::animation(), "test")
+                .unwrap()
+        );
+        for _ in 0..100 {
+            assert!(!try_enqueue_event(
+                &sender,
+                &animation_queued,
+                PluginEvent::animation(),
+                "test"
+            )
+            .unwrap());
+        }
+        assert!(try_enqueue_event(
+            &sender,
+            &animation_queued,
+            PluginEvent::item("click", "x"),
+            "test"
+        )
+        .unwrap());
+        assert_eq!(receiver.try_iter().count(), 2);
+
+        let animation_queued = std::sync::atomic::AtomicBool::new(false);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        assert!(
+            try_enqueue_event(&sender, &animation_queued, PluginEvent::animation(), "test")
+                .unwrap()
+        );
+        let Command::Event(dequeued) = receiver.try_recv().unwrap() else {
+            panic!("expected animation event")
+        };
+        mark_event_dequeued(&dequeued, &animation_queued);
+        assert!(!animation_queued.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            try_enqueue_event(&sender, &animation_queued, PluginEvent::animation(), "test")
+                .unwrap()
+        );
+
+        let animation_queued = std::sync::atomic::AtomicBool::new(false);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        for _ in 0..EVENT_QUEUE_CAPACITY {
+            assert!(
+                try_enqueue_event(&sender, &animation_queued, PluginEvent::tick(), "test").unwrap()
+            );
+        }
+        assert!(
+            !try_enqueue_event(&sender, &animation_queued, PluginEvent::animation(), "test")
+                .unwrap()
+        );
+        assert!(!animation_queued.load(std::sync::atomic::Ordering::Acquire));
+        drop(receiver);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        drop(receiver);
+        assert!(
+            try_enqueue_event(&sender, &animation_queued, PluginEvent::animation(), "test")
+                .is_err()
+        );
+        assert!(!animation_queued.load(std::sync::atomic::Ordering::Acquire));
+    }
 
     fn text_content(text: &str) -> barman_core::Content {
         barman_core::Content::Text {
@@ -913,6 +1040,22 @@ mod tests {
         drop(permits);
         assert_eq!(gate.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(acquire_startup_permit(&gate).is_some());
+    }
+
+    #[test]
+    fn invalid_animation_interval_rejects_plugin_before_lua_execution() {
+        let path = package("return { items = {} }");
+        fs::write(
+            path.join("plugin.toml"),
+            "id='test'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=49\n",
+        )
+        .unwrap();
+        let result = crate::load_with_cache_root(&path, None, &path.join("cache"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("animation_interval_ms"));
+        let _ = fs::remove_dir_all(path);
     }
 
     fn package(lua: &str) -> PathBuf {
@@ -1347,6 +1490,7 @@ mod tests {
             },
             items: Vec::new(),
             commands: commands_tx,
+            animation_queued: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             event_result: std::sync::Arc::default(),
             worker: Some(worker),
         };
@@ -1496,6 +1640,10 @@ mod tests {
                     assert(context.package_dir:sub(1, 1) == '/')
                     assert(context.cache_dir:sub(1, 1) == '/')
                     assert(type(context.run) == 'function')
+                    assert(type(context.monotonic) == 'function')
+                    local first = context.monotonic()
+                    local second = context.monotonic()
+                    assert(type(first) == 'number' and second >= first)
                     local out, ok = context.run('printf barman-ctx')
                     assert(ok and out == 'barman-ctx')
                     copy(context.package_dir .. '/assets/info.txt', context.cache_dir .. '/info-copy.txt')

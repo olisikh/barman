@@ -123,6 +123,32 @@ pub struct Manifest {
     #[serde(default)]
     pub defaults: Option<toml::Value>,
 }
+impl Manifest {
+    /// Reserved plugin-default setting for opt-in animation event delivery.
+    /// Invalid values are rejected by plugin loading; absent values disable it.
+    pub fn animation_interval_ms(&self) -> Result<Option<u64>, String> {
+        let Some(defaults) = self.defaults.as_ref() else {
+            return Ok(None);
+        };
+        let Some(value) = defaults
+            .as_table()
+            .and_then(|table| table.get("animation_interval_ms"))
+        else {
+            return Ok(None);
+        };
+        let Some(interval) = value.as_integer() else {
+            return Err(
+                "defaults.animation_interval_ms must be an integer between 50 and 3600000".into(),
+            );
+        };
+        if !(50..=3_600_000).contains(&interval) {
+            return Err(
+                "defaults.animation_interval_ms must be an integer between 50 and 3600000".into(),
+            );
+        }
+        Ok(Some(interval as u64))
+    }
+}
 fn default_entrypoint() -> String {
     "init.lua".into()
 }
@@ -243,6 +269,15 @@ impl PluginEvent {
     pub fn tick() -> Self {
         Self {
             kind: "tick".into(),
+            item: None,
+            button: None,
+            modifiers: Vec::new(),
+            action: None,
+        }
+    }
+    pub fn animation() -> Self {
+        Self {
+            kind: "animation".into(),
             item: None,
             button: None,
             modifiers: Vec::new(),
@@ -377,6 +412,36 @@ pub fn validate_layout(layout: &Layout, items: &[(String, Item)]) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_interval_is_reserved_in_defaults_and_requires_minimum_integer() {
+        let manifest = |defaults: &str| Manifest {
+            id: "test".into(),
+            version: "1".into(),
+            api_version: 1,
+            entrypoint: "init.lua".into(),
+            defaults: Some(toml::from_str(defaults).unwrap()),
+        };
+        assert_eq!(manifest("x = 1").animation_interval_ms().unwrap(), None);
+        assert_eq!(
+            manifest("animation_interval_ms = 50")
+                .animation_interval_ms()
+                .unwrap(),
+            Some(50)
+        );
+        assert_eq!(
+            manifest("animation_interval_ms = 3")
+                .animation_interval_ms()
+                .unwrap_err(),
+            "defaults.animation_interval_ms must be an integer between 50 and 3600000"
+        );
+        assert!(manifest("animation_interval_ms = 9223372036854775807")
+            .animation_interval_ms()
+            .is_err());
+        assert!(manifest("animation_interval_ms = '50'")
+            .animation_interval_ms()
+            .is_err());
+    }
     fn item(id: &str) -> Item {
         Item {
             id: id.into(),

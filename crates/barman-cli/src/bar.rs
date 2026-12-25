@@ -215,6 +215,48 @@ unsafe fn register_font_files(
 
 /// Run AppKit on the main thread while Lua callbacks remain on dedicated workers.
 /// The event loop polls bounded plugin result slots and never waits for Lua.
+fn dispatch_animation_events(
+    plugins: &[barman_plugin::PluginHandle],
+    failed: &std::collections::HashSet<String>,
+    now: std::time::Instant,
+    next_animation: &mut std::collections::BTreeMap<String, (u64, std::time::Instant)>,
+) {
+    let opted_in: std::collections::BTreeSet<_> = plugins
+        .iter()
+        .filter_map(|plugin| {
+            plugin
+                .manifest
+                .animation_interval_ms()
+                .ok()
+                .flatten()
+                .map(|interval| (plugin.manifest.id.clone(), interval))
+        })
+        .collect();
+    next_animation.retain(|id, _| opted_in.iter().any(|(plugin_id, _)| plugin_id == id));
+    for plugin in plugins {
+        if failed.contains(&plugin.manifest.id) {
+            continue;
+        }
+        let Some((_, interval_ms)) = opted_in.iter().find(|(id, _)| id == &plugin.manifest.id)
+        else {
+            continue;
+        };
+        let state = next_animation.entry(plugin.manifest.id.clone()).or_insert((
+            *interval_ms,
+            now + std::time::Duration::from_millis(*interval_ms),
+        ));
+        if state.0 != *interval_ms {
+            *state = (
+                *interval_ms,
+                now + std::time::Duration::from_millis(*interval_ms),
+            );
+        } else if now >= state.1 {
+            let _ = plugin.try_event(barman_core::PluginEvent::animation());
+            state.1 = now + std::time::Duration::from_millis(*interval_ms);
+        }
+    }
+}
+
 pub fn run_host(
     session: Session,
     mut runtime: HostRuntime,
@@ -317,6 +359,7 @@ pub fn run_host(
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
         let mut next_tick = std::time::Instant::now();
+        let mut next_animation = std::collections::BTreeMap::new();
         loop {
             let _iteration_pool = NSAutoreleasePool::new();
             match commands.try_recv() {
@@ -614,6 +657,7 @@ pub fn run_host(
                 }
                 next_tick = now + std::time::Duration::from_secs(1);
             }
+            dispatch_animation_events(&plugins, &failed, now, &mut next_animation);
             let mut changed = interaction_changed;
             for plugin in &plugins {
                 if failed.contains(&plugin.manifest.id) {
@@ -1724,6 +1768,72 @@ mod tests {
             Content::Text { text, .. } => Some(text),
             _ => None,
         }
+    }
+
+    #[test]
+    fn animation_dispatch_is_opt_in_and_does_not_replace_tick_delivery() {
+        let root =
+            std::env::temp_dir().join(format!("barman-animation-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("animated")).unwrap();
+        std::fs::create_dir_all(root.join("ordinary")).unwrap();
+        for (id, defaults) in [
+            ("animated", "[defaults]\nanimation_interval_ms = 50\n"),
+            ("ordinary", ""),
+        ] {
+            let package = root.join(id);
+            std::fs::write(
+                package.join("plugin.toml"),
+                format!("id='{id}'\nversion='1'\napi_version=1\n{defaults}"),
+            )
+            .unwrap();
+            std::fs::write(package.join("init.lua"), "return { items={{id='x'}}, on_event=function(e) return {{id='x', content={type='text', text=e.type}}} end }").unwrap();
+        }
+        let loaded = barman_plugin::load_parallel_with_cache_root(
+            ["animated", "ordinary"]
+                .into_iter()
+                .map(|id| (root.join(id), None))
+                .collect(),
+            2,
+            &root.join("cache"),
+        );
+        let plugins: Vec<_> = loaded.into_iter().map(Result::unwrap).collect();
+        let now = std::time::Instant::now();
+        let mut schedule = std::collections::BTreeMap::new();
+        dispatch_animation_events(
+            &plugins,
+            &std::collections::HashSet::new(),
+            now,
+            &mut schedule,
+        );
+        assert_eq!(schedule.len(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        dispatch_animation_events(
+            &plugins,
+            &std::collections::HashSet::new(),
+            std::time::Instant::now(),
+            &mut schedule,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let animated_update = loop {
+            if let Some(Ok(updates)) = plugins[0].take_event_result() {
+                break updates;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(update_text(&animated_update[0]), Some("animation"));
+        assert!(plugins[1].take_event_result().is_none());
+        assert_eq!(
+            update_text(&plugins[0].event(barman_core::PluginEvent::tick()).unwrap()[0]),
+            Some("tick")
+        );
+        assert_eq!(
+            update_text(&plugins[1].event(barman_core::PluginEvent::tick()).unwrap()[0]),
+            Some("tick")
+        );
+        assert!(!schedule.contains_key("ordinary"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

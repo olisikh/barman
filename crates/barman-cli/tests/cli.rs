@@ -710,3 +710,27 @@ fn config_edit_uses_configured_terminal_editor_and_creates_user_config() {
     assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn plugin_check_reports_up_to_date_without_touching_state() {
+    let root = TempDir::new();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "packages = []\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["plugin", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("all Git plugins are up to date"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), "packages = []\n");
+    assert!(!root.path().join(".config.toml.barman.lock").exists());
+}

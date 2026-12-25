@@ -78,6 +78,8 @@ services.barman.defaults = {
 };
 ```
 
+Set `services.barman.updatePluginsOnRebuild = true;` to update Git plugins during activation. It is disabled by default. After the LaunchAgent is restarted, activation waits for the new host (up to 20 seconds) and runs `barman plugin update --config <configFile>` as the primary user. If the service was not loaded, the update runs offline; if the update fails or the host does not become ready, activation prints a warning and leaves the rebuild successful with existing plugin pins intact.
+
 ## Docs
 
 - [Documentation index and project status](docs/README.md)

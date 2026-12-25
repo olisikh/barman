@@ -11,6 +11,7 @@ let
   home = config.users.users.${primaryUser}.home;
   logDir = builtins.dirOf cfg.logFile;
   configDir = builtins.dirOf cfg.configFile;
+  barmanPath = lib.makeBinPath [ cfg.package pkgs.git ];
   tomlFormat = pkgs.formats.toml { };
   seed =
     if cfg.defaults == { } then
@@ -48,6 +49,19 @@ in
         TOML defaults installed as default.toml beside configFile. Barman
         merges its user config.toml over this file; CLI changes continue to
         edit config.toml and are not overwritten by this seed.
+      '';
+    };
+
+    updatePluginsOnRebuild = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Run `barman plugin update` during activation after the LaunchAgent has
+        restarted, so Git plugins move to their latest upstream revisions on
+        rebuild. The command runs as the primary user and waits for the new
+        host when launchd started it. A failed update warns and leaves the
+        rebuild successful and existing pins intact; when no host is loaded,
+        the update runs offline. Disabled by default.
       '';
     };
   };
@@ -107,10 +121,51 @@ in
     system.activationScripts.postActivation.text = lib.mkAfter ''
       uid=$(/usr/bin/id -u ${lib.escapeShellArg primaryUser})
       plist=${lib.escapeShellArg "${home}/Library/LaunchAgents/com.barman.agent.plist"}
+      host_loaded=0
+      host_restarted=0
       if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-        /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1 || \
+        host_loaded=1
+        if /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+          host_restarted=1
+        else
           echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+        fi
       fi
+      ${lib.optionalString cfg.updatePluginsOnRebuild ''
+        barman() {
+          /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- \
+            /usr/bin/env HOME=${lib.escapeShellArg home} PATH=${lib.escapeShellArg barmanPath} ${lib.escapeShellArg (lib.getExe cfg.package)} "$@"
+        }
+        run_plugin_update=0
+        if [ "$host_loaded" = 1 ]; then
+          if [ "$host_restarted" = 1 ]; then
+            ready=0
+            i=0
+            while [ "$i" -lt 20 ]; do
+              if barman server status 2>/dev/null | /usr/bin/grep -q '"host_running": true'; then
+                ready=1
+                break
+              fi
+              i=$((i + 1))
+              /bin/sleep 1
+            done
+            if [ "$ready" = 1 ]; then
+              run_plugin_update=1
+            else
+              echo "barman: warning: host did not become ready; skipping plugin update on rebuild" >&2
+            fi
+          else
+            echo "barman: warning: host was not restarted; skipping plugin update on rebuild" >&2
+          fi
+        else
+          run_plugin_update=1
+        fi
+        if [ "$run_plugin_update" = 1 ]; then
+          if ! barman plugin update --config ${lib.escapeShellArg cfg.configFile}; then
+            echo "barman: warning: plugin update on rebuild failed; keeping existing pins" >&2
+          fi
+        fi
+      ''}
     '';
   };
 }

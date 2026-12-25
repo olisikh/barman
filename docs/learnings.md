@@ -107,6 +107,11 @@ Record discoveries that affect future work, with evidence and limitations. Keep 
 
 For each milestone, add findings that would change a future implementation or investigation. Cite the relevant code, test, command or external source; distinguish verified observations from hypotheses and unresolved issues. Update the roadmap's status and acceptance evidence only when supported by validation. Avoid repeating API reference details or treating a planned feature as implemented.
 
+## README hero fidelity (verified)
+
+- The generated `docs/hero.png` omitted a widget icon, then placed a synthesized replacement with unreliable spacing. The user-provided 3840 × 2486 screenshot (`Screenshot 2026-12-25 at 14.50.56.png`) is the reference for widget appearance; generating the bar again is not a fidelity check.
+- The replacement hero uses an unscaled RGB copy of the source screenshot’s top 64 rows above a dimmed, softly blurred crop of that same screenshot. Decoded RGB SHA-256 for the first 64 rows of both source and output: `82590f7c8c4280de8965f2440527f1ec7c2c402b34d13553f015989c85203ab1`. The 3840 × 1400 PNG and its right-side bar crop were inspected visually; the ChatGPT icon is adjacent to its usage text as in the source. GitHub’s inline README display still scales the entire image to fit the page, so zooming or opening the PNG is necessary for native-resolution inspection.
+
 ## Optional user configuration (verified)
 - A fresh nix-darwin host with no `config.toml` failed startup and all read-only commands with `No such file or directory` because config snapshotting and publication required an existing file. Missing user config is now an empty overlay, so `default.toml` alone or built-in defaults provide the effective config and the bar can start with no packages.
 - CLI mutations create a missing config and its parent directory with private ownership; the transaction journal now records absent-vs-existing config and recovery creates or preserves the file with the appropriate mode.

@@ -12,6 +12,7 @@ let
   logDir = builtins.dirOf cfg.logFile;
   configDir = builtins.dirOf cfg.configFile;
   barmanPath = lib.makeBinPath [ cfg.package pkgs.git ];
+  appExecutable = "${cfg.package}/Applications/Barman.app/Contents/MacOS/barman";
   tomlFormat = pkgs.formats.toml { };
   seed =
     if cfg.defaults == { } then
@@ -77,7 +78,7 @@ in
       serviceConfig = {
         Label = "com.barman.agent";
         ProgramArguments = [
-          (lib.getExe cfg.package)
+          appExecutable
           "server"
           "run"
           "--config"

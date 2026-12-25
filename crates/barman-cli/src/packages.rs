@@ -125,6 +125,13 @@ fn source(value: &str) -> Result<Source<'_>, String> {
     })
 }
 
+/// Return whether a package declaration uses either supported Git notation.
+/// Malformed Git declarations are still routed through preparation so their
+/// syntax error is reported instead of treating them as local paths.
+pub fn is_git_declaration(value: &str) -> bool {
+    value.starts_with("git:") || value.starts_with("github:")
+}
+
 fn safe_component(value: &str) -> bool {
     !value.is_empty()
         && value != "."

@@ -203,7 +203,9 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
                 .map_err(|e| format!("invalid suggested layout: {e}"))?;
         }
     }
-    if !matches!(operation, Operation::Update { .. } | Operation::UpdateAll) {
+    if original_snapshot.is_none()
+        || !matches!(operation, Operation::Update { .. } | Operation::UpdateAll)
+    {
         publication.set_config(candidate_text.into_bytes());
     }
     Ok(Candidate {

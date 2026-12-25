@@ -77,7 +77,7 @@ fn load_resolved_config(
     let prepared = if config
         .packages
         .iter()
-        .any(|source| source.starts_with("git:"))
+        .any(|source| packages::is_git_declaration(source))
     {
         let prepared = packages::prepare(path, &config.packages, mode)?;
         if !prepared.matches_config(user_snapshot.as_deref(), defaults_bytes.as_deref()) {
@@ -957,7 +957,7 @@ mod tests {
 
             fs::write(
                 &config_path,
-                "packages=['git:github.com/test/package']\n[layout]\nright=['fixture.alpha']\n",
+                "packages=['github:test/package']\n[layout]\nright=['fixture.alpha']\n",
             )
             .unwrap();
             let explicit = load_candidate(&config_path).unwrap();

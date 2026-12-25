@@ -169,7 +169,16 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         .into_iter()
         .map(|package| package.source)
         .collect();
-    let mut publication = packages::prepare(path, &proposed_sources, packages::Mode::Install)?;
+    let refresh_repositories = if updating {
+        update_refresh_repositories(operation, &proposed, &proposed_sources)?
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let mut publication = if updating {
+        packages::prepare_for_update(path, &proposed_sources, &refresh_repositories)?
+    } else {
+        packages::prepare(path, &proposed_sources, packages::Mode::Install)?
+    };
     if !publication.matches_config(original_snapshot.as_deref(), defaults.as_deref()) {
         return Err("config changed while the candidate was being prepared".into());
     }
@@ -429,6 +438,34 @@ fn find_manifest(
         .position(|manifest| manifest.id == id)
         .ok_or_else(|| format!("plugin `{id}` is not declared"))?;
     Ok((index, manifests))
+}
+
+fn update_refresh_repositories(
+    operation: &Operation,
+    config: &Config,
+    sources: &[String],
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut repositories = std::collections::BTreeSet::new();
+    match operation {
+        Operation::UpdateAll => {
+            for source in sources {
+                if let Some(repo_key) = packages::repo_key_of_source(source)? {
+                    repositories.insert(repo_key);
+                }
+            }
+        }
+        Operation::Update { id } => {
+            for package in config.effective_packages() {
+                if package.plugin_id.as_deref() == Some(id.as_str()) {
+                    if let Some(repo_key) = packages::repo_key_of_source(&package.source)? {
+                        repositories.insert(repo_key);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(repositories)
 }
 
 fn find_update_index(
@@ -1875,6 +1912,162 @@ mod tests {
                 progress.contains("Updating source `git:github.com/test/mono` (2 plugins)"),
                 "{progress}"
             );
+            for name in ["one", "two"] {
+                let package = candidate
+                    .inspection
+                    .report
+                    .packages
+                    .iter()
+                    .find(|p| p.id.as_deref() == Some(name))
+                    .unwrap();
+                assert_eq!(item_text(&package.items[0]), "v2");
+            }
+            candidate.publication.commit().unwrap();
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn legacy_monorepo_fixture() -> (Fixture, PathBuf) {
+        use std::process::Command;
+        let fixture = Fixture::new();
+        let remotes = fixture.0.join("remotes");
+        fs::create_dir(&remotes).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let result = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        let remote = remotes.join("mono.git");
+        let work = fixture.0.join("work-mono");
+        fs::create_dir(&work).unwrap();
+        run(&fixture.0, &["init", "--bare", remote.to_str().unwrap()]);
+        run(&work, &["init"]);
+        run(&work, &["config", "user.email", "test@example.com"]);
+        run(&work, &["config", "user.name", "Test"]);
+        run(&work, &["branch", "-M", "main"]);
+        run(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        for name in ["one", "two"] {
+            let plugin = work.join("plugins").join(name);
+            fs::create_dir_all(&plugin).unwrap();
+            fs::write(
+                plugin.join("plugin.toml"),
+                format!("id='{name}'\nversion='1'\napi_version=1\n"),
+            )
+            .unwrap();
+            fs::write(
+                plugin.join("init.lua"),
+                "return {items={{id='item',content={type='text',text='v1'}}}}",
+            )
+            .unwrap();
+        }
+        run(&work, &["add", "."]);
+        run(&work, &["commit", "-m", "v1"]);
+        run(&work, &["push", "-u", "origin", "main"]);
+        run(
+            &fixture.0,
+            &[
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ],
+        );
+        let rewrite_path = PathBuf::from(format!("{}/", remotes.display()));
+        packages::with_test_rewrite("https://github.com/test/", &rewrite_path, || {
+            let old_sources = [
+                "git:github.com/test/mono/plugins/one".to_string(),
+                "git:github.com/test/mono/plugins/two".to_string(),
+            ];
+            packages::prepare(&fixture.config(), &old_sources, packages::Mode::Install)
+                .unwrap()
+                .commit()
+                .unwrap();
+        });
+        fs::write(
+            fixture.config(),
+            "packages=[{source='git:github.com/test/mono',plugins=['one','two']}]\n[layout]\nleft=['one.item','two.item']\n",
+        )
+        .unwrap();
+        (fixture, work)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn push_root_layout_v2(work: &Path) {
+        use std::process::Command;
+        fs::remove_dir_all(work.join("plugins")).unwrap();
+        for name in ["one", "two"] {
+            let plugin = work.join(name);
+            fs::create_dir_all(&plugin).unwrap();
+            fs::write(
+                plugin.join("plugin.toml"),
+                format!("id='{name}'\nversion='1'\napi_version=1\n"),
+            )
+            .unwrap();
+            fs::write(
+                plugin.join("init.lua"),
+                "return {items={{id='item',content={type='text',text='v2'}}}}",
+            )
+            .unwrap();
+        }
+        for args in [vec!["add", "-A"], vec!["commit", "-m", "v2"], vec!["push"]] {
+            let result = Command::new("git")
+                .current_dir(work)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_all_recovers_from_legacy_plugins_layout_pin() {
+        let (fixture, work) = legacy_monorepo_fixture();
+        push_root_layout_v2(&work);
+        let rewrite_path = PathBuf::from(format!("{}/", fixture.0.join("remotes").display()));
+        packages::with_test_rewrite("https://github.com/test/", &rewrite_path, || {
+            let lock_path = fixture.0.join(".config.toml.barman.lock");
+            let before = fs::read(&lock_path).unwrap();
+            let candidate = prepare(&fixture.config(), &Operation::UpdateAll).unwrap();
+            for name in ["one", "two"] {
+                let package = candidate
+                    .inspection
+                    .report
+                    .packages
+                    .iter()
+                    .find(|p| p.id.as_deref() == Some(name))
+                    .unwrap();
+                assert_eq!(item_text(&package.items[0]), "v2");
+            }
+            candidate.publication.commit().unwrap();
+            assert_ne!(fs::read(&lock_path).unwrap(), before);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_one_recovers_from_legacy_plugins_layout_pin() {
+        let (fixture, work) = legacy_monorepo_fixture();
+        push_root_layout_v2(&work);
+        let rewrite_path = PathBuf::from(format!("{}/", fixture.0.join("remotes").display()));
+        packages::with_test_rewrite("https://github.com/test/", &rewrite_path, || {
+            let candidate =
+                prepare(&fixture.config(), &Operation::Update { id: "one".into() }).unwrap();
             for name in ["one", "two"] {
                 let package = candidate
                     .inspection

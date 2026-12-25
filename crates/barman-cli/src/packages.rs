@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -515,7 +515,12 @@ fn checkout_path(cache: &Path, declaration: &str, revision: &str) -> PathBuf {
     cache.join(format!("{hash:016x}")).join(revision)
 }
 
-fn plugin_path(root: &Path, declaration: &str, subdir: &[&str]) -> Result<PathBuf, String> {
+fn plugin_path(
+    root: &Path,
+    declaration: &str,
+    subdir: &[&str],
+    allow_missing: bool,
+) -> Result<PathBuf, String> {
     let root = root
         .canonicalize()
         .map_err(|error| format!("resolve checkout for {declaration}: {error}"))?;
@@ -526,9 +531,17 @@ fn plugin_path(root: &Path, declaration: &str, subdir: &[&str]) -> Result<PathBu
     if subdir.is_empty() {
         return Ok(root);
     }
-    let resolved = path.canonicalize().map_err(|error| {
-        format!("resolve plugin directory `{declaration}` inside its checkout: {error}")
-    })?;
+    let resolved = match path.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(path);
+        }
+        Err(error) => {
+            return Err(format!(
+                "resolve plugin directory `{declaration}` inside its checkout: {error}"
+            ))
+        }
+    };
     if !resolved.starts_with(&root) {
         return Err(format!(
             "plugin directory for {declaration} escapes its checkout"
@@ -920,13 +933,32 @@ fn acquire_reader(path: &Path) -> Result<Option<StateLock>, String> {
 }
 
 pub fn prepare(config_path: &Path, sources: &[String], mode: Mode) -> Result<Prepared, String> {
-    prepare_after_lock(config_path, sources, mode, || {})
+    prepare_after_lock(config_path, sources, mode, None, || {})
+}
+
+/// Prepare an update candidate. Missing paths inside the currently locked
+/// checkout are tolerated only for repositories that this update will refresh;
+/// `update_at` must replace those paths with a validated new checkout before
+/// publication.
+pub fn prepare_for_update(
+    config_path: &Path,
+    sources: &[String],
+    refreshed_repositories: &BTreeSet<String>,
+) -> Result<Prepared, String> {
+    prepare_after_lock(
+        config_path,
+        sources,
+        Mode::Install,
+        Some(refreshed_repositories),
+        || {},
+    )
 }
 
 fn prepare_after_lock(
     config_path: &Path,
     sources: &[String],
     mode: Mode,
+    allow_missing_repositories: Option<&BTreeSet<String>>,
     after_lock: impl FnOnce(),
 ) -> Result<Prepared, String> {
     recover(config_path)?;
@@ -986,6 +1018,7 @@ fn prepare_after_lock(
                     .packages
                     .get(repo_key.as_ref())
                     .map(|p| p.revision.clone());
+                let had_locked_checkout = locked.is_some();
                 let (root, revision) = match mode {
                     Mode::ReadOnly => {
                         let rev = locked
@@ -1018,7 +1051,11 @@ fn prepare_after_lock(
                     #[cfg(test)]
                     Mode::Update => fetch_checkout(&cache, repo_key.as_ref(), owner, repo)?,
                 };
-                let path = plugin_path(&root, declaration, &subdir)?;
+                let allow_missing = had_locked_checkout
+                    && mode == Mode::Install
+                    && allow_missing_repositories
+                        .is_some_and(|repositories| repositories.contains(repo_key.as_ref()));
+                let path = plugin_path(&root, declaration, &subdir, allow_missing)?;
                 if mode != Mode::ReadOnly {
                     lock.packages.insert(
                         repo_key.into_owned(),
@@ -1130,7 +1167,10 @@ impl Prepared {
                 continue;
             };
             if sibling_key.as_ref() == repo_key.as_ref() {
-                refreshed.push((position, plugin_path(&root, sibling_declaration, &subdir)?));
+                refreshed.push((
+                    position,
+                    plugin_path(&root, sibling_declaration, &subdir, false)?,
+                ));
             }
         }
         self.proposed_lock
@@ -1672,7 +1712,7 @@ mod tests {
     fn read_only_preparation_rejects_writer_created_after_reader_check() {
         let fixture = Fixture::new();
         let config = fixture.config();
-        let result = prepare_after_lock(&config, &[], Mode::ReadOnly, || {
+        let result = prepare_after_lock(&config, &[], Mode::ReadOnly, None, || {
             let mut writer = prepare(&config, &[], Mode::Install).unwrap();
             writer.set_config(b"packages=[]\n# new\n".to_vec());
             writer.commit().unwrap();

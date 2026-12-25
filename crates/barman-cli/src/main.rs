@@ -357,11 +357,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if args.is_empty() {
         return Err("usage: barman <config|plugin|server> [options]".into());
     }
-    // Hidden convenience aliases; help and errors keep the singular command names.
+    // Hidden convenience alias; help and errors keep the singular command names.
     let command = match args[0].as_str() {
         "plugins" => "plugin",
-        "servers" => "server",
-        "configs" => "config",
         other => other,
     };
     if command == "plugin" {

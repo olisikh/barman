@@ -42,7 +42,11 @@ pub struct Snapshot {
 }
 pub enum Command {
     Reload(mpsc::Sender<Result<(), String>>),
-    Manage(crate::management::Request, mpsc::Sender<Result<(), String>>),
+    Manage(
+        crate::management::Request,
+        mpsc::Sender<Result<(), String>>,
+        mpsc::Sender<String>,
+    ),
     Stop(mpsc::Sender<Result<(), String>>),
 }
 
@@ -297,11 +301,12 @@ fn serve_client(
         }
         "reload" | "stop" | "manage" => {
             let (tx, rx) = mpsc::channel();
+            let (progress_tx, progress_rx) = mpsc::channel::<String>();
             let command = match request.command.as_str() {
                 "reload" => Command::Reload(tx),
                 "stop" => Command::Stop(tx),
                 _ => match request.management {
-                    Some(operation) => Command::Manage(operation, tx),
+                    Some(operation) => Command::Manage(operation, tx, progress_tx),
                     None => {
                         let _ = write_response(
                             &mut stream,
@@ -326,7 +331,37 @@ fn serve_client(
                 );
                 return;
             }
-            match rx.recv_timeout(CLIENT_TIMEOUT) {
+            let started = std::time::Instant::now();
+            let outcome = loop {
+                while let Ok(line) = progress_rx.try_recv() {
+                    if write_progress(&mut stream, &line).is_err() {
+                        return;
+                    }
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= CLIENT_TIMEOUT {
+                    break Err(
+                        "request outcome unknown: host did not respond before timeout".to_string(),
+                    );
+                }
+                let wait = (CLIENT_TIMEOUT - elapsed).min(std::time::Duration::from_millis(50));
+                match rx.recv_timeout(wait) {
+                    Ok(result) => break Ok(result),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(
+                            "request outcome unknown: host did not respond before timeout"
+                                .to_string(),
+                        );
+                    }
+                }
+            };
+            while let Ok(line) = progress_rx.try_recv() {
+                if write_progress(&mut stream, &line).is_err() {
+                    return;
+                }
+            }
+            match outcome {
                 Ok(Ok(())) => {
                     let _ = write_response(
                         &mut stream,
@@ -347,13 +382,12 @@ fn serve_client(
                         },
                     );
                 }
-                Err(_) => {
+                Err(message) => {
                     let _ = write_response(
                         &mut stream,
                         Response {
                             ok: false,
-                            message: "request outcome unknown: host did not respond before timeout"
-                                .into(),
+                            message,
                             data: None,
                         },
                     );
@@ -405,6 +439,36 @@ fn write_response(stream: &mut UnixStream, response: Response) -> std::io::Resul
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
     stream.write_all(&bytes)
 }
+fn write_progress(stream: &mut UnixStream, message: &str) -> std::io::Result<()> {
+    let mut remaining = message;
+    while !remaining.is_empty() {
+        let mut end = remaining.len().min(500);
+        while end > 0 && !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            end = remaining
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(remaining.len());
+        }
+        let (chunk, rest) = remaining.split_at(end);
+        remaining = rest;
+        let bytes = serde_json::to_vec(&serde_json::json!({ "progress": chunk }))
+            .unwrap_or_else(|_| b"{\"progress\":\"\"}".to_vec());
+        if bytes.len() > MAX_FRAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "progress frame exceeds size limit",
+            ));
+        }
+        stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        stream.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
 pub fn request(command: &str) -> Result<serde_json::Value, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
     request_at(
@@ -415,22 +479,32 @@ pub fn request(command: &str) -> Result<serde_json::Value, String> {
 pub fn request_management(
     operation: crate::management::Request,
 ) -> Result<serde_json::Value, String> {
+    request_management_with_progress(operation, |_| {})
+}
+
+pub fn request_management_with_progress(
+    operation: crate::management::Request,
+    on_progress: impl FnMut(String),
+) -> Result<serde_json::Value, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let mut on_progress = on_progress;
     request_at_with_management(
         &PathBuf::from(home).join(".config/barman/run/barman.sock"),
         "manage",
         Some(operation),
+        &mut on_progress,
     )
 }
 
 fn request_at(path: &Path, command: &str) -> Result<serde_json::Value, String> {
-    request_at_with_management(path, command, None)
+    request_at_with_management(path, command, None, &mut |_| {})
 }
 
 fn request_at_with_management(
     path: &Path,
     command: &str,
     management: Option<crate::management::Request>,
+    on_progress: &mut dyn FnMut(String),
 ) -> Result<serde_json::Value, String> {
     let mut stream =
         UnixStream::connect(path).map_err(|e| format!("cannot connect to Barman: {e}"))?;
@@ -453,26 +527,34 @@ fn request_at_with_management(
         .write_all(&(body.len() as u32).to_be_bytes())
         .and_then(|_| stream.write_all(&body))
         .map_err(|e| format!("request outcome unknown: cannot send complete request: {e}"))?;
-    let mut prefix = [0; 4];
-    stream
-        .read_exact(&mut prefix)
-        .map_err(|e| format!("request outcome unknown: cannot read response length: {e}"))?;
-    let len = u32::from_be_bytes(prefix) as usize;
-    if len > MAX_FRAME {
-        return Err("request outcome unknown: response frame exceeded size limit".into());
+    loop {
+        let mut prefix = [0; 4];
+        stream
+            .read_exact(&mut prefix)
+            .map_err(|e| format!("request outcome unknown: cannot read response length: {e}"))?;
+        let len = u32::from_be_bytes(prefix) as usize;
+        if len > MAX_FRAME {
+            return Err("request outcome unknown: response frame exceeded size limit".into());
+        }
+        let mut bytes = vec![0; len];
+        stream
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("request outcome unknown: cannot read response: {e}"))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("request outcome unknown: invalid response: {e}"))?;
+        if let Some(progress) = value.get("progress").and_then(|value| value.as_str()) {
+            on_progress(progress.to_string());
+            continue;
+        }
+        let response: Response = serde_json::from_value(value)
+            .map_err(|e| format!("request outcome unknown: invalid response: {e}"))?;
+        if !response.ok {
+            return Err(response.message);
+        }
+        return Ok(response
+            .data
+            .unwrap_or(serde_json::Value::String(response.message)));
     }
-    let mut bytes = vec![0; len];
-    stream
-        .read_exact(&mut bytes)
-        .map_err(|e| format!("request outcome unknown: cannot read response: {e}"))?;
-    let response: Response = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("request outcome unknown: invalid response: {e}"))?;
-    if !response.ok {
-        return Err(response.message);
-    }
-    Ok(response
-        .data
-        .unwrap_or(serde_json::Value::String(response.message)))
 }
 
 pub fn launch_agent_plist(
@@ -528,6 +610,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let host = HostRuntime::acquire_at(&dir).unwrap();
         let socket = dir.join("barman.sock");
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let progress_client = std::sync::Arc::clone(&progress);
         let client = std::thread::spawn(move || {
             request_at_with_management(
                 &socket,
@@ -535,7 +619,9 @@ mod tests {
                 Some(crate::management::Request {
                     config_path: "/tmp/config.toml".into(),
                     operation: crate::management::Operation::Remove { id: "clock".into() },
+                    verbose: false,
                 }),
+                &mut |line| progress_client.lock().unwrap().push(line),
             )
         });
         match host
@@ -545,11 +631,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
         {
-            Command::Manage(request, reply) => {
+            Command::Manage(request, reply, progress) => {
                 assert_eq!(request.config_path, "/tmp/config.toml");
                 assert!(
                     matches!(request.operation, crate::management::Operation::Remove { id } if id == "clock")
                 );
+                progress.send("checking candidate".into()).unwrap();
                 reply.send(Err("candidate rejected".into())).unwrap();
             }
             _ => panic!("expected management request"),
@@ -559,6 +646,7 @@ mod tests {
             .unwrap()
             .unwrap_err()
             .contains("candidate rejected"));
+        assert_eq!(*progress.lock().unwrap(), ["checking candidate"]);
         drop(host);
         let _ = fs::remove_dir_all(dir);
     }
@@ -582,7 +670,9 @@ mod tests {
             Some(crate::management::Request {
                 config_path: "/tmp/config.toml".into(),
                 operation: crate::management::Operation::Remove { id: "clock".into() },
+                verbose: false,
             }),
+            &mut |_| {},
         )
         .unwrap_err();
         assert!(error.contains("outcome unknown"), "{error}");

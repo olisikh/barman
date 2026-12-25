@@ -1,16 +1,72 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub type ProgressHandler = Arc<dyn Fn(String) + Send + Sync>;
+
 thread_local! {
-    static UPDATE_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static UPDATE_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PROGRESS_HANDLER: RefCell<Option<ProgressHandler>> = const { RefCell::new(None) };
+    static PROGRESS_VERBOSE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ProgressRestore {
+    handler: Option<ProgressHandler>,
+    verbose: bool,
+}
+
+impl Drop for ProgressRestore {
+    fn drop(&mut self) {
+        let handler = self.handler.take();
+        PROGRESS_HANDLER.with(|slot| *slot.borrow_mut() = handler);
+        PROGRESS_VERBOSE.with(|slot| slot.set(self.verbose));
+    }
+}
+
+/// Install a per-thread progress handler for the duration of `operation`.
+/// Git command output is only reported when `verbose` is true.
+pub fn with_progress<T>(
+    handler: Option<ProgressHandler>,
+    verbose: bool,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let previous = ProgressRestore {
+        handler: PROGRESS_HANDLER.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), handler)),
+        verbose: PROGRESS_VERBOSE.with(|slot| slot.replace(verbose)),
+    };
+    let _restore = previous;
+    operation()
+}
+
+pub fn progress_message(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    PROGRESS_HANDLER.with(|slot| {
+        if let Some(handler) = slot.borrow().as_ref() {
+            let mut text = String::with_capacity(message.len() + 1);
+            text.push_str(message);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            handler(text);
+        }
+    });
+}
+
+fn progress_verbose() -> bool {
+    PROGRESS_VERBOSE.with(Cell::get)
+}
+
+fn short_revision(revision: &str) -> &str {
+    &revision[..revision.len().min(7)]
 }
 
 /// Bound Git subprocesses in one sweep and reject a candidate that finishes late.
@@ -232,6 +288,15 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let args: Vec<_> = args
+        .into_iter()
+        .map(|value| value.as_ref().to_os_string())
+        .collect();
+    let command_text = args
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
@@ -239,7 +304,7 @@ where
         }
     }
     command
-        .args(args)
+        .args(&args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -268,7 +333,25 @@ where
             .min(Duration::from_secs(15)),
         None => Duration::from_secs(15),
     };
-    run_bounded(&mut command, timeout)
+    let output = run_bounded(&mut command, timeout)?;
+    if progress_verbose() {
+        let mut report = format!("$ git {command_text}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stdout.trim().is_empty() {
+            report.push('\n');
+            report.push_str(stdout.trim_end());
+        }
+        if !stderr.trim().is_empty() {
+            report.push('\n');
+            report.push_str(stderr.trim_end());
+        }
+        if !output.status.success() {
+            report.push_str(&format!("\n[{}]", output.status));
+        }
+        progress_message(report);
+    }
+    Ok(output)
 }
 
 const MAX_GIT_OUTPUT: usize = 64 * 1024;
@@ -478,9 +561,17 @@ fn fetch_checkout(
         .ok_or_else(|| "invalid cache destination".to_string())?;
     ensure_private_directory(parent)?;
     if destination.exists() {
+        progress_message(format!(
+            "Using cached checkout for {declaration} at {}",
+            short_revision(&revision)
+        ));
         verify_checkout(&destination, &revision)?;
         return Ok((destination, revision));
     }
+    progress_message(format!(
+        "Cloning {declaration} at {}...",
+        short_revision(&revision)
+    ));
     let tmp = parent.join(format!(
         "..stage-{}-{}",
         std::process::id(),
@@ -553,6 +644,10 @@ fn fetch_checkout(
             }
         });
     }
+    progress_message(format!(
+        "Cached {declaration} at {}",
+        short_revision(&revision)
+    ));
     Ok((destination, revision))
 }
 
@@ -876,6 +971,18 @@ impl Prepared {
             }
         }
         Ok(indices)
+    }
+
+    /// Return the currently proposed lock revision for a Git package, if any.
+    pub fn locked_revision(&self, index: usize) -> Option<String> {
+        let source_value = self.sources.get(index)?;
+        let Source::Git { declaration, .. } = source(source_value).ok()? else {
+            return None;
+        };
+        self.proposed_lock
+            .packages
+            .get(declaration.as_ref())
+            .map(|package| package.revision.clone())
     }
 
     /// Stage a new HEAD for one already-declared Git source without publishing it.
@@ -1580,6 +1687,37 @@ mod tests {
             .unwrap_err()
             .contains("deadline"));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn git_verbose_progress_emits_command_and_output_only_when_enabled() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        with_progress(
+            Some(Arc::new(move |line: String| {
+                sink.lock().unwrap().push(line);
+            })),
+            true,
+            || {
+                git(["--version"], None).unwrap();
+            },
+        );
+        let output = lines.lock().unwrap().join("");
+        assert!(output.contains("$ git --version"), "{output}");
+        assert!(output.contains("git version"), "{output}");
+
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        with_progress(
+            Some(Arc::new(move |line: String| {
+                sink.lock().unwrap().push(line);
+            })),
+            false,
+            || {
+                git(["--version"], None).unwrap();
+            },
+        );
+        assert!(lines.lock().unwrap().is_empty());
     }
 
     #[test]

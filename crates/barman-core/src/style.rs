@@ -602,8 +602,8 @@ pub struct LeafPlacement {
 }
 
 /// Resolve the visual style for one item using the documented cascade:
-/// host defaults -> plugin item defaults -> user theme -> plugin current-state
-/// defaults -> user item style -> user matching state overrides.
+/// host defaults and legacy plugin item fields -> user theme -> plugin typed
+/// item/current-state styles -> user item style -> user matching state overrides.
 pub fn resolve_style(
     config: &Config,
     qualified_id: &str,
@@ -661,8 +661,8 @@ pub fn resolve_style_with(
         resolved.padding_top = item.padding;
         resolved.padding_bottom = item.padding;
     }
-    apply_style(&mut resolved, &item.style);
     apply_theme(&mut resolved, theme);
+    apply_style(&mut resolved, &item.style);
     for state in active_states {
         if let Some(style) = item.states.get(*state) {
             apply_style(&mut resolved, style);
@@ -1181,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn style_cascade_uses_theme_then_user_item_then_state_override() {
+    fn style_cascade_uses_theme_plugin_item_then_user_item_then_state_override() {
         let config: Config = toml::from_str(
             "packages=[]\n[theme]\nforeground='#aaaaaa'\nbackground='#333333'\nitem_spacing=4\n[theme.font]\nfamily='Menlo'\nsize=12\n[items.\"clock.time\".style]\nforeground='#bbbbbb'\n[items.\"clock.time\".states.hover.style]\nbackground='#444444'\n",
         )
@@ -1196,11 +1196,71 @@ mod tests {
         );
         let normal = resolve_style(&config, "clock.time", &item, &[]).unwrap();
         assert_eq!(normal.foreground, "#bbbbbb");
-        assert_eq!(normal.background.as_deref(), Some("#333333"));
+        assert_eq!(normal.background.as_deref(), Some("#222222"));
         assert_eq!(normal.item_spacing, 4);
         assert_eq!(normal.font.as_ref().and_then(FontSpec::name), Some("Menlo"));
         let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
         assert_eq!(hover.background.as_deref(), Some("#444444"));
+    }
+
+    #[test]
+    fn plugin_typed_style_overrides_theme_but_user_item_style_still_wins() {
+        let config: Config = toml::from_str(
+            r#"packages=[]
+[theme]
+foreground='#aaaaaa'
+padding={left=6,right=6,top=2,bottom=2}
+[theme.icon_font]
+name='sketchybar-app-font'
+size=13
+[items.'clock.time'.style]
+foreground='#abcdef'
+"#,
+        )
+        .unwrap();
+        let mut item = item();
+        item.foreground = Some("#111111".into());
+        item.padding = 2;
+        item.style.foreground = Some("#222222".into());
+        item.style.padding = Some(Insets::Edges(InsetEdges {
+            left: Some(1),
+            right: Some(1),
+            top: Some(2),
+            bottom: Some(2),
+        }));
+        item.style.icon = Some(IconStyle {
+            font: Some(FontSpec::Detailed(FontDetails {
+                name: Some("JetBrainsMonoNF-Bold".into()),
+                size: Some(16),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let resolved = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        assert_eq!(resolved.foreground, "#abcdef");
+        assert_eq!(resolved.padding_left, 1);
+        assert_eq!(resolved.padding_top, 2);
+        assert_eq!(
+            resolved.icon_font.as_ref().and_then(FontSpec::name),
+            Some("JetBrainsMonoNF-Bold")
+        );
+        let no_user_override: Config = toml::from_str("packages=[]").unwrap();
+        let from_plugin = resolve_style(&no_user_override, "clock.time", &item, &[]).unwrap();
+        assert_eq!(from_plugin.foreground, "#222222");
+    }
+
+    #[test]
+    fn legacy_plugin_item_fields_remain_below_theme_defaults() {
+        let config: Config = toml::from_str(
+            "packages=[]\n[theme]\nforeground='#aaaaaa'\npadding={left=4,right=4,top=3,bottom=3}\n",
+        )
+        .unwrap();
+        let mut item = item();
+        item.foreground = Some("#111111".into());
+        item.padding = 6;
+        let resolved = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        assert_eq!(resolved.foreground, "#aaaaaa");
+        assert_eq!((resolved.padding_left, resolved.padding_top), (4, 3));
     }
 
     #[test]

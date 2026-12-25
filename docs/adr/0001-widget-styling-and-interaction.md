@@ -47,14 +47,14 @@ The schema stays finite and typed: typography, text and icon colors, background,
 
 User-facing style layers:
 
-1. Built-in host defaults.
-2. Plugin item style defaults.
-3. A selected user theme, including bar-wide defaults such as default font, icon font, text/background colors, item padding, and **item spacing** between adjacent items.
+1. Built-in host defaults and legacy plugin item fields (`foreground`, `background`, `padding`).
+2. A selected user theme, including bar-wide defaults such as default font, icon font, text/background colors, item padding, and **item spacing** between adjacent items.
+3. Plugin typed item `style` defaults.
 4. Plugin current-state style defaults.
 5. User base item style under `[items."<plugin>.<item>".style]`.
 6. User matching state styles under `[items."<plugin>.<item>".states.<state>.style]`.
 
-The user theme is the place for uniform visual choices, including item spacing between widgets, so plugins inherit a consistent look by default. The user’s ordinary item style overrides plugin state defaults, so changing padding does not require knowing a plugin’s semantic state names. A user state block is needed only to request a different appearance in that state. Multiple active states compose in host `hover`, host `pressed`, then plugin semantic state order; later matches win. A plugin’s normal appearance belongs in `style`; `states` is reserved for conditional differences rather than being used to hold always-on defaults. Plugin runtime updates may change item content and active state; they must not silently replace a user's chosen base style. Layout membership and order remain separate under `[layout]`.
+The user theme is the place for uniform visual choices, including item spacing between widgets, so plugins inherit a consistent look by default. Plugin typed `style` and current-state defaults apply after the theme so widget-specific fonts and padding survive global theme values. The user’s ordinary item style overrides all plugin defaults, so changing padding does not require knowing a plugin’s semantic state names. A user state block is needed only to request a different appearance in that state. Multiple active states compose in host `hover`, host `pressed`, then plugin semantic state order; later matches win. A plugin’s normal appearance belongs in `style`; `states` is reserved for conditional differences rather than being used to hold always-on defaults. Plugin runtime updates may change item content and active state; they must not silently replace a user's chosen base style. Layout membership and order remain separate under `[layout]`.
 
 **Theme storage (initial choice):** use `[theme]` and per-item/state sections `[items."<plugin>.<item>".style]` and `[items."<plugin>.<item>".states.<state>.style]` in the existing user config, avoiding another file and reload path. Moving the same schema to a separate `theme.toml` is deferred; if adopted later, the resolver and schema stay the same.
 

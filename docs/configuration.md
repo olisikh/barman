@@ -46,9 +46,9 @@ Run `barman config check` to validate packages, `barman config view [--toml|--js
 
 Barman items declare default style data; users override appearance globally with `[theme]`, then configure individual items under `[items."<plugin>.<item>"]`. An item’s ordinary appearance lives under `.style`; conditional appearance lives under `.states.<state>.style`. Layout membership and order are separate and always live under `[layout]`. The effective cascade is:
 
-`host/bar defaults -> plugin item style defaults -> user theme -> plugin current-state style defaults -> user item style -> user matching state styles`
+`host/bar defaults -> legacy plugin item fields (foreground/background/padding) -> user theme -> plugin typed item style and current-state defaults -> user item style -> user matching state styles`
 
-This means an ordinary user item style overrides a plugin’s state style: changing `[items."spotify.icon".style]` padding works without knowing which semantic state the plugin currently uses. A user state style is needed only to request a different appearance while that state is active. Multiple active states apply in `hover`, `pressed`, then plugin semantic state order; a later matching block overrides an earlier one.
+This means the user theme supplies bar-wide defaults for fields a plugin leaves unspecified, while a plugin’s explicit typed `style` and current-state styles preserve widget-specific fonts and padding. For example, Spotify’s control padding and workspace fonts survive a global theme padding or icon font. Widgets composed from multiple internal items should give those internal parts explicit plugin padding/font styles so global theme padding applies only to ordinary standalone items; a proper composite-widget grouping/per-leaf interaction model remains future work. An ordinary user item style overrides all plugin defaults, including plugin state styles: changing `[items."spotify.icon".style]` padding works without knowing which semantic state the plugin currently uses. A user state style is needed only to request a different appearance while that state is active. Multiple active states apply in `hover`, `pressed`, then plugin semantic state order; a later matching block overrides an earlier one.
 
 A plugin item can provide style defaults and named states:
 

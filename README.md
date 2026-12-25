@@ -1,5 +1,7 @@
 # Barman
 
+![Barman status bar hero](docs/hero.png)
+
 Barman is a Rust macOS status bar built around trusted Lua item packages. It loads local and supported Git packages, resolves declarative layouts, and renders live items in a native AppKit bar on the primary screen.
 
 **Project stage: pre-alpha.** Plugin APIs, configuration schema, and CLI commands may change incompatibly without version bumps or backward-compatibility layers; bundled plugins and docs are updated together.

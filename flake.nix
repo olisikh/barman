@@ -21,6 +21,17 @@
           export HOME="$TMPDIR"
         '';
 
+        # Keep the macOS TCC identity stable across Nix rebuilds. Without an
+        # explicit designated requirement, ad-hoc linker signatures fall back
+        # to a cdhash requirement, so every rebuilt binary prompts again for
+        # Apple Events access (for example Spotify automation).
+        postFixup = ''
+          /usr/bin/codesign --force --sign - \
+            --identifier com.olisikh.barman \
+            -r='designated => identifier "com.olisikh.barman"' \
+            "$out/bin/barman"
+        '';
+
         meta = {
           description = "A native Rust macOS status bar with Lua plugins";
           homepage = "https://github.com/olisikh/barman";

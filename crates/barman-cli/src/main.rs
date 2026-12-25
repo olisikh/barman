@@ -357,7 +357,13 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if args.is_empty() {
         return Err("usage: barman <config|plugin|server> [options]".into());
     }
-    let command = &args[0];
+    // Hidden convenience aliases; help and errors keep the singular command names.
+    let command = match args[0].as_str() {
+        "plugins" => "plugin",
+        "servers" => "server",
+        "configs" => "config",
+        other => other,
+    };
     if command == "plugin" {
         println!("{}", management::run(&args[1..])?);
         return Ok(());
@@ -1091,13 +1097,7 @@ mod tests {
 
     #[test]
     fn legacy_top_level_commands_are_rejected() {
-        for command in [
-            "status",
-            "plugins",
-            "reload",
-            "stop",
-            "install-launch-agent",
-        ] {
+        for command in ["status", "reload", "stop", "install-launch-agent"] {
             let error = run(vec![command.into()]).unwrap_err();
             assert_eq!(error, format!("unknown command `{command}`"));
         }

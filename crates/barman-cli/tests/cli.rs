@@ -765,3 +765,55 @@ fn plugin_update_creates_missing_user_config_without_touching_defaults() {
         "[bar]\nheight = 30\n"
     );
 }
+
+#[test]
+fn hidden_plural_command_aliases_keep_help_singular() {
+    let root = TempDir::new();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "packages = []\n").unwrap();
+
+    let plugins = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["plugins", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        plugins.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plugins.stderr)
+    );
+    assert!(String::from_utf8_lossy(&plugins.stdout).contains("all Git plugins are up to date"));
+
+    let configs = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["configs", "path", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        configs.status.success(),
+        "{}",
+        String::from_utf8_lossy(&configs.stderr)
+    );
+    assert!(String::from_utf8_lossy(&configs.stdout).contains("config.toml"));
+
+    let servers = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["servers", "help"])
+        .output()
+        .unwrap();
+    assert!(
+        servers.status.success(),
+        "{}",
+        String::from_utf8_lossy(&servers.stderr)
+    );
+    assert!(String::from_utf8_lossy(&servers.stdout).contains("usage: barman server <"));
+
+    let usage = Command::new(env!("CARGO_BIN_EXE_barman")).output().unwrap();
+    assert!(!usage.status.success());
+    let stderr = String::from_utf8_lossy(&usage.stderr);
+    assert!(
+        stderr.contains("usage: barman <config|plugin|server> [options]"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("plugins"), "{stderr}");
+    assert!(servers.status.success());
+    let server_help = String::from_utf8_lossy(&servers.stdout);
+    assert!(!server_help.contains("barman servers"), "{server_help}");
+}

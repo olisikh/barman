@@ -97,9 +97,20 @@ in
           fi
           /bin/ln -sfn "$seed" "$target"
           /usr/sbin/chown -h ${lib.escapeShellArg primaryUser} "$target"
-          /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u ${lib.escapeShellArg primaryUser})/com.barman.agent" 2>/dev/null || true
         fi
       ''}
+    '';
+
+    # Restart after launchd has installed the current plist and the defaults
+    # seed has been updated. This makes rebuilds pick up a new package binary,
+    # config seed, or default.toml change without manual `server restart`.
+    system.activationScripts.postActivation.text = lib.mkAfter ''
+      uid=$(/usr/bin/id -u ${lib.escapeShellArg primaryUser})
+      plist=${lib.escapeShellArg "${home}/Library/LaunchAgents/com.barman.agent.plist"}
+      if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+        /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1 || \
+          echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+      fi
     '';
   };
 }

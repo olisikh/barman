@@ -121,16 +121,23 @@ in
     system.activationScripts.postActivation.text = lib.mkAfter ''
       uid=$(/usr/bin/id -u ${lib.escapeShellArg primaryUser})
       plist=${lib.escapeShellArg "${home}/Library/LaunchAgents/com.barman.agent.plist"}
-      host_loaded=0
-      host_restarted=0
-      if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-        host_loaded=1
-        if /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-          host_restarted=1
-        else
-          echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+      ${if cfg.updatePluginsOnRebuild then ''
+        host_loaded=0
+        host_restarted=0
+        if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+          host_loaded=1
+          if /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+            host_restarted=1
+          else
+            echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+          fi
         fi
-      fi
+      '' else ''
+        if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+          /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1 || \
+            echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+        fi
+      ''}
       ${lib.optionalString cfg.updatePluginsOnRebuild ''
         barman() {
           /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- \

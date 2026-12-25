@@ -1062,6 +1062,27 @@ impl Prepared {
         Ok(indices)
     }
 
+    /// Group Git package indices by canonical repository key, preserving the
+    /// first occurrence order. One fetch/checkout per repository serves every
+    /// selected plugin from that source.
+    pub fn git_repositories(&self) -> Result<Vec<(String, Vec<usize>)>, String> {
+        let mut repositories: Vec<(String, Vec<usize>)> = Vec::new();
+        for index in self.git_indices()? {
+            let Source::Git { repo_key, .. } = source(&self.sources[index])? else {
+                unreachable!("git_indices only returns Git sources");
+            };
+            if let Some((_, indices)) = repositories
+                .iter_mut()
+                .find(|(key, _)| key == repo_key.as_ref())
+            {
+                indices.push(index);
+            } else {
+                repositories.push((repo_key.into_owned(), vec![index]));
+            }
+        }
+        Ok(repositories)
+    }
+
     /// Return the currently proposed lock revision for a Git package, if any.
     pub fn locked_revision(&self, index: usize) -> Option<String> {
         let source_value = self.sources.get(index)?;

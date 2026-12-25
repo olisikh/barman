@@ -228,45 +228,68 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
             None
         }
         Operation::UpdateAll => {
-            let git_indices = publication.git_indices()?;
-            if git_indices.is_empty() {
+            let repositories = publication.git_repositories()?;
+            if repositories.is_empty() {
                 packages::progress_message("No Git plugins to update; reloading configuration...");
             }
             let effective = proposed.effective_packages();
-            let total = git_indices.len();
-            for (position, index) in git_indices.into_iter().enumerate() {
-                let expected_id = effective
-                    .get(index)
-                    .and_then(|package| package.plugin_id.clone())
-                    .or_else(|| {
+            let total = repositories.len();
+            for (position, (repo_key, indices)) in repositories.into_iter().enumerate() {
+                let expected: Vec<_> = indices
+                    .iter()
+                    .map(|&index| {
+                        let expected_id = effective
+                            .get(index)
+                            .and_then(|package| package.plugin_id.clone())
+                            .or_else(|| {
+                                barman_core::load_manifest(
+                                    &publication.paths[index].join("plugin.toml"),
+                                )
+                                .ok()
+                                .map(|manifest| manifest.id)
+                            });
+                        let label = expected_id
+                            .clone()
+                            .unwrap_or_else(|| format!("package {}", index + 1));
+                        (index, expected_id, label)
+                    })
+                    .collect();
+                let first = indices[0];
+                let previous = publication.locked_revision(first);
+                if expected.len() == 1 {
+                    packages::progress_message(format!(
+                        "[{}/{}] Updating plugin `{}`...",
+                        position + 1,
+                        total,
+                        expected[0].2
+                    ));
+                } else {
+                    packages::progress_message(format!(
+                        "[{}/{}] Updating source `{repo_key}` ({} plugins)...",
+                        position + 1,
+                        total,
+                        expected.len()
+                    ));
+                }
+                publication.update_at(first)?;
+                updated_indices.extend(indices.iter().copied());
+                let current = publication.locked_revision(first);
+                for (_, _, label) in &expected {
+                    report_update_progress(label, previous.as_deref(), current.as_deref());
+                }
+                for (index, expected_id, label) in expected {
+                    let manifest =
                         barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
-                            .ok()
-                            .map(|manifest| manifest.id)
-                    });
-                let label = expected_id
-                    .clone()
-                    .unwrap_or_else(|| format!("package {}", index + 1));
-                let previous = publication.locked_revision(index);
-                packages::progress_message(format!(
-                    "[{}/{}] Updating plugin `{label}`...",
-                    position + 1,
-                    total
-                ));
-                publication.update_at(index)?;
-                updated_indices.push(index);
-                let current = publication.locked_revision(index);
-                report_update_progress(&label, previous.as_deref(), current.as_deref());
-                let manifest =
-                    barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
-                        .map_err(|e| {
+                            .map_err(|e| {
                             format!("cannot load updated plugin manifest for `{label}`: {e}")
                         })?;
-                if let Some(expected) = expected_id {
-                    if manifest.id != expected {
-                        return Err(format!(
-                            "updated plugin ID changed from `{expected}` to `{}`",
-                            manifest.id
-                        ));
+                    if let Some(expected) = expected_id {
+                        if manifest.id != expected {
+                            return Err(format!(
+                                "updated plugin ID changed from `{expected}` to `{}`",
+                                manifest.id
+                            ));
+                        }
                     }
                 }
             }
@@ -1750,6 +1773,119 @@ mod tests {
                     .unwrap()
                     .contains("v2"));
             }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_all_fetches_each_monorepo_source_once() {
+        use std::process::Command;
+        let fixture = Fixture::new();
+        let remotes = fixture.0.join("remotes");
+        fs::create_dir(&remotes).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let result = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        let remote = remotes.join("mono.git");
+        let work = fixture.0.join("work-mono");
+        fs::create_dir(&work).unwrap();
+        run(&fixture.0, &["init", "--bare", remote.to_str().unwrap()]);
+        run(&work, &["init"]);
+        run(&work, &["config", "user.email", "test@example.com"]);
+        run(&work, &["config", "user.name", "Test"]);
+        run(&work, &["branch", "-M", "main"]);
+        run(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        for name in ["one", "two"] {
+            let plugin = work.join("plugins").join(name);
+            fs::create_dir_all(&plugin).unwrap();
+            fs::write(
+                plugin.join("plugin.toml"),
+                format!("id='{name}'\nversion='1'\napi_version=1\n"),
+            )
+            .unwrap();
+            fs::write(
+                plugin.join("init.lua"),
+                "return {items={{id='item',content={type='text',text='v1'}}}}",
+            )
+            .unwrap();
+        }
+        run(&work, &["add", "."]);
+        run(&work, &["commit", "-m", "v1"]);
+        run(&work, &["push", "-u", "origin", "main"]);
+        run(
+            &fixture.0,
+            &[
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ],
+        );
+        fs::write(
+            fixture.config(),
+            "packages=[{source='git:github.com/test/mono',plugins=['one','two']}]\n[layout]\nleft=['one.item','two.item']\n",
+        )
+        .unwrap();
+        let rewrite_path = PathBuf::from(format!("{}/", remotes.display()));
+        packages::with_test_rewrite("https://github.com/test/", &rewrite_path, || {
+            prepare(&fixture.config(), &Operation::UpdateAll)
+                .unwrap()
+                .publication
+                .commit()
+                .unwrap();
+            for name in ["one", "two"] {
+                fs::write(
+                    work.join("plugins").join(name).join("init.lua"),
+                    "return {items={{id='item',content={type='text',text='v2'}}}}",
+                )
+                .unwrap();
+            }
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", "v2"]);
+            run(&work, &["push"]);
+            let progress_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let sink = std::sync::Arc::clone(&progress_lines);
+            let candidate = prepare_with_progress(
+                &fixture.config(),
+                &Operation::UpdateAll,
+                Some(std::sync::Arc::new(move |line: String| {
+                    sink.lock().unwrap().push(line);
+                })),
+                true,
+            )
+            .unwrap();
+            let progress = progress_lines.lock().unwrap().join("");
+            assert_eq!(progress.matches("Cloning ").count(), 1, "{progress}");
+            assert_eq!(progress.matches("$ git clone").count(), 1, "{progress}");
+            assert_eq!(progress.matches("$ git ls-remote").count(), 1, "{progress}");
+            assert!(
+                progress.contains("Updating source `git:github.com/test/mono` (2 plugins)"),
+                "{progress}"
+            );
+            for name in ["one", "two"] {
+                let package = candidate
+                    .inspection
+                    .report
+                    .packages
+                    .iter()
+                    .find(|p| p.id.as_deref() == Some(name))
+                    .unwrap();
+                assert_eq!(item_text(&package.items[0]), "v2");
+            }
+            candidate.publication.commit().unwrap();
         });
     }
 

@@ -495,15 +495,44 @@ pub(crate) fn apply_operation(
     }
 }
 
+fn format_plugin_updates(updates: &[packages::PluginUpdate]) -> String {
+    if updates.is_empty() {
+        return "all Git plugins are up to date\n".into();
+    }
+    let mut output = String::new();
+    for update in updates {
+        let latest = &update.latest[..update.latest.len().min(7)];
+        match &update.locked {
+            Some(locked) => {
+                let locked = &locked[..locked.len().min(7)];
+                output.push_str(&format!(
+                    "{}: update available ({} -> {})\n",
+                    update.source, locked, latest
+                ));
+            }
+            None => {
+                output.push_str(&format!(
+                    "{}: not pinned (remote {})\n",
+                    update.source, latest
+                ));
+            }
+        }
+    }
+    output.push_str(
+        "hint: run `barman plugin update` or `barman plugin update <plugin-id>` to update\n",
+    );
+    output
+}
+
 pub fn run(args: &[String]) -> Result<String, String> {
     let action = args
         .first()
-        .ok_or("usage: barman plugin <install SOURCE|remove ID|update [ID]> [options]")?;
+        .ok_or("usage: barman plugin <install SOURCE|remove ID|update [ID]|check> [options]")?;
     let argument = args
         .get(1)
-        .filter(|value| !(action == "update" && value.starts_with('-')))
+        .filter(|value| !((action == "update" || action == "check") && value.starts_with('-')))
         .cloned();
-    if argument.is_none() && action != "update" {
+    if argument.is_none() && action != "update" && action != "check" {
         return Err("plugin command requires a source or ID".into());
     }
     let mut config = None;
@@ -525,6 +554,15 @@ pub fn run(args: &[String]) -> Result<String, String> {
             value => return Err(format!("unknown argument `{value}`")),
         }
         index += 1;
+    }
+    if action == "check" {
+        if argument.is_some() || !widgets.is_empty() {
+            return Err("plugin check does not accept an ID or --widget".into());
+        }
+        let path = config.map(Ok).unwrap_or_else(crate::default_config)?;
+        let config = crate::layers::load(&path)?;
+        let updates = packages::check_updates(&path, &config.packages)?;
+        return Ok(format_plugin_updates(&updates));
     }
     let (operation, message) = match action.as_str() {
         "install" => (

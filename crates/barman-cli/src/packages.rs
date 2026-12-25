@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -75,27 +76,51 @@ struct LockedPackage {
 enum Source<'a> {
     Local(&'a str),
     Git {
-        declaration: &'a str,
+        declaration: Cow<'a, str>,
         owner: &'a str,
         repo: &'a str,
     },
 }
 
+fn github_parts<'a>(
+    value: &str,
+    owner: &'a str,
+    repo_suffix: &'a str,
+) -> Result<(&'a str, &'a str), String> {
+    if !safe_component(owner) {
+        return Err(format!("invalid Git package source: {value}"));
+    }
+    let repo = repo_suffix.strip_suffix(".git").unwrap_or(repo_suffix);
+    if !safe_component(repo) {
+        return Err(format!("invalid Git package source: {value}"));
+    }
+    Ok((owner, repo))
+}
+
 fn source(value: &str) -> Result<Source<'_>, String> {
+    if let Some(rest) = value.strip_prefix("github:") {
+        let parts: Vec<_> = rest.split('/').collect();
+        if parts.len() != 2 {
+            return Err(format!("invalid Git package source: {value}"));
+        }
+        let (owner, repo) = github_parts(value, parts[0], parts[1])?;
+        return Ok(Source::Git {
+            declaration: Cow::Owned(format!("git:github.com/{owner}/{repo}")),
+            owner,
+            repo,
+        });
+    }
     let Some(rest) = value.strip_prefix("git:") else {
         return Ok(Source::Local(value));
     };
     let parts: Vec<_> = rest.split('/').collect();
-    if parts.len() != 3 || parts[0] != "github.com" || !safe_component(parts[1]) {
+    if parts.len() != 3 || parts[0] != "github.com" {
         return Err(format!("invalid Git package source: {value}"));
     }
-    let repo = parts[2].strip_suffix(".git").unwrap_or(parts[2]);
-    if !safe_component(repo) {
-        return Err(format!("invalid Git package source: {value}"));
-    }
+    let (owner, repo) = github_parts(value, parts[1], parts[2])?;
     Ok(Source::Git {
-        declaration: value,
-        owner: parts[1],
+        declaration: Cow::Borrowed(value),
+        owner,
         repo,
     })
 }
@@ -381,7 +406,11 @@ pub fn check_updates(config_path: &Path, sources: &[String]) -> Result<Vec<Plugi
                 declaration,
                 owner,
                 repo,
-            } => git_sources.push((declaration.to_string(), owner.to_string(), repo.to_string())),
+            } => git_sources.push((
+                declaration.into_owned(),
+                owner.to_string(),
+                repo.to_string(),
+            )),
         }
     }
     if git_sources.is_empty() {
@@ -762,7 +791,10 @@ fn prepare_after_lock(
                 owner,
                 repo,
             } => {
-                let locked = lock.packages.get(declaration).map(|p| p.revision.clone());
+                let locked = lock
+                    .packages
+                    .get(declaration.as_ref())
+                    .map(|p| p.revision.clone());
                 let (path, revision) = match mode {
                     Mode::ReadOnly => {
                         let rev = locked
@@ -770,7 +802,7 @@ fn prepare_after_lock(
                         if !valid_revision(&rev) {
                             return Err(format!("invalid locked revision for {declaration}"));
                         }
-                        let path = checkout_path(&cache, declaration, &rev);
+                        let path = checkout_path(&cache, declaration.as_ref(), &rev);
                         verify_private_directory(&cache)?;
                         verify_private_directory(path.parent().ok_or("invalid checkout parent")?)?;
                         verify_checkout(&path, &rev)?;
@@ -781,7 +813,7 @@ fn prepare_after_lock(
                             if !valid_revision(&rev) {
                                 return Err(format!("invalid locked revision for {declaration}"));
                             }
-                            let path = checkout_path(&cache, declaration, &rev);
+                            let path = checkout_path(&cache, declaration.as_ref(), &rev);
                             verify_private_directory(&cache)?;
                             verify_private_directory(
                                 path.parent().ok_or("invalid checkout parent")?,
@@ -789,15 +821,15 @@ fn prepare_after_lock(
                             verify_checkout(&path, &rev)?;
                             (path, rev)
                         } else {
-                            fetch_checkout(&cache, declaration, owner, repo)?
+                            fetch_checkout(&cache, declaration.as_ref(), owner, repo)?
                         }
                     }
                     #[cfg(test)]
-                    Mode::Update => fetch_checkout(&cache, declaration, owner, repo)?,
+                    Mode::Update => fetch_checkout(&cache, declaration.as_ref(), owner, repo)?,
                 };
                 if mode != Mode::ReadOnly {
                     lock.packages.insert(
-                        declaration.to_string(),
+                        declaration.into_owned(),
                         LockedPackage {
                             revision: revision.clone(),
                         },
@@ -848,16 +880,21 @@ impl Prepared {
             .sources
             .get(index)
             .ok_or("package index is out of range")?;
-        let Source::Git { owner, repo, .. } = source(declaration)? else {
+        let Source::Git {
+            declaration: canonical,
+            owner,
+            repo,
+        } = source(declaration)?
+        else {
             return Err(format!(
                 "package `{declaration}` is local and cannot be Git-updated"
             ));
         };
         let (_, cache, _) = paths_for_config(&self.config_path)?;
-        let (path, revision) = fetch_checkout(&cache, declaration, owner, repo)?;
+        let (path, revision) = fetch_checkout(&cache, canonical.as_ref(), owner, repo)?;
         self.proposed_lock
             .packages
-            .insert(declaration.clone(), LockedPackage { revision });
+            .insert(canonical.into_owned(), LockedPackage { revision });
         *self
             .paths
             .get_mut(index)
@@ -1837,9 +1874,62 @@ mod tests {
             "git:github.com/../repo",
             "git:github.com/owner/../x",
             "git:github.com/owner/-x",
+            "github:olisikh",
+            "github:olisikh/../x",
+            "github:olisikh/-x",
+            "github:olisikh/calendar.barman/extra",
         ] {
             assert!(source(value).is_err(), "{value}");
         }
         assert!(matches!(source("--upload-pack=x"), Ok(Source::Local(_))));
+    }
+
+    #[test]
+    fn github_shorthand_canonicalizes_to_git_declaration() {
+        let parsed = source("github:olisikh/calendar.barman").unwrap();
+        match parsed {
+            Source::Git {
+                declaration,
+                owner,
+                repo,
+            } => {
+                assert_eq!(declaration, "git:github.com/olisikh/calendar.barman");
+                assert_eq!(owner, "olisikh");
+                assert_eq!(repo, "calendar.barman");
+            }
+            other => panic!("expected Git source, got {other:?}"),
+        }
+        let with_suffix = source("github:olisikh/calendar.barman.git").unwrap();
+        match with_suffix {
+            Source::Git {
+                declaration, repo, ..
+            } => {
+                assert_eq!(declaration, "git:github.com/olisikh/calendar.barman");
+                assert_eq!(repo, "calendar.barman");
+            }
+            other => panic!("expected Git source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn github_shorthand_prepares_and_locks_under_canonical_declaration() {
+        let fixture = Fixture::new();
+        let repo = fixture.repo();
+        Fixture::push(&repo, &fixture.0, "v1");
+        let _guard = RewriteGuard::new(&repo);
+        let sources = vec!["github:test/package".to_string()];
+        let staged = prepare(&fixture.config(), &sources, Mode::Install).unwrap();
+        staged.commit().unwrap();
+        let lock_path = paths_for_config(&fixture.config()).unwrap().0;
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        assert!(
+            lock.contains("[packages.\"git:github.com/test/package\"]"),
+            "{lock}"
+        );
+        let offline = prepare(&fixture.config(), &sources, Mode::ReadOnly).unwrap();
+        assert_eq!(offline.paths.len(), 1);
+        assert!(check_updates(&fixture.config(), &sources)
+            .unwrap()
+            .is_empty());
     }
 }

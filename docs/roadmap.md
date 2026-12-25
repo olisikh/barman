@@ -243,11 +243,9 @@ This milestone replaces root-level `rows`/flat item content fields with one smal
 
 ## 10. MVP hardening and daily-use trial — in progress
 
-<<<<<<< Updated upstream
 **AppKit binding migration:** implemented on `feature/objc2-migration`; review pending. `bar.rs` now uses `objc2` 0.6.5, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics`, and `objc2-quartz-core`; direct `cocoa` and `objc` dependencies were removed while retaining CoreText registration behind an audited CFURL/CFError FFI boundary. `cargo fmt --all -- --check`, `cargo test --workspace` (137 tests), and `cargo clippy --workspace --all-targets -- -D warnings` pass. The isolated host with nested text, an SF Symbol, a menu declaration, and valid/invalid font fixtures started, reported its plugin, reloaded through private IPC, and reported only the invalid font, with no host stderr errors beyond that fixture diagnostic. The installed host and its nine pinned Git plugins were then updated on this machine: `config check` passed, the LaunchAgent started, all nine plugins reported `running`, and a subsequent reload completed without errors. Live visual comparison and synthetic hover/click/menu verification remain unverified, as is an actual Rust 1.75 build. Plugin ports and daily-use acceptance remain separate unfinished work.
-=======
+
 **Porting evidence:** Local `cpu_memory`, `wifi`, and `codexbar` packages have deterministic fixtures and passed an isolated three-package `config check`; CPU/memory and Wi-Fi also passed `config view` with live samples. CodexBar parsed a live CLI snapshot, and a fixture-generated tick was validated through Barman's item deserializer. CodexBar still lacks the original live reset-time labels. None of these ports is published, installed, or visually verified in the live bar. Pomodoro's hover popup remains unsupported. Daily-use acceptance remains unverified.
->>>>>>> Stashed changes
 
 - Test display changes, sleep/wake, full-screen applications and spaces; decide the multi-display behavior required for MVP.
 - Measure startup, idle resource use and visible update latency with realistic plugins.
@@ -255,6 +253,13 @@ This milestone replaces root-level `rows`/flat item content fields with one smal
 - Document installation, configuration, plugin creation, troubleshooting and the trusted-plugin model; select and enforce a minimum macOS version.
 
 **Done when:** the user can disable SketchyBar and use Barman for an agreed basic setup, restart and log back in reliably, and recover from a broken plugin or config without losing the whole bar.
+
+## Hardening follow-ups
+
+- **Plugin update detection and hint** — detect pinned Git plugins whose remote HEAD advanced and tell the user how to update. **Implemented:** `barman plugin check` is read-only, reports pinned versus remote revisions and prints a `barman plugin update` hint without changing config, cache, or lockfile. Background/automatic update checks in the running host remain a future option.
+- **Persistent Spotify Automation access** — avoid repeatedly asking macOS for permission to control Spotify. **Implemented in the Spotify plugin:** removed short AppleScript timeouts that cancelled the first macOS permission prompt before it could be answered, so the prompt can be granted once and macOS remembers the approval. Remaining platform limitation: TCC may still prompt again if it treats a rebuilt ad-hoc-signed Barman binary as a new client after a Nix update.
+- **Immediate spaceman-workspaces feedback** — workspace clicks should update the bar in milliseconds instead of waiting for the next periodic refresh. **Implemented in the spaceman-workspaces plugin:** the click handler reconciles any completed pending action, immediately marks the clicked workspace active and clears other active workspace states across all items, and refreshes promptly after Spaceman confirms the switch. Remaining action latency is the external Spaceman switch itself; the bar no longer waits for it.
+- **Deferred:** pomodoro hover popup, live CodexBar reset countdown labels, richer native error history/popups, and optional stable code-signing identity for cross-rebuild TCC persistence.
 
 ## Later possibilities
 

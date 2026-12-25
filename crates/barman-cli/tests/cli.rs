@@ -734,3 +734,34 @@ fn plugin_check_reports_up_to_date_without_touching_state() {
     assert_eq!(fs::read_to_string(&config).unwrap(), "packages = []\n");
     assert!(!root.path().join(".config.toml.barman.lock").exists());
 }
+
+#[test]
+fn plugin_update_creates_missing_user_config_without_touching_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new();
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join(".config/barman")).unwrap();
+    let defaults = home.join(".config/barman/default.toml");
+    fs::write(&defaults, "[bar]\nheight = 30\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &home)
+        .args(["plugin", "update"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = home.join(".config/barman/config.toml");
+    assert_eq!(fs::read(&config).unwrap(), b"");
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(&defaults).unwrap(),
+        "[bar]\nheight = 30\n"
+    );
+}

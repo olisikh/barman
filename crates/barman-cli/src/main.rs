@@ -74,12 +74,16 @@ fn load_resolved_config(
     let defaults_bytes = layers::read_defaults(path)?;
     let config = layers::merge(user_bytes, defaults_bytes.as_deref(), path)?;
     barman_core::validate_bar_config(&config.bar).map_err(|error| error.to_string())?;
-    let prepared = if config
-        .packages
+    let effective = config.effective_packages();
+    let sources: Vec<String> = effective
+        .iter()
+        .map(|package| package.source.clone())
+        .collect();
+    let prepared = if sources
         .iter()
         .any(|source| packages::is_git_declaration(source))
     {
-        let prepared = packages::prepare(path, &config.packages, mode)?;
+        let prepared = packages::prepare(path, &sources, mode)?;
         if !prepared.matches_config(user_snapshot.as_deref(), defaults_bytes.as_deref()) {
             return Err("config changed while packages were being prepared".into());
         }
@@ -490,11 +494,12 @@ fn inspect_config_with_paths(
     config_path: &Path,
     package_paths: Option<&[PathBuf]>,
 ) -> Inspection {
-    let mut slots: Vec<_> = config
-        .packages
+    let effective = config.effective_packages();
+    let mut slots: Vec<_> = effective
         .iter()
         .enumerate()
-        .map(|(index, configured_path)| {
+        .map(|(index, package)| {
+            let configured_path = &package.source;
             match match package_paths {
                 Some(paths) => paths.get(index).cloned().ok_or_else(|| {
                     format!("missing resolved path for package `{configured_path}`")
@@ -513,14 +518,34 @@ fn inspect_config_with_paths(
                 },
                 Ok(local_path) => match barman_core::load_manifest(&local_path.join("plugin.toml"))
                 {
-                    Ok(manifest) => PackageSlot {
-                        id: Some(manifest.id.clone()),
-                        path: local_path.display().to_string(),
-                        local_path: Some(local_path),
-                        manifest: Some(manifest),
-                        error: None,
-                        items: Vec::new(),
-                    },
+                    Ok(manifest) => {
+                        let declared_id = manifest.id.clone();
+                        if let Some(expected) = &package.plugin_id {
+                            if declared_id != *expected {
+                                let manifest_path = local_path.join("plugin.toml");
+                                let message = format!(
+                                    "plugin selected as `{expected}` declared ID `{declared_id}` at {}",
+                                    manifest_path.display()
+                                );
+                                return PackageSlot {
+                                    id: Some(declared_id),
+                                    path: local_path.display().to_string(),
+                                    local_path: Some(local_path),
+                                    manifest: Some(manifest),
+                                    error: Some(message),
+                                    items: Vec::new(),
+                                };
+                            }
+                        }
+                        PackageSlot {
+                            id: Some(declared_id),
+                            path: local_path.display().to_string(),
+                            local_path: Some(local_path),
+                            manifest: Some(manifest),
+                            error: None,
+                            items: Vec::new(),
+                        }
+                    }
                     Err(error) => {
                         let manifest_path = local_path.join("plugin.toml");
                         PackageSlot {

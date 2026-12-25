@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::changeset::LayoutMoveTarget;
 use crate::{changeset::Changeset, packages, Config, Inspection};
+use barman_core::PackageSpec;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -88,14 +89,65 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
         packages::progress_message("Preparing plugin update...");
     }
     let mut changes = Changeset::parse(text)?;
+    let mut install_plan: Option<(usize, Option<String>)> = None;
     match operation {
         Operation::Install { source, .. } => {
             if source.is_empty() {
                 return Err("package source must not be empty".into());
             }
-            changes.set_packages(&old_config.packages)?;
             changes.set_layout(&old_config.layout)?;
-            changes.add_package(source)?;
+            let mut package_specs = old_config.packages.clone();
+            let target = match packages::classify_install_source(source)? {
+                packages::InstallSource::Single(single) => {
+                    if package_specs.iter().any(
+                        |spec| matches!(spec, PackageSpec::Single(existing) if existing == &single),
+                    ) {
+                        return Err(format!("package `{single}` is already declared"));
+                    }
+                    package_specs.push(PackageSpec::Single(single));
+                    (package_specs.len() - 1, None)
+                }
+                packages::InstallSource::Collection { source, plugin_id } => {
+                    let repo_key = packages::repo_key_of_source(&source)?;
+                    let existing = package_specs.iter().position(|spec| match spec {
+                        PackageSpec::Collection {
+                            source: existing, ..
+                        } => {
+                            existing.trim_end_matches('/') == source.trim_end_matches('/')
+                                || (repo_key.is_some()
+                                    && packages::repo_key_of_source(existing).ok().flatten()
+                                        == repo_key)
+                        }
+                        _ => false,
+                    });
+                    let spec_index = match existing {
+                        Some(index) => {
+                            match &mut package_specs[index] {
+                                PackageSpec::Collection { plugins, .. } => {
+                                    if plugins.contains(&plugin_id) {
+                                        return Err(format!(
+                                            "collection `{source}` already selects plugin `{plugin_id}`"
+                                        ));
+                                    }
+                                    plugins.push(plugin_id.clone());
+                                }
+                                _ => unreachable!("existing spec was a collection"),
+                            }
+                            index
+                        }
+                        None => {
+                            package_specs.push(PackageSpec::Collection {
+                                source,
+                                plugins: vec![plugin_id.clone()],
+                            });
+                            package_specs.len() - 1
+                        }
+                    };
+                    (spec_index, Some(plugin_id))
+                }
+            };
+            changes.set_packages(&package_specs)?;
+            install_plan = Some(target);
         }
         Operation::LayoutMove { item, target } => {
             changes.set_layout(&old_config.layout)?;
@@ -112,15 +164,30 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     }
     let proposed_text = changes.render();
     let proposed = crate::layers::merge(proposed_text.as_bytes(), defaults.as_deref(), path)?;
-    let mut publication = packages::prepare(path, &proposed.packages, packages::Mode::Install)?;
+    let proposed_sources: Vec<String> = proposed
+        .effective_packages()
+        .into_iter()
+        .map(|package| package.source)
+        .collect();
+    let mut publication = packages::prepare(path, &proposed_sources, packages::Mode::Install)?;
     if !publication.matches_config(original_snapshot.as_deref(), defaults.as_deref()) {
         return Err("config changed while the candidate was being prepared".into());
     }
     let seed = match operation {
         Operation::Install { .. } => {
+            let (target_spec, target_plugin) =
+                install_plan.as_ref().ok_or("install target is missing")?;
+            let effective = proposed.effective_packages();
+            let target_index = effective
+                .iter()
+                .position(|package| {
+                    package.spec_index == *target_spec
+                        && package.plugin_id.as_deref() == target_plugin.as_deref()
+                })
+                .ok_or("new package path is missing")?;
             let added_path = publication
                 .paths
-                .last()
+                .get(target_index)
                 .ok_or("new package path is missing")?;
             let manifest = barman_core::load_manifest(&added_path.join("plugin.toml"))
                 .map_err(|e| format!("cannot load new plugin manifest: {e}"))?;
@@ -186,9 +253,29 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
             let old_inspection =
                 crate::inspect_config_with_paths(&old_config, path, Some(&publication.paths));
             let owned = owned_layout_items(id, &old_config, &manifests, &old_inspection)?;
+            let effective = old_config.effective_packages();
+            let package = effective
+                .get(index)
+                .ok_or("removed plugin is missing from the package plan")?;
+            let mut package_specs = old_config.packages.clone();
+            let remove_spec = match package_specs.get_mut(package.spec_index) {
+                Some(PackageSpec::Single(_)) => true,
+                Some(PackageSpec::Collection { plugins, .. }) => {
+                    let selected = package
+                        .plugin_id
+                        .as_deref()
+                        .ok_or("collection plugin selection is missing")?;
+                    plugins.retain(|plugin| plugin != selected);
+                    plugins.is_empty()
+                }
+                None => return Err("removed plugin package spec is missing".into()),
+            };
+            if remove_spec {
+                package_specs.remove(package.spec_index);
+            }
+            changes.set_packages(&package_specs)?;
             changes.remove_plugin(id, &owned)?;
-            changes.remove_package(&old_config.packages[index])?;
-            publication.paths.remove(index);
+            publication.remove_package(index);
             None
         }
     };
@@ -663,7 +750,12 @@ pub fn run(args: &[String]) -> Result<String, String> {
         }
         let path = config.map(Ok).unwrap_or_else(crate::default_config)?;
         let config = crate::layers::load(&path)?;
-        let updates = packages::check_updates(&path, &config.packages)?;
+        let sources: Vec<String> = config
+            .effective_packages()
+            .into_iter()
+            .map(|package| package.source)
+            .collect();
+        let updates = packages::check_updates(&path, &sources)?;
         return Ok(format_plugin_updates(&updates));
     }
     let (operation, message) = match action.as_str() {
@@ -777,7 +869,7 @@ mod tests {
         assert!(text.contains("# retain"));
         assert!(text.contains("# packages"));
         let config: Config = toml::from_str(&text).unwrap();
-        assert_eq!(config.packages, ["clock"]);
+        assert_eq!(config.packages, [PackageSpec::Single("clock".into())]);
         assert_eq!(
             config.plugins["clock"]["format"].as_str(),
             Some("suggested")
@@ -971,7 +1063,7 @@ mod tests {
         std::fs::write(&path, "# retain\n").unwrap();
 
         let inherited = crate::layers::load(&path).unwrap();
-        assert_eq!(inherited.packages, ["clock"]);
+        assert_eq!(inherited.packages, [PackageSpec::Single("clock".into())]);
         assert_eq!(inherited.layout.left, ["clock.time"]);
         assert!(inherited.layered_defaults.style.contains("clock.time"));
 
@@ -985,7 +1077,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(moved.config.packages, ["clock"]);
+        assert_eq!(moved.config.packages, [PackageSpec::Single("clock".into())]);
         assert_eq!(moved.config.layout.left, Vec::<String>::new());
         assert_eq!(moved.config.layout.right, ["clock.time"]);
         moved.publication.commit().unwrap();
@@ -1014,7 +1106,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(installed.config.packages, ["clock", "other"]);
+        assert_eq!(
+            installed.config.packages,
+            [
+                PackageSpec::Single("clock".into()),
+                PackageSpec::Single("other".into())
+            ]
+        );
         assert_eq!(installed.config.layout.left, ["other.one"]);
         assert_eq!(installed.config.layout.right, ["clock.time"]);
         installed.publication.commit().unwrap();
@@ -1029,7 +1127,10 @@ mod tests {
         assert_eq!(packages, ["clock", "other"]);
 
         let removed = prepare(&path, &Operation::Remove { id: "clock".into() }).unwrap();
-        assert_eq!(removed.config.packages, ["other"]);
+        assert_eq!(
+            removed.config.packages,
+            [PackageSpec::Single("other".into())]
+        );
         assert_eq!(removed.config.layout.left, ["other.one"]);
         assert!(removed.config.layout.right.is_empty());
         removed.publication.commit().unwrap();
@@ -1063,7 +1164,7 @@ mod tests {
         candidate.publication.commit().unwrap();
         let output = fs::read_to_string(fixture.config()).unwrap();
         let parsed: Config = toml::from_str(&output).unwrap();
-        assert_eq!(parsed.packages, ["other"]);
+        assert_eq!(parsed.packages, [PackageSpec::Single("other".into())]);
         assert!(!parsed.plugins.contains_key("clock"));
         assert_eq!(parsed.plugins["clock.extra"]["keep"].as_bool(), Some(true));
         assert_eq!(parsed.layout.left, ["clock.extra.widget"]);
@@ -1566,5 +1667,152 @@ mod tests {
             b"cached audio",
             "plugin removal must not delete the plugin cache directory"
         );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn monorepo_collection_installs_updates_and_removes_selected_plugins() {
+        use std::process::Command;
+        let fixture = Fixture::new();
+        let repo = fixture.0.join("monorepo.git");
+        let work = fixture.0.join("monorepo-work");
+        fs::create_dir(&work).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&fixture.0, &["init", "--bare", repo.to_str().unwrap()]);
+        run(&work, &["init"]);
+        run(&work, &["config", "user.email", "test@example.com"]);
+        run(&work, &["config", "user.name", "Test"]);
+        run(&work, &["branch", "-M", "main"]);
+        run(&work, &["remote", "add", "origin", repo.to_str().unwrap()]);
+        for (id, text) in [("one", "v1-one"), ("two", "v1-two")] {
+            let dir = work.join("plugins").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("plugin.toml"),
+                format!("id='{id}'\nversion='1'\napi_version=1\n"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("init.lua"),
+                format!("return {{items={{{{id='item',content={{type='text',text='{text}'}}}}}}}}"),
+            )
+            .unwrap();
+        }
+        let push = |message: &str| {
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", message]);
+            run(&work, &["push", "-u", "origin", "main"]);
+        };
+        push("v1");
+        run(
+            &fixture.0,
+            &[
+                "--git-dir",
+                repo.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ],
+        );
+        packages::with_test_rewrite("https://github.com/test/monorepo.git", &repo, || {
+            let first = Operation::Install {
+                source: "github:test/monorepo/plugins/one".into(),
+                widgets: Vec::new(),
+            };
+            let candidate = prepare(&fixture.config(), &first).unwrap();
+            candidate.publication.commit().unwrap();
+            let config = fs::read_to_string(fixture.config()).unwrap();
+            let parsed: Config = toml::from_str(&config).unwrap();
+            assert_eq!(
+                parsed.packages,
+                [PackageSpec::Collection {
+                    source: "github:test/monorepo".into(),
+                    plugins: vec!["one".into()],
+                }]
+            );
+            let lock_path = fixture.0.join(".config.toml.barman.lock");
+            let lock = fs::read_to_string(&lock_path).unwrap();
+            assert!(
+                lock.contains("[packages.\"git:github.com/test/monorepo\"]"),
+                "{lock}"
+            );
+
+            let second = Operation::Install {
+                source: "github:test/monorepo/plugins/two".into(),
+                widgets: Vec::new(),
+            };
+            let candidate = prepare(&fixture.config(), &second).unwrap();
+            assert_eq!(
+                candidate.config.packages,
+                [PackageSpec::Collection {
+                    source: "github:test/monorepo".into(),
+                    plugins: vec!["one".into(), "two".into()],
+                }]
+            );
+            candidate.publication.commit().unwrap();
+            let lock = fs::read_to_string(&lock_path).unwrap();
+            assert_eq!(lock.matches("[packages.").count(), 1, "{lock}");
+
+            for (id, text) in [("one", "v2-one"), ("two", "v2-two")] {
+                let dir = work.join("plugins").join(id);
+                fs::write(
+                    dir.join("init.lua"),
+                    format!(
+                        "return {{items={{{{id='item',content={{type='text',text='{text}'}}}}}}}}"
+                    ),
+                )
+                .unwrap();
+            }
+            push("v2");
+            let candidate =
+                prepare(&fixture.config(), &Operation::Update { id: "one".into() }).unwrap();
+            let texts: Vec<_> = candidate
+                .inspection
+                .report
+                .packages
+                .iter()
+                .map(|package| item_text(&package.items[0]))
+                .collect();
+            assert_eq!(texts, ["v2-one", "v2-two"]);
+            candidate.publication.commit().unwrap();
+            let lock_v2 = fs::read_to_string(&lock_path).unwrap();
+            assert_ne!(lock_v2, lock);
+
+            let removed =
+                prepare(&fixture.config(), &Operation::Remove { id: "one".into() }).unwrap();
+            assert_eq!(
+                removed.config.packages,
+                [PackageSpec::Collection {
+                    source: "github:test/monorepo".into(),
+                    plugins: vec!["two".into()],
+                }]
+            );
+            assert_eq!(removed.config.layout.right, ["two.item"]);
+            assert_eq!(removed.inspection.report.packages.len(), 1);
+            removed.publication.commit().unwrap();
+            let parsed: Config =
+                toml::from_str(&fs::read_to_string(fixture.config()).unwrap()).unwrap();
+            assert_eq!(
+                parsed.packages,
+                [PackageSpec::Collection {
+                    source: "github:test/monorepo".into(),
+                    plugins: vec!["two".into()],
+                }]
+            );
+
+            let last = prepare(&fixture.config(), &Operation::Remove { id: "two".into() }).unwrap();
+            assert!(last.config.packages.is_empty());
+            last.publication.commit().unwrap();
+        });
     }
 }

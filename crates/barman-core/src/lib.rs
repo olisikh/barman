@@ -18,11 +18,148 @@ pub struct LayeredDefaults {
     pub style: HashSet<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum PackageSpec {
+    Single(String),
+    Collection {
+        source: String,
+        plugins: Vec<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for PackageSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PackageVisitor;
+        impl<'de> serde::de::Visitor<'de> for PackageVisitor {
+            type Value = PackageSpec;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a package source string or a table with source and plugins")
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(PackageSpec::Single(value.to_string()))
+            }
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(PackageSpec::Single(value))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut source: Option<String> = None;
+                let mut plugins: Option<Vec<String>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "source" => {
+                            if source.replace(map.next_value()?).is_some() {
+                                return Err(serde::de::Error::duplicate_field("source"));
+                            }
+                        }
+                        "plugins" => {
+                            if plugins.replace(map.next_value()?).is_some() {
+                                return Err(serde::de::Error::duplicate_field("plugins"));
+                            }
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["source", "plugins"],
+                            ));
+                        }
+                    }
+                }
+                let source = source.ok_or_else(|| serde::de::Error::missing_field("source"))?;
+                let plugins = plugins.ok_or_else(|| serde::de::Error::missing_field("plugins"))?;
+                validate_collection(&source, &plugins).map_err(serde::de::Error::custom)?;
+                Ok(PackageSpec::Collection { source, plugins })
+            }
+        }
+        deserializer.deserialize_any(PackageVisitor)
+    }
+}
+
+fn valid_plugin_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.starts_with('-')
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        })
+}
+
+fn validate_collection(source: &str, plugins: &[String]) -> Result<(), String> {
+    if source.trim().is_empty() {
+        return Err("collection package source must not be empty".into());
+    }
+    if plugins.is_empty() {
+        return Err(format!(
+            "collection package `{source}` must select at least one plugin"
+        ));
+    }
+    let mut seen = HashSet::new();
+    for plugin in plugins {
+        if !valid_plugin_component(plugin) {
+            return Err(format!(
+                "collection package `{source}` has invalid plugin ID `{plugin}`"
+            ));
+        }
+        if !seen.insert(plugin.as_str()) {
+            return Err(format!(
+                "collection package `{source}` selects plugin `{plugin}` more than once"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectivePackage {
+    pub spec_index: usize,
+    pub source: String,
+    pub plugin_id: Option<String>,
+}
+
+impl Config {
+    pub fn effective_packages(&self) -> Vec<EffectivePackage> {
+        let mut effective = Vec::new();
+        for (spec_index, spec) in self.packages.iter().enumerate() {
+            match spec {
+                PackageSpec::Single(source) => effective.push(EffectivePackage {
+                    spec_index,
+                    source: source.clone(),
+                    plugin_id: None,
+                }),
+                PackageSpec::Collection { source, plugins } => {
+                    let root = source.trim_end_matches('/');
+                    for plugin in plugins {
+                        effective.push(EffectivePackage {
+                            spec_index,
+                            source: format!("{root}/plugins/{plugin}"),
+                            plugin_id: Some(plugin.clone()),
+                        });
+                    }
+                }
+            }
+        }
+        effective
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
-    pub packages: Vec<String>,
+    pub packages: Vec<PackageSpec>,
     #[serde(default)]
     pub plugins: BTreeMap<String, toml::Value>,
     #[serde(default)]
@@ -412,6 +549,41 @@ pub fn validate_layout(layout: &Layout, items: &[(String, Item)]) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_package_specs_expand_to_plugin_subpaths() {
+        let config: Config = toml::from_str(
+            "packages = [\"~/local\", { source = \"github:olisikh/barman-plugins\", plugins = [\"calendar\", \"spotify\"] }]\n",
+        )
+        .unwrap();
+        let effective = config.effective_packages();
+        assert_eq!(effective.len(), 3);
+        assert_eq!(effective[0].spec_index, 0);
+        assert_eq!(effective[0].source, "~/local");
+        assert_eq!(effective[1].spec_index, 1);
+        assert_eq!(
+            effective[1].source,
+            "github:olisikh/barman-plugins/plugins/calendar"
+        );
+        assert_eq!(effective[1].plugin_id.as_deref(), Some("calendar"));
+        assert_eq!(
+            effective[2].source,
+            "github:olisikh/barman-plugins/plugins/spotify"
+        );
+    }
+
+    #[test]
+    fn collection_package_specs_reject_invalid_selections() {
+        for input in [
+            "packages = [{ source = \"github:x/y\", plugins = [] }]\n",
+            "packages = [{ source = \"github:x/y\", plugins = [\"a\", \"a\"] }]\n",
+            "packages = [{ source = \"github:x/y\", plugins = [\"../a\"] }]\n",
+            "packages = [{ source = \"\", plugins = [\"a\"] }]\n",
+            "packages = [{ source = \"github:x/y\", plugins = [\"a\"], extra = 1 }]\n",
+        ] {
+            assert!(toml::from_str::<Config>(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn animation_interval_is_reserved_in_defaults_and_requires_minimum_integer() {

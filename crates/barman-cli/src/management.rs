@@ -1808,7 +1808,7 @@ mod tests {
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
         for name in ["one", "two"] {
-            let plugin = work.join("plugins").join(name);
+            let plugin = work.join(name);
             fs::create_dir_all(&plugin).unwrap();
             fs::write(
                 plugin.join("plugin.toml"),
@@ -1848,7 +1848,7 @@ mod tests {
                 .unwrap();
             for name in ["one", "two"] {
                 fs::write(
-                    work.join("plugins").join(name).join("init.lua"),
+                    work.join(name).join("init.lua"),
                     "return {items={{id='item',content={type='text',text='v2'}}}}",
                 )
                 .unwrap();
@@ -2050,7 +2050,7 @@ mod tests {
         run(&work, &["branch", "-M", "main"]);
         run(&work, &["remote", "add", "origin", repo.to_str().unwrap()]);
         for (id, text) in [("one", "v1-one"), ("two", "v1-two")] {
-            let dir = work.join("plugins").join(id);
+            let dir = work.join(id);
             fs::create_dir_all(&dir).unwrap();
             fs::write(
                 dir.join("plugin.toml"),
@@ -2081,7 +2081,7 @@ mod tests {
         );
         packages::with_test_rewrite("https://github.com/test/monorepo.git", &repo, || {
             let first = Operation::Install {
-                source: "github:test/monorepo/plugins/one".into(),
+                source: "github:test/monorepo/one".into(),
                 widgets: Vec::new(),
             };
             let candidate = prepare(&fixture.config(), &first).unwrap();
@@ -2103,7 +2103,7 @@ mod tests {
             );
 
             let second = Operation::Install {
-                source: "github:test/monorepo/plugins/two".into(),
+                source: "github:test/monorepo/two".into(),
                 widgets: Vec::new(),
             };
             let candidate = prepare(&fixture.config(), &second).unwrap();
@@ -2119,7 +2119,7 @@ mod tests {
             assert_eq!(lock.matches("[packages.").count(), 1, "{lock}");
 
             for (id, text) in [("one", "v2-one"), ("two", "v2-two")] {
-                let dir = work.join("plugins").join(id);
+                let dir = work.join(id);
                 fs::write(
                     dir.join("init.lua"),
                     format!(

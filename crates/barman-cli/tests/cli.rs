@@ -874,7 +874,7 @@ fn collection_package_config_check_resolves_selected_local_plugins() {
     let root = TempDir::new();
     let monorepo = root.path().join("monorepo");
     for id in ["one", "two"] {
-        let dir = monorepo.join("plugins").join(id);
+        let dir = monorepo.join(id);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("plugin.toml"),

@@ -210,8 +210,9 @@ pub enum InstallSource {
 }
 
 /// Convert an explicit `plugin install SOURCE` into the config entry form.
-/// A subpath shaped like `<repo>/plugins/<id>` becomes a collection selection
-/// (`{ source = "<repo>", plugins = ["<id>"] }`); everything else stays single.
+/// A single-component Git subpath like `<repo>/<id>` becomes a collection
+/// selection (`{ source = "<repo>", plugins = ["<id>"] }`); deeper subpaths
+/// and repository roots stay single package declarations.
 pub fn classify_install_source(value: &str) -> Result<InstallSource, String> {
     match source(value)? {
         Source::Local(_) => Ok(InstallSource::Single(value.to_string())),
@@ -220,10 +221,10 @@ pub fn classify_install_source(value: &str) -> Result<InstallSource, String> {
             subdir,
             ..
         } => {
-            if subdir.len() == 2 && subdir[0] == "plugins" {
+            if subdir.len() == 1 {
                 Ok(InstallSource::Collection {
                     source: root_source.into_owned(),
-                    plugin_id: subdir[1].to_string(),
+                    plugin_id: subdir[0].to_string(),
                 })
             } else {
                 Ok(InstallSource::Single(value.to_string()))
@@ -2197,7 +2198,7 @@ mod tests {
             }
             other => panic!("expected Git source, got {other:?}"),
         }
-        let monorepo = source("github:olisikh/barman-plugins/plugins/calendar").unwrap();
+        let monorepo = source("github:olisikh/barman-plugins/calendar").unwrap();
         match monorepo {
             Source::Git {
                 repo_key,
@@ -2207,7 +2208,7 @@ mod tests {
             } => {
                 assert_eq!(repo_key, "git:github.com/olisikh/barman-plugins");
                 assert_eq!(root_source, "github:olisikh/barman-plugins");
-                assert_eq!(subdir, ["plugins", "calendar"]);
+                assert_eq!(subdir, ["calendar"]);
             }
             other => panic!("expected Git source, got {other:?}"),
         }

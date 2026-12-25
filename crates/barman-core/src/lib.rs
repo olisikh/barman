@@ -144,7 +144,7 @@ impl Config {
                     for plugin in plugins {
                         effective.push(EffectivePackage {
                             spec_index,
-                            source: format!("{root}/plugins/{plugin}"),
+                            source: format!("{root}/{plugin}"),
                             plugin_id: Some(plugin.clone()),
                         });
                     }
@@ -563,13 +563,10 @@ mod tests {
         assert_eq!(effective[1].spec_index, 1);
         assert_eq!(
             effective[1].source,
-            "github:olisikh/barman-plugins/plugins/calendar"
+            "github:olisikh/barman-plugins/calendar"
         );
         assert_eq!(effective[1].plugin_id.as_deref(), Some("calendar"));
-        assert_eq!(
-            effective[2].source,
-            "github:olisikh/barman-plugins/plugins/spotify"
-        );
+        assert_eq!(effective[2].source, "github:olisikh/barman-plugins/spotify");
     }
 
     #[test]

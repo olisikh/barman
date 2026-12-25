@@ -117,12 +117,12 @@ Plugins can bundle read-only assets in their package and write or download files
 Add a GitHub repository alongside any existing local packages:
 
 ```toml
-packages = ["~/plugins/clock", "git:github.com/OWNER/REPOSITORY"]
+packages = ["~/plugins/clock", "github:OWNER/REPOSITORY"]
 ```
 
 Run `barman server reload` to install a newly declared Git package and apply the configuration. Foreground startup also installs a newly declared source. Barman records the resolved Git HEAD revision in `.<config-filename>.barman.lock` beside the config and stores checkouts in `.<config-filename>.barman-packages/`. Subsequent starts and reloads use that locked checkout offline; they do not automatically advance it. If the locked checkout is missing, has a different HEAD, or has detectable tracked or non-ignored untracked changes, Barman reports an error instead of silently selecting a different revision. This check is not tamper-proof. `config check` and `config view` do not install missing packages; reload or start first.
 
-Supported Git sources use `git:github.com/OWNER/REPOSITORY` (an optional `.git` suffix is accepted), HTTPS and a `git` executable on `PATH`. Public repositories need no authentication. Barman invokes `git` without any external credential helper or authentication shim; private repositories are not authenticated by Barman and fail to load if Git cannot fetch them, leaving the candidate unloaded. Branch or tag selection is not supported. Git subprocesses do not inherit `GIT_*`, global or system Git configuration; configured credential helpers and URL rewrites are unavailable. The config's parent directory must be owned by the current user and not group- or world-writable. Removing a declaration and reloading hides the package; cached revisions and old lock entries are not automatically removed.
+Supported Git sources use the `github:OWNER/REPOSITORY` shorthand or `git:github.com/OWNER/REPOSITORY` (an optional `.git` suffix is accepted). The shorthand is equivalent and uses the canonical `git:github.com/OWNER/REPOSITORY` key in the package lockfile and cache. Sources use HTTPS and a `git` executable on `PATH`. Public repositories need no authentication. Barman invokes `git` without any external credential helper or authentication shim; private repositories are not authenticated by Barman and fail to load if Git cannot fetch them, leaving the candidate unloaded. Branch or tag selection is not supported. Git subprocesses do not inherit `GIT_*`, global or system Git configuration; configured credential helpers and URL rewrites are unavailable. The config's parent directory must be owned by the current user and not group- or world-writable. Removing a declaration and reloading hides the package; cached revisions and old lock entries are not automatically removed.
 
 ## Config commands
 
@@ -154,7 +154,7 @@ All commands accept `--config PATH` or `-c PATH`. `config path`, `config show`, 
 
 ```sh
 barman plugin install ~/plugins/clock
-barman plugin install git:github.com/OWNER/REPOSITORY
+barman plugin install github:OWNER/REPOSITORY
 barman plugin install ~/plugins/clock --widget time=right
 barman plugin update                  # all declared Git plugins
 barman plugin update clock            # one Git plugin
@@ -169,6 +169,8 @@ All commands accept `--config PATH` or `-c PATH`. The user config may be absent;
 `remove` takes the manifest ID, removes its package entry, settings, style overrides and layout references, and leaves source directories and cached checkouts intact. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported. When `default.toml` is present, package/layout mutations first copy the effective packages/layout into `config.toml` so later defaults changes do not silently undo explicit user changes; settings and style overrides belonging only to the defaults layer are ignored once their package is removed.
 
 `plugin check` is read-only: it queries the remote HEAD for each declared Git plugin, compares it with the pinned lockfile revision, and lists available updates with a hint to run `barman plugin update` or `barman plugin update <plugin-id>`. It does not modify the config, package cache, or lockfile, and it does not run automatically in the background. Local packages are ignored; network or Git errors are reported normally.
+
+When no user `config.toml` exists, mutating plugin commands including `plugin update` create an empty private `config.toml` while leaving `default.toml` as the baseline, so the managed user file exists for later CLI edits.
 
 `config layout select` replaces the target plugin's explicit selection with the supplied `--widget` placements; with no `--widget`, all of its layout entries are removed. `config layout move` changes order explicitly and preserves all other entries. Invalid widget IDs, duplicates, malformed suggestions and invalid candidates are rejected before publication. Plugin `update` never silently reorders layout; new unplaced items are unreported until selected, and a removed item still referenced by `[layout]` rejects validation until the user updates the layout.
 

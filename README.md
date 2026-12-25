@@ -39,7 +39,7 @@ barman server install --config ~/.config/barman/config.toml
 
 `server start` works without an installed LaunchAgent by starting a detached per-user host for this session; it does not enable login startup. After `server install`, `server start` loads the LaunchAgent in the current `gui/UID` domain; `server stop` unloads it, and `server restart` stops then starts it. The generated plist uses `RunAtLoad` and `KeepAlive=false`. See [server operations](docs/configuration.md#server-and-host-operations).
 
-GitHub packages can be declared as `git:github.com/OWNER/REPOSITORY` in `packages`. Reload installs new declarations and pins their revisions for offline startup. Barman invokes `git` directly without any external credential helper or authentication shim; a private repository that Git cannot fetch fails instead of loading with Barman-supplied credentials. To manage packages and explicit layout order through the CLI, see [configuration](docs/configuration.md) and [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
+GitHub packages can be declared as `github:OWNER/REPOSITORY` or `git:github.com/OWNER/REPOSITORY` in `packages`. Reload installs new declarations and pins their revisions for offline startup. Barman invokes `git` directly without any external credential helper or authentication shim; a private repository that Git cannot fetch fails instead of loading with Barman-supplied credentials. To manage packages and explicit layout order through the CLI, see [configuration](docs/configuration.md) and [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
 
 ## Nix
 
@@ -56,7 +56,7 @@ The repository is a Nix flake with the `barman` package and a nix-darwin module 
 }
 ```
 
-The package is available as `packages.<system>.default` (and `barman`) and through `overlays.default`. The darwin module owns the package installation and the `com.barman.agent` LaunchAgent; `services.barman.configFile` defaults to `~/.config/barman/config.toml` and remains user-managed so `barman plugin` can continue editing it. The user config does not need to exist for Barman to start: a missing file is an empty user layer over `default.toml` or built-in defaults, and the first CLI mutation creates it.
+The package is available as `packages.<system>.default` (and `barman`) and through `overlays.default`. The darwin module owns the package installation and the `com.barman.agent` LaunchAgent; `services.barman.configFile` defaults to `~/.config/barman/config.toml` and remains user-managed so `barman plugin` can continue editing it. The user config does not need to exist for Barman to start: a missing file is an empty user layer over `default.toml` or built-in defaults, and activation creates an empty private `config.toml` if it is missing so CLI mutations always have a writable user file.
 
 For Nix-first defaults, set `services.barman.defaults` to a TOML attrset. The module generates a read-only `default.toml` and installs it beside `config.toml`; Barman merges `config.toml` over that seed, while CLI changes still write only to the writable user config. `defaults` is empty by default, which preserves single-file configuration.
 

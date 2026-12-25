@@ -121,6 +121,7 @@ fn load_candidate(path: &Path) -> Result<bar::Session, String> {
 fn load_host_candidate(
     path: &Path,
     request: Option<management::Request>,
+    progress: Option<std::sync::mpsc::Sender<String>>,
 ) -> Result<bar::Session, String> {
     let Some(request) = request else {
         return load_candidate(path);
@@ -128,7 +129,13 @@ fn load_host_candidate(
     if management::canonical_config(path)?.as_path() != Path::new(&request.config_path) {
         return Err("running host uses a different config path".into());
     }
-    let candidate = management::prepare(path, &request.operation)?;
+    let progress = progress.map(|sender| {
+        Arc::new(move |line: String| {
+            let _ = sender.send(line);
+        }) as packages::ProgressHandler
+    });
+    let candidate =
+        management::prepare_with_progress(path, &request.operation, progress, request.verbose)?;
     let groups = render_groups(&candidate.config, &candidate.inspection.report);
     let mut session = make_session(
         candidate.config,

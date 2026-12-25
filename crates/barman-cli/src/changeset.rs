@@ -412,9 +412,18 @@ impl Changeset {
             }
             self.document["packages"] = Item::Value(Value::Array(Array::new()));
         }
-        self.document
+        let item = self
+            .document
             .get_mut("packages")
-            .and_then(Item::as_array_mut)
+            .ok_or_else(|| "`packages` is not declared".to_owned())?;
+        if let Some(tables) = item.as_array_of_tables() {
+            let mut array = Array::new();
+            for table in tables.iter() {
+                array.push(Value::InlineTable(table.clone().into_inline_table()));
+            }
+            *item = Item::Value(Value::Array(array));
+        }
+        item.as_array_mut()
             .ok_or_else(|| "`packages` must be an array".to_owned())
     }
 }
@@ -900,5 +909,23 @@ mod tests {
             parsed["layout"]["center"],
             toml::Value::Array(vec!["c.z".into()])
         );
+    }
+    #[test]
+    fn packages_accept_array_of_tables_and_collection_specs() {
+        let mut changes = Changeset::parse(
+            "[[packages]]\nsource = 'github:olisikh/barman-plugins'\nplugins = ['calendar']\n",
+        )
+        .unwrap();
+        let specs = vec![
+            PackageSpec::Single("local".into()),
+            PackageSpec::Collection {
+                source: "github:olisikh/barman-plugins".into(),
+                plugins: vec!["calendar".into(), "spotify".into()],
+            },
+        ];
+        changes.set_packages(&specs).unwrap();
+        let rendered = changes.render();
+        let parsed: barman_core::Config = toml::from_str(&rendered).unwrap();
+        assert_eq!(parsed.packages, specs);
     }
 }

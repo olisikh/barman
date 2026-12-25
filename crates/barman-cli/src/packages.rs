@@ -132,9 +132,17 @@ struct LockedPackage {
 enum Source<'a> {
     Local(&'a str),
     Git {
-        declaration: Cow<'a, str>,
+        declaration: &'a str,
+        /// Canonical repository key used for checkout paths and lockfile pins.
+        /// Plugin subdirectories share this key so one checkout and pin serves
+        /// every selected plugin from the repository.
+        repo_key: Cow<'a, str>,
+        /// Repository-root source in the notation the user supplied, used
+        /// when a CLI install turns a monorepo subpath into a collection.
+        root_source: Cow<'a, str>,
         owner: &'a str,
         repo: &'a str,
+        subdir: Vec<&'a str>,
     },
 }
 
@@ -153,32 +161,83 @@ fn github_parts<'a>(
     Ok((owner, repo))
 }
 
+fn plugin_subdir<'a>(value: &str, parts: &[&'a str]) -> Result<Vec<&'a str>, String> {
+    if parts.iter().any(|part| !safe_component(part)) {
+        return Err(format!("invalid Git package source: {value}"));
+    }
+    Ok(parts.to_vec())
+}
+
 fn source(value: &str) -> Result<Source<'_>, String> {
     if let Some(rest) = value.strip_prefix("github:") {
         let parts: Vec<_> = rest.split('/').collect();
-        if parts.len() != 2 {
+        if parts.len() < 2 {
             return Err(format!("invalid Git package source: {value}"));
         }
         let (owner, repo) = github_parts(value, parts[0], parts[1])?;
+        let subdir = plugin_subdir(value, &parts[2..])?;
         return Ok(Source::Git {
-            declaration: Cow::Owned(format!("git:github.com/{owner}/{repo}")),
+            declaration: value,
+            repo_key: Cow::Owned(format!("git:github.com/{owner}/{repo}")),
+            root_source: Cow::Owned(format!("github:{owner}/{repo}")),
             owner,
             repo,
+            subdir,
         });
     }
     let Some(rest) = value.strip_prefix("git:") else {
         return Ok(Source::Local(value));
     };
     let parts: Vec<_> = rest.split('/').collect();
-    if parts.len() != 3 || parts[0] != "github.com" {
+    if parts.len() < 3 || parts[0] != "github.com" {
         return Err(format!("invalid Git package source: {value}"));
     }
     let (owner, repo) = github_parts(value, parts[1], parts[2])?;
+    let subdir = plugin_subdir(value, &parts[3..])?;
     Ok(Source::Git {
-        declaration: Cow::Borrowed(value),
+        declaration: value,
+        repo_key: Cow::Owned(format!("git:github.com/{}/{}", parts[1], parts[2])),
+        root_source: Cow::Owned(format!("git:github.com/{}/{}", parts[1], parts[2])),
         owner,
         repo,
+        subdir,
     })
+}
+
+pub enum InstallSource {
+    Single(String),
+    Collection { source: String, plugin_id: String },
+}
+
+/// Convert an explicit `plugin install SOURCE` into the config entry form.
+/// A subpath shaped like `<repo>/plugins/<id>` becomes a collection selection
+/// (`{ source = "<repo>", plugins = ["<id>"] }`); everything else stays single.
+pub fn classify_install_source(value: &str) -> Result<InstallSource, String> {
+    match source(value)? {
+        Source::Local(_) => Ok(InstallSource::Single(value.to_string())),
+        Source::Git {
+            root_source,
+            subdir,
+            ..
+        } => {
+            if subdir.len() == 2 && subdir[0] == "plugins" {
+                Ok(InstallSource::Collection {
+                    source: root_source.into_owned(),
+                    plugin_id: subdir[1].to_string(),
+                })
+            } else {
+                Ok(InstallSource::Single(value.to_string()))
+            }
+        }
+    }
+}
+
+/// Canonical repository key for a configured source, if it is a Git source.
+pub fn repo_key_of_source(value: &str) -> Result<Option<String>, String> {
+    match source(value)? {
+        Source::Local(_) => Ok(None),
+        Source::Git { repo_key, .. } => Ok(Some(repo_key.into_owned())),
+    }
 }
 
 /// Return whether a package declaration uses either supported Git notation.
@@ -455,6 +514,33 @@ fn checkout_path(cache: &Path, declaration: &str, revision: &str) -> PathBuf {
     cache.join(format!("{hash:016x}")).join(revision)
 }
 
+fn plugin_path(root: &Path, declaration: &str, subdir: &[&str]) -> Result<PathBuf, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("resolve checkout for {declaration}: {error}"))?;
+    let mut path = root.clone();
+    for component in subdir {
+        path.push(component);
+    }
+    if subdir.is_empty() {
+        return Ok(root);
+    }
+    let resolved = path.canonicalize().map_err(|error| {
+        format!("resolve plugin directory `{declaration}` inside its checkout: {error}")
+    })?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "plugin directory for {declaration} escapes its checkout"
+        ));
+    }
+    let metadata = fs::metadata(&resolved)
+        .map_err(|error| format!("inspect plugin directory for {declaration}: {error}"))?;
+    if !metadata.is_dir() {
+        return Err(format!("plugin path for {declaration} is not a directory"));
+    }
+    Ok(resolved)
+}
+
 fn remote_head(declaration: &str, owner: &str, repo: &str) -> Result<String, String> {
     let url = format!("https://github.com/{owner}/{repo}.git");
     let output = git(["ls-remote", &url, "HEAD"], None)?;
@@ -488,19 +574,18 @@ pub struct PluginUpdate {
 /// Compare configured Git package pins with their remote HEAD without modifying
 /// the config, package cache, or lockfile. Local packages are ignored.
 pub fn check_updates(config_path: &Path, sources: &[String]) -> Result<Vec<PluginUpdate>, String> {
-    let mut git_sources = Vec::new();
+    let mut git_sources = BTreeMap::<String, (String, String)>::new();
     for declaration in sources {
         match source(declaration)? {
             Source::Local(_) => {}
             Source::Git {
-                declaration,
+                repo_key,
                 owner,
                 repo,
-            } => git_sources.push((
-                declaration.into_owned(),
-                owner.to_string(),
-                repo.to_string(),
-            )),
+                ..
+            } => {
+                git_sources.insert(repo_key.into_owned(), (owner.to_string(), repo.to_string()));
+            }
         }
     }
     if git_sources.is_empty() {
@@ -529,7 +614,7 @@ pub fn check_updates(config_path: &Path, sources: &[String]) -> Result<Vec<Plugi
         }
     };
     let mut updates = Vec::new();
-    for (declaration, owner, repo) in git_sources {
+    for (declaration, (owner, repo)) in git_sources {
         let latest = remote_head(&declaration, &owner, &repo)?;
         let locked = lock
             .packages
@@ -890,48 +975,52 @@ fn prepare_after_lock(
                 .push(barman_core::resolve_path(config_path, local).map_err(|e| e.to_string())?),
             Source::Git {
                 declaration,
+                repo_key,
                 owner,
                 repo,
+                subdir,
+                ..
             } => {
                 let locked = lock
                     .packages
-                    .get(declaration.as_ref())
+                    .get(repo_key.as_ref())
                     .map(|p| p.revision.clone());
-                let (path, revision) = match mode {
+                let (root, revision) = match mode {
                     Mode::ReadOnly => {
                         let rev = locked
                             .ok_or_else(|| format!("Git source {declaration} is not locked"))?;
                         if !valid_revision(&rev) {
                             return Err(format!("invalid locked revision for {declaration}"));
                         }
-                        let path = checkout_path(&cache, declaration.as_ref(), &rev);
+                        let root = checkout_path(&cache, repo_key.as_ref(), &rev);
                         verify_private_directory(&cache)?;
-                        verify_private_directory(path.parent().ok_or("invalid checkout parent")?)?;
-                        verify_checkout(&path, &rev)?;
-                        (path, rev)
+                        verify_private_directory(root.parent().ok_or("invalid checkout parent")?)?;
+                        verify_checkout(&root, &rev)?;
+                        (root, rev)
                     }
                     Mode::Install => {
                         if let Some(rev) = locked {
                             if !valid_revision(&rev) {
                                 return Err(format!("invalid locked revision for {declaration}"));
                             }
-                            let path = checkout_path(&cache, declaration.as_ref(), &rev);
+                            let root = checkout_path(&cache, repo_key.as_ref(), &rev);
                             verify_private_directory(&cache)?;
                             verify_private_directory(
-                                path.parent().ok_or("invalid checkout parent")?,
+                                root.parent().ok_or("invalid checkout parent")?,
                             )?;
-                            verify_checkout(&path, &rev)?;
-                            (path, rev)
+                            verify_checkout(&root, &rev)?;
+                            (root, rev)
                         } else {
-                            fetch_checkout(&cache, declaration.as_ref(), owner, repo)?
+                            fetch_checkout(&cache, repo_key.as_ref(), owner, repo)?
                         }
                     }
                     #[cfg(test)]
-                    Mode::Update => fetch_checkout(&cache, declaration.as_ref(), owner, repo)?,
+                    Mode::Update => fetch_checkout(&cache, repo_key.as_ref(), owner, repo)?,
                 };
+                let path = plugin_path(&root, declaration, &subdir)?;
                 if mode != Mode::ReadOnly {
                     lock.packages.insert(
-                        declaration.into_owned(),
+                        repo_key.into_owned(),
                         LockedPackage {
                             revision: revision.clone(),
                         },
@@ -976,12 +1065,12 @@ impl Prepared {
     /// Return the currently proposed lock revision for a Git package, if any.
     pub fn locked_revision(&self, index: usize) -> Option<String> {
         let source_value = self.sources.get(index)?;
-        let Source::Git { declaration, .. } = source(source_value).ok()? else {
+        let Source::Git { repo_key, .. } = source(source_value).ok()? else {
             return None;
         };
         self.proposed_lock
             .packages
-            .get(declaration.as_ref())
+            .get(repo_key.as_ref())
             .map(|package| package.revision.clone())
     }
 
@@ -995,9 +1084,10 @@ impl Prepared {
             .get(index)
             .ok_or("package index is out of range")?;
         let Source::Git {
-            declaration: canonical,
+            repo_key,
             owner,
             repo,
+            ..
         } = source(declaration)?
         else {
             return Err(format!(
@@ -1005,20 +1095,46 @@ impl Prepared {
             ));
         };
         let (_, cache, _) = paths_for_config(&self.config_path)?;
-        let (path, revision) = fetch_checkout(&cache, canonical.as_ref(), owner, repo)?;
+        let (root, revision) = fetch_checkout(&cache, repo_key.as_ref(), owner, repo)?;
+        let mut refreshed = Vec::new();
+        for (position, source_value) in self.sources.iter().enumerate() {
+            let Ok(Source::Git {
+                declaration: sibling_declaration,
+                repo_key: sibling_key,
+                subdir,
+                ..
+            }) = source(source_value)
+            else {
+                continue;
+            };
+            if sibling_key.as_ref() == repo_key.as_ref() {
+                refreshed.push((position, plugin_path(&root, sibling_declaration, &subdir)?));
+            }
+        }
         self.proposed_lock
             .packages
-            .insert(canonical.into_owned(), LockedPackage { revision });
-        *self
-            .paths
-            .get_mut(index)
-            .ok_or("resolved package index is out of range")? = path;
+            .insert(repo_key.into_owned(), LockedPackage { revision });
+        for (position, path) in refreshed {
+            *self
+                .paths
+                .get_mut(position)
+                .ok_or("resolved package index is out of range")? = path;
+        }
         Ok(())
     }
 
     /// Attach an already validated config candidate to this package preparation.
     pub fn set_config(&mut self, candidate: Vec<u8>) {
         self.proposed_config = Some(candidate);
+    }
+
+    /// Drop one effective package from a prepared candidate (used by removal
+    /// after the candidate config has already been validated).
+    pub fn remove_package(&mut self, index: usize) {
+        if index < self.paths.len() && index < self.sources.len() {
+            self.paths.remove(index);
+            self.sources.remove(index);
+        }
     }
 
     pub fn commit(self) -> Result<(), String> {
@@ -2022,7 +2138,10 @@ mod tests {
             "github:olisikh",
             "github:olisikh/../x",
             "github:olisikh/-x",
-            "github:olisikh/calendar.barman/extra",
+            "github:olisikh/calendar.barman/extra/../x",
+            "github:olisikh/calendar.barman//plugins",
+            "github:olisikh/calendar.barman/",
+            "git:github.com/owner/repo/../x",
         ] {
             assert!(source(value).is_err(), "{value}");
         }
@@ -2035,22 +2154,39 @@ mod tests {
         match parsed {
             Source::Git {
                 declaration,
+                repo_key,
                 owner,
                 repo,
+                subdir,
+                ..
             } => {
-                assert_eq!(declaration, "git:github.com/olisikh/calendar.barman");
+                assert_eq!(declaration, "github:olisikh/calendar.barman");
+                assert_eq!(repo_key, "git:github.com/olisikh/calendar.barman");
                 assert_eq!(owner, "olisikh");
                 assert_eq!(repo, "calendar.barman");
+                assert!(subdir.is_empty());
             }
             other => panic!("expected Git source, got {other:?}"),
         }
         let with_suffix = source("github:olisikh/calendar.barman.git").unwrap();
         match with_suffix {
-            Source::Git {
-                declaration, repo, ..
-            } => {
-                assert_eq!(declaration, "git:github.com/olisikh/calendar.barman");
+            Source::Git { repo_key, repo, .. } => {
+                assert_eq!(repo_key, "git:github.com/olisikh/calendar.barman");
                 assert_eq!(repo, "calendar.barman");
+            }
+            other => panic!("expected Git source, got {other:?}"),
+        }
+        let monorepo = source("github:olisikh/barman-plugins/plugins/calendar").unwrap();
+        match monorepo {
+            Source::Git {
+                repo_key,
+                root_source,
+                subdir,
+                ..
+            } => {
+                assert_eq!(repo_key, "git:github.com/olisikh/barman-plugins");
+                assert_eq!(root_source, "github:olisikh/barman-plugins");
+                assert_eq!(subdir, ["plugins", "calendar"]);
             }
             other => panic!("expected Git source, got {other:?}"),
         }

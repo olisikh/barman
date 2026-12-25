@@ -124,6 +124,24 @@ Run `barman server reload` to install a newly declared Git package and apply the
 
 Supported Git sources use the `github:OWNER/REPOSITORY` shorthand or `git:github.com/OWNER/REPOSITORY` (an optional `.git` suffix is accepted). The shorthand is equivalent and uses the canonical `git:github.com/OWNER/REPOSITORY` key in the package lockfile and cache. Sources use HTTPS and a `git` executable on `PATH`. Public repositories need no authentication. Barman invokes `git` without any external credential helper or authentication shim; private repositories are not authenticated by Barman and fail to load if Git cannot fetch them, leaving the candidate unloaded. Branch or tag selection is not supported. Git subprocesses do not inherit `GIT_*`, global or system Git configuration; configured credential helpers and URL rewrites are unavailable. The config's parent directory must be owned by the current user and not group- or world-writable. Removing a declaration and reloading hides the package; cached revisions and old lock entries are not automatically removed.
 
+### Plugin monorepos and collections
+
+A repository can contain multiple independently installable plugins. Declare the repository once and select plugins by manifest ID with a collection entry in `packages`:
+
+```toml
+packages = [
+  "~/plugins/local",
+  {
+    source = "github:olisikh/barman-plugins",
+    plugins = ["calendar", "spotify"],
+  },
+]
+```
+
+A collection `source` may be a Git repository (`github:` or `git:`) or a local directory. Each selected ID maps to the plugin directory `<source>/plugins/<id>`; that directory must contain `plugin.toml` whose manifest `id` matches the selected ID. Selection IDs are safe single path components; empty lists, duplicate selections, traversal (`..`), absolute paths, and symlink escapes outside the checkout are rejected. A missing selected plugin or manifest-ID mismatch rejects the candidate.
+
+All selected plugins from one repository share one checkout, cache entry, and lockfile pin (`git:github.com/OWNER/REPOSITORY`). Each selected plugin still has its own manifest, settings table, layout item IDs, and plugin cache directory; install, layout selection, and removal act per plugin. `barman plugin install github:OWNER/REPOSITORY/plugins/<id>` adds or extends a collection entry rather than repeating the repository path. Removing a selected plugin removes it from that entry (and removes the entry when its last plugin is removed). Updating one plugin advances the shared repository pin and reloads all selected plugins from that repository together; `plugin check` reports one update per repository. Direct single-plugin subpath declarations such as `github:OWNER/REPOSITORY/plugins/ID` remain accepted, while repository root declarations without a collection table continue to load a root `plugin.toml`.
+
 ## Config commands
 
 ```sh
@@ -165,9 +183,9 @@ barman plugin remove clock
 
 All commands accept `--config PATH` or `-c PATH`. The user config may be absent; mutating commands create it and any missing parent directory (mode `0700`) when needed. An existing config must be a regular, user-owned file, not a symlink; its parent must be user-owned and not group- or world-writable. When a host is running, the path must identify the config it serves. The host validates and applies a candidate before acknowledging success. When no host is running, the CLI excludes a concurrent host start, validates the candidate and writes the config; it does not start Barman. An unreachable host holding the slot is not treated as stopped.
 
-`install` accepts a local path or supported Git declaration. It seeds missing settings from manifest defaults and the plugin's optional `config.toml`, without overwriting user values; see [plugin suggestions](plugin-api.md#suggested-seed-configuration). This happens on install only, not ordinary reload or update. Install creates or updates `[layout]` automatically: it uses the plugin's suggested layout if present, otherwise all declared items grouped by their declared `position` in declaration order, and appends those entries to the end of each group. Existing entries from other plugins keep their order. `--widget ITEM=SECTION` may be repeated to provide an exact selection and placement for the installed plugin instead of its defaults; ITEM may be a short item ID or a fully qualified ID belonging to the target plugin. Other plugins' entries are preserved.
+`install` accepts a local path or supported Git declaration. A Git subpath shaped like `github:OWNER/REPOSITORY/plugins/<id>` is stored as or merged into a collection entry (`{ source = "github:OWNER/REPOSITORY", plugins = ["<id>"] }`), so the repository path appears once. It seeds missing settings from manifest defaults and the plugin's optional `config.toml`, without overwriting user values; see [plugin suggestions](plugin-api.md#suggested-seed-configuration). This happens on install only, not ordinary reload or update. Install creates or updates `[layout]` automatically: it uses the plugin's suggested layout if present, otherwise all declared items grouped by their declared `position` in declaration order, and appends those entries to the end of each group. Existing entries from other plugins keep their order. `--widget ITEM=SECTION` may be repeated to provide an exact selection and placement for the installed plugin instead of its defaults; ITEM may be a short item ID or a fully qualified ID belonging to the target plugin. Other plugins' entries are preserved.
 
-`remove` takes the manifest ID, removes its package entry, settings, style overrides and layout references, and leaves source directories and cached checkouts intact. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported. When `default.toml` is present, package/layout mutations first copy the effective packages/layout into `config.toml` so later defaults changes do not silently undo explicit user changes; settings and style overrides belonging only to the defaults layer are ignored once their package is removed.
+`remove` takes the manifest ID, removes its package entry or collection selection, settings, style overrides and layout references, and leaves source directories and cached checkouts intact; removing the last selected plugin from a collection removes that collection entry. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported. When `default.toml` is present, package/layout mutations first copy the effective packages/layout into `config.toml` so later defaults changes do not silently undo explicit user changes; settings and style overrides belonging only to the defaults layer are ignored once their package is removed.
 
 `plugin check` is read-only: it queries the remote HEAD for each declared Git plugin, compares it with the pinned lockfile revision, and lists available updates with a hint to run `barman plugin update` or `barman plugin update <plugin-id>`. It does not modify the config, package cache, or lockfile, and it does not run automatically in the background. Local packages are ignored; network or Git errors are reported normally.
 

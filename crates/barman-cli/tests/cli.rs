@@ -806,3 +806,65 @@ fn hidden_plugins_alias_keeps_help_singular() {
     );
     assert!(!stderr.contains("plugins"), "{stderr}");
 }
+
+#[test]
+fn plugin_update_prints_progress_and_limits_verbose_to_update() {
+    let root = TempDir::new();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "packages = []\n").unwrap();
+
+    let update = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &root.0)
+        .args(["plugin", "update", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        update.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&update.stdout),
+        String::from_utf8_lossy(&update.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&update.stdout);
+    assert!(stdout.contains("Preparing plugin update..."), "{stdout}");
+    assert!(stdout.contains("No Git plugins to update"), "{stdout}");
+    assert!(
+        stdout.contains("Validating updated configuration..."),
+        "{stdout}"
+    );
+
+    let verbose = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &root.0)
+        .args([
+            "plugin",
+            "update",
+            "--verbose",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verbose.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verbose.stderr)
+    );
+
+    let rejected = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", &root.0)
+        .args([
+            "plugin",
+            "check",
+            "--verbose",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("--verbose is only supported for `plugin update`"),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+}

@@ -868,3 +868,67 @@ fn plugin_update_prints_progress_and_limits_verbose_to_update() {
         String::from_utf8_lossy(&rejected.stderr)
     );
 }
+
+#[test]
+fn collection_package_config_check_resolves_selected_local_plugins() {
+    let root = TempDir::new();
+    let monorepo = root.path().join("monorepo");
+    for id in ["one", "two"] {
+        let dir = monorepo.join("plugins").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.toml"),
+            format!("id='{id}'\nversion='1'\napi_version=1\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("init.lua"),
+            format!("return {{items={{{{id='item',content={{type='text',text='{id}'}}}}}}}}"),
+        )
+        .unwrap();
+    }
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "packages = [{{ source = {:?}, plugins = [\"one\"] }}]\n[layout]\nright = [\"one.item\"]\n",
+            monorepo.display().to_string()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 package(s), 1 visible item(s)"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    fs::write(
+        &config,
+        format!(
+            "packages = [{{ source = {:?}, plugins = [\"two\"] }}]\n[layout]\nright = [\"two.item\"]\n",
+            monorepo.display().to_string()
+        ),
+    )
+    .unwrap();
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        mismatch.status.success(),
+        "second selection should resolve correctly: {}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+}

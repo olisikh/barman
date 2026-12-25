@@ -39,7 +39,16 @@ barman server install --config ~/.config/barman/config.toml
 
 `server start` works without an installed LaunchAgent by starting a detached per-user host for this session; it does not enable login startup. After `server install`, `server start` loads the LaunchAgent in the current `gui/UID` domain; `server stop` unloads it, and `server restart` stops then starts it. The generated plist uses `RunAtLoad` and `KeepAlive=false`. See [server operations](docs/configuration.md#server-and-host-operations).
 
-GitHub packages can be declared as `github:OWNER/REPOSITORY` or `git:github.com/OWNER/REPOSITORY` in `packages`. Reload installs new declarations and pins their revisions for offline startup. Barman invokes `git` directly without any external credential helper or authentication shim; a private repository that Git cannot fetch fails instead of loading with Barman-supplied credentials. To manage packages and explicit layout order through the CLI, see [configuration](docs/configuration.md) and [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
+GitHub packages can be declared as `github:OWNER/REPOSITORY` or `git:github.com/OWNER/REPOSITORY` in `packages`. To keep several selectable plugins in one repository, declare a collection entry:
+
+```toml
+packages = [
+  "~/plugins/local",
+  { source = "github:olisikh/barman-plugins", plugins = ["calendar", "spotify"] },
+]
+```
+
+Collection plugins live under `<source>/plugins/<id>` and share one checkout and lockfile pin while keeping separate manifests, settings, layout entries, and caches. `barman plugin install github:OWNER/REPOSITORY/plugins/<id>` adds or extends a collection entry without repeating the repository path. Reload installs new declarations and pins their revisions for offline startup. Barman invokes `git` directly without any external credential helper or authentication shim; a private repository that Git cannot fetch fails instead of loading with Barman-supplied credentials. To manage packages and explicit layout order through the CLI, see [configuration](docs/configuration.md) and [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
 
 ## Nix
 

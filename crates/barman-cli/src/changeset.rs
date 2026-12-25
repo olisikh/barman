@@ -1,4 +1,4 @@
-use barman_core::Layout;
+use barman_core::{Layout, PackageSpec};
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
@@ -19,10 +19,14 @@ impl Changeset {
         Ok(Self { document })
     }
 
+    #[cfg(test)]
     pub(crate) fn add_package(&mut self, source: &str) -> Result<(), String> {
         let packages = self.package_array_mut(true)?;
-        if packages.iter().any(|value| value.as_str().is_none()) {
-            return Err("`packages` must contain only strings".to_owned());
+        if packages
+            .iter()
+            .any(|value| validate_package_value(value).is_err())
+        {
+            return Err("`packages` contains an invalid package entry".to_owned());
         }
         if packages.iter().any(|value| value.as_str() == Some(source)) {
             return Err(format!("package `{source}` is already declared"));
@@ -31,10 +35,14 @@ impl Changeset {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn remove_package(&mut self, source: &str) -> Result<(), String> {
         let packages = self.package_array_mut(false)?;
-        if packages.iter().any(|value| value.as_str().is_none()) {
-            return Err("`packages` must contain only strings".to_owned());
+        if packages
+            .iter()
+            .any(|value| validate_package_value(value).is_err())
+        {
+            return Err("`packages` contains an invalid package entry".to_owned());
         }
         let Some(index) = packages
             .iter()
@@ -46,22 +54,18 @@ impl Changeset {
         Ok(())
     }
 
-    /// Replace the user's package list with an effective list materialized from
-    /// an inherited defaults layer.
-    pub(crate) fn set_packages(&mut self, packages: &[String]) -> Result<(), String> {
+    /// Replace the user's package list with the effective package specs.
+    pub(crate) fn set_packages(&mut self, packages: &[PackageSpec]) -> Result<(), String> {
         let array = self.package_array_mut(true)?;
-        if array.iter().any(|value| value.as_str().is_none()) {
-            return Err("`packages` must contain only strings".to_owned());
-        }
         let same = array.len() == packages.len()
             && array
                 .iter()
                 .zip(packages.iter())
-                .all(|(value, expected)| value.as_str() == Some(expected.as_str()));
+                .all(|(value, expected)| package_from_value(value).as_ref() == Some(expected));
         if !same {
             array.clear();
             for package in packages {
-                array.push(package.as_str());
+                array.push(package_spec_value(package));
             }
         }
         Ok(())
@@ -415,6 +419,46 @@ impl Changeset {
     }
 }
 
+fn package_spec_value(spec: &PackageSpec) -> Value {
+    match spec {
+        PackageSpec::Single(source) => Value::from(source.as_str()),
+        PackageSpec::Collection { source, plugins } => {
+            let mut table = InlineTable::new();
+            table.insert("source", Value::from(source.as_str()));
+            let mut array = Array::new();
+            for plugin in plugins {
+                array.push(plugin.as_str());
+            }
+            table.insert("plugins", Value::Array(array));
+            Value::InlineTable(table)
+        }
+    }
+}
+
+fn package_from_value(value: &Value) -> Option<PackageSpec> {
+    if let Some(source) = value.as_str() {
+        return Some(PackageSpec::Single(source.to_string()));
+    }
+    let table = value.as_inline_table()?;
+    let source = table.get("source")?.as_str()?.to_string();
+    let plugins = table
+        .get("plugins")?
+        .as_array()?
+        .iter()
+        .map(|value| value.as_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    Some(PackageSpec::Collection { source, plugins })
+}
+
+#[cfg(test)]
+fn validate_package_value(value: &Value) -> Result<(), String> {
+    if value.as_str().is_some() || value.is_inline_table() {
+        Ok(())
+    } else {
+        Err("package entry must be a string or inline table".into())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LayoutMoveTarget {
@@ -763,7 +807,7 @@ mod tests {
         changes.add_package("clock").unwrap();
         let text = changes.render();
         let config: barman_core::Config = toml::from_str(&text).unwrap();
-        assert_eq!(config.packages, ["clock"]);
+        assert_eq!(config.packages, [PackageSpec::Single("clock".into())]);
         assert_eq!(config.bar.height, 30);
         assert!(text.contains("# header") && text.contains("# height"));
     }

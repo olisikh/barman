@@ -144,7 +144,10 @@ format = "%M"
 right = []
 "##;
         let config = merge(user, Some(defaults), &config_path).unwrap();
-        assert_eq!(config.packages, ["two"]);
+        assert_eq!(
+            config.packages,
+            [barman_core::PackageSpec::Single("two".into())]
+        );
         assert_eq!(config.bar.height, 31);
         assert_eq!(config.bar.padding, 4);
         assert_eq!(config.layout.left, ["clock.time"]);
@@ -161,7 +164,10 @@ right = []
         fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("config.toml");
         let config = merge(b"packages = [\"one\"]\n", None, &config_path).unwrap();
-        assert_eq!(config.packages, ["one"]);
+        assert_eq!(
+            config.packages,
+            [barman_core::PackageSpec::Single("one".into())]
+        );
         assert!(config.layered_defaults.plugins.is_empty());
         assert!(config.layered_defaults.style.is_empty());
         let _ = fs::remove_dir_all(dir);

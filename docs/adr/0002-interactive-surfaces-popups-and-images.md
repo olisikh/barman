@@ -1,6 +1,6 @@
 # Interactive surfaces, popups, and images
 
-**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.7 (node/popup contracts, tree-preserving layout/view pipeline, pointer/event routing, async image leaf/pipeline, host-owned popup surfaces/lifecycle, and the Spotify artwork popup proof) are implemented; work unit 11.8 is not implemented yet.
+**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.8 (node/popup contracts, tree-preserving layout/view pipeline, pointer/event routing, async image leaf/pipeline, host-owned popup surfaces/lifecycle, the Spotify artwork popup proof, and final documentation/integration verification) are implemented; this ADR is the accepted design for the delivered milestone 11 surface model.
 
 Barman is pre-alpha. This decision extends the content and interaction contract in place without an API-version bump or compatibility adapter. It builds on [ADR 0001](0001-widget-styling-and-interaction.md): appearance remains user-owned and typed, Lua exchanges data rather than AppKit objects, plugin callbacks stay on workers, and the renderer uses public AppKit APIs only.
 
@@ -174,6 +174,6 @@ Add a first-class `image` leaf rather than overloading icon typography:
 
 ## Consequences and open details
 
-This expands the core model and AppKit renderer before popup features can be called complete. It requires coordinated in-place updates to `Content`/`Style` types, plugin parsing and validation, config view/check serialization, user override resolution, renderer views/hit testing, and existing plugins/examples. Implementation work, dependencies, and acceptance criteria are tracked in [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images).
+This expanded the core model and AppKit renderer and required coordinated in-place updates to `Content`/`Style` types, plugin parsing and validation, config view/check serialization, user override resolution, renderer views/hit testing, and existing plugins/examples. Bar items and popups now share the same style resolver, layout/hit testing, retained views, async image pipeline, and target/action event contract. Implementation work, dependencies, and acceptance evidence are tracked in [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images).
 
 Deferred details: popup keyboard navigation/accessibility for custom panels, scrolling or large-content virtualization, nested/dynamic native menus, imperative manual popup events, host-managed remote image fetching, and multi-display bar placement beyond popup screen clamping. Text wrapping and rich typography inside popups are limited to the existing measured text contract unless a concrete widget requires more.

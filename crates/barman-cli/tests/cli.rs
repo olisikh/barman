@@ -934,6 +934,71 @@ fn collection_package_config_check_resolves_selected_local_plugins() {
 }
 
 #[test]
+fn example_popup_plugin_validates_and_serializes_shared_surface_contract() {
+    let root = TempDir::new();
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/plugins/popup")
+        .canonicalize()
+        .unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "packages = [{:?}]\n[layout]\nleft = [\"popup.card\"]\n[items.\"popup.card\".popup.style]\nbackground = \"#11111b\"\npadding = 14\n[items.\"popup.card\".popup.nodes.art.style]\ncorner_radius = 10\n[items.\"popup.card\".popup.nodes.increment.states.hover.style]\nbackground = \"#f5c2e7\"\n",
+            plugin.display().to_string()
+        ),
+    )
+    .unwrap();
+    let checked = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let viewed = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args([
+            "config",
+            "view",
+            "--effective",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(viewed.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&viewed.stdout).unwrap();
+    let item = &report["packages"][0]["items"][0];
+    assert_eq!(item["content"]["children"][1]["id"], "label");
+    let popup = &item["popup"];
+    assert_eq!(popup["trigger"], "hover");
+    assert_eq!(popup["placement"], "below");
+    let row = &popup["content"];
+    assert_eq!(row["id"], "popup_row");
+    let art = &row["children"][0];
+    assert_eq!(art["type"], "image");
+    assert_eq!(art["id"], "art");
+    assert_eq!(art["width"], 48);
+    assert_eq!(art["height"], 48);
+    assert_eq!(art["fit"], "cover");
+    assert!(art["source"]
+        .as_str()
+        .unwrap()
+        .ends_with("/assets/sample.png"));
+    let increment = &row["children"][1]["children"][1]["children"][0];
+    assert_eq!(increment["id"], "increment");
+    assert_eq!(increment["action"], "increment");
+    assert_eq!(increment["icon"]["kind"], "sf_symbol");
+    assert_eq!(increment["states"]["hover"]["background"], "#45475a");
+}
+
+#[test]
 fn config_check_validates_styled_node_and_popup_overrides_and_view_serializes_them() {
     let root = TempDir::new();
     let package = root.path().join("styled");

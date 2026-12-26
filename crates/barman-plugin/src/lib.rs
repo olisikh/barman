@@ -865,10 +865,25 @@ pub fn load_parallel_with_cache_root(
     workers: usize,
     cache_root: &Path,
 ) -> Vec<Result<PluginHandle, PluginError>> {
+    load_parallel_with_limits(
+        inputs,
+        workers,
+        cache_root,
+        process_startup_gate(),
+        STARTUP_TIMEOUT,
+    )
+}
+
+fn load_parallel_with_limits(
+    inputs: Vec<(PathBuf, Option<toml::Value>)>,
+    workers: usize,
+    cache_root: &Path,
+    startup_gate: StartupGate,
+    startup_timeout: std::time::Duration,
+) -> Vec<Result<PluginHandle, PluginError>> {
     let workers = workers.clamp(1, MAX_OUTSTANDING_STARTUPS);
     let cache_root = cache_root.to_path_buf();
     let mut output = Vec::with_capacity(inputs.len());
-    let startup_gate = process_startup_gate();
     let mut inputs = inputs.into_iter().peekable();
     while inputs.peek().is_some() {
         let mut started = Vec::new();
@@ -880,7 +895,7 @@ pub fn load_parallel_with_cache_root(
                 break;
             };
             let cache_root = cache_root.clone();
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
             let (command_tx, command_rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
             let animation_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let worker_animation_queued = animation_queued.clone();
@@ -891,18 +906,22 @@ pub fn load_parallel_with_cache_root(
             let worker_discard = std::sync::Arc::clone(&discard_on_disconnect);
             let worker = std::thread::spawn(move || {
                 let loaded = load_with_cache_root(&path, settings.as_ref(), &cache_root);
-                // The gate bounds abandoned startup calls, not healthy plugin
-                // workers which have completed initialization.
-                drop(permit);
                 match loaded {
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
                     }
                     Ok(mut runtime) => {
-                        if ready_tx
-                            .send(Ok((runtime.manifest.clone(), runtime.items.clone())))
-                            .is_err()
-                        {
+                        // An unbuffered handoff succeeds only when the caller receives it.
+                        // A timed-out startup never runs the shutdown hook and holds its
+                        // permit until its unpublished runtime has been disposed of.
+                        if let Err(undelivered) = ready_tx.send(Ok((
+                            runtime.manifest.clone(),
+                            runtime.items.clone(),
+                            permit,
+                        ))) {
+                            runtime.on_shutdown.take();
+                            drop(runtime);
+                            drop(undelivered); // Release the startup permit after Lua teardown.
                             return;
                         }
                         while let Ok(command) = command_rx.recv() {
@@ -966,22 +985,25 @@ pub fn load_parallel_with_cache_root(
             }));
             continue;
         }
-        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let startup_deadline = std::time::Instant::now() + startup_timeout;
         for started in started {
             let (ready, commands, animation_queued, event_result, discard_on_disconnect, worker) =
                 started;
             match ready
                 .recv_timeout(startup_deadline.saturating_duration_since(std::time::Instant::now()))
             {
-                Ok(Ok((manifest, items))) => output.push(Ok(PluginHandle {
-                    manifest,
-                    items,
-                    commands,
-                    animation_queued,
-                    event_result,
-                    discard_on_disconnect,
-                    worker: Some(worker),
-                })),
+                Ok(Ok((manifest, items, permit))) => {
+                    drop(permit);
+                    output.push(Ok(PluginHandle {
+                        manifest,
+                        items,
+                        commands,
+                        animation_queued,
+                        event_result,
+                        discard_on_disconnect,
+                        worker: Some(worker),
+                    }));
+                }
                 Ok(Err(error)) => {
                     let _ = worker.join();
                     output.push(Err(error));
@@ -994,7 +1016,7 @@ pub fn load_parallel_with_cache_root(
                         package: "<startup>".into(),
                         message: format!(
                             "plugin startup exceeded {} seconds; worker detached (not terminated)",
-                            STARTUP_TIMEOUT.as_secs()
+                            startup_timeout.as_secs()
                         ),
                     }));
                 }
@@ -1217,6 +1239,54 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!marker.exists());
         let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn late_startup_releases_permit_without_invoking_shutdown() {
+        use std::{
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
+        let path = package(
+            r#"
+            local context
+            return {
+                init = function(_, c)
+                    context = c
+                    c.run('/bin/sleep 0.1')
+                end,
+                items = {},
+                shutdown = function()
+                    local f = assert(io.open(context.package_dir .. '/shutdown-ran', 'w'))
+                    f:close()
+                end
+            }
+        "#,
+        );
+        let gate: StartupGate = Default::default();
+        let result = load_parallel_with_limits(
+            vec![(path.clone(), None)],
+            1,
+            &test_cache_root(&path),
+            gate.clone(),
+            Duration::from_millis(5),
+        );
+        assert!(result[0]
+            .as_ref()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("worker detached"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while gate.load(Ordering::Acquire) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "late startup must release its permit"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!path.join("shutdown-ran").exists());
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -1551,8 +1621,8 @@ mod tests {
     #[test]
     fn item_display_is_validated_and_updates_merge() {
         for declaration in [
-            "{ id = 'x', display = '' }",
-            "{ id = 'x', display = '   ' }",
+            "{ id = 'x', display = '', content = { type = 'row' } }",
+            "{ id = 'x', display = '   ', content = { type = 'row' } }",
         ] {
             let p = package(&format!("return {{ items = {{ {declaration} }} }}"));
             assert!(test_load(&p, None).is_err(), "should reject {declaration}");
@@ -1560,7 +1630,7 @@ mod tests {
         }
         let p = package(
             r#"return {
-                items = { { id = 'x', display = 'Main Display' } },
+                items = { { id = 'x', display = 'Main Display', content = { type = 'row' } } },
                 on_event = function()
                     return { { id = 'x', display = 'Secondary Display' } }
                 end,

@@ -631,19 +631,16 @@ fn request_on_stream(
     on_progress: &mut dyn FnMut(String),
     deadline: Option<Instant>,
 ) -> Result<serde_json::Value, String> {
-    stream
-        .set_read_timeout(Some(CLIENT_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(
-            deadline
-                .map(|d| {
-                    d.saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(1))
-                })
-                .unwrap_or(CLIENT_TIMEOUT),
-        ))
-        .map_err(|e| e.to_string())?;
+    if deadline.is_some() {
+        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+    } else {
+        stream
+            .set_read_timeout(Some(CLIENT_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(CLIENT_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+    }
     let body = serde_json::to_vec(&Request {
         version: PROTOCOL_VERSION,
         command: command.into(),
@@ -653,9 +650,8 @@ fn request_on_stream(
     if body.len() > MAX_FRAME {
         return Err("request exceeds 4096-byte frame limit".into());
     }
-    stream
-        .write_all(&(body.len() as u32).to_be_bytes())
-        .and_then(|_| stream.write_all(&body))
+    write_with_deadline(&mut stream, &(body.len() as u32).to_be_bytes(), deadline)
+        .and_then(|_| write_with_deadline(&mut stream, &body, deadline))
         .map_err(|e| format!("request outcome unknown: cannot send complete request: {e}"))?;
     let mut plugin_chunks = String::new();
     loop {
@@ -697,22 +693,50 @@ fn request_on_stream(
     }
 }
 
+fn wait_for_socket(
+    stream: &UnixStream,
+    events: libc::c_short,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "status deadline expired",
+            ));
+        }
+        let timeout_ms = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: descriptor is valid for one pollfd and the stream owns its descriptor
+        // for the whole call. Poll neither retains the pointer nor changes ownership.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready > 0 {
+            return Ok(());
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
 fn read_with_deadline(
     stream: &mut UnixStream,
     mut bytes: &mut [u8],
     deadline: Option<Instant>,
 ) -> std::io::Result<()> {
+    let Some(deadline) = deadline else {
+        return stream.read_exact(bytes);
+    };
     while !bytes.is_empty() {
-        if let Some(deadline) = deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "status deadline expired",
-                ));
-            }
-            stream.set_read_timeout(Some(remaining))?;
-        }
+        wait_for_socket(stream, libc::POLLIN, deadline)?;
         match stream.read(bytes) {
             Ok(0) => {
                 return Err(std::io::Error::new(
@@ -721,13 +745,51 @@ fn read_with_deadline(
                 ))
             }
             Ok(n) => bytes = &mut bytes[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
             Err(e) => return Err(e),
         }
     }
     Ok(())
 }
 
+fn write_with_deadline(
+    stream: &mut UnixStream,
+    mut bytes: &[u8],
+    deadline: Option<Instant>,
+) -> std::io::Result<()> {
+    let Some(deadline) = deadline else {
+        return stream.write_all(bytes);
+    };
+    while !bytes.is_empty() {
+        wait_for_socket(stream, libc::POLLOUT, deadline)?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "request closed",
+                ))
+            }
+            Ok(n) => bytes = &bytes[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 pub fn launch_agent_plist(
     executable: &Path,
     config: &Path,
@@ -828,6 +890,21 @@ mod tests {
         assert!(error.contains("cannot read response"));
         assert!(start.elapsed() < Duration::from_millis(200));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn deadline_client_reads_status_after_server_closes_reply() {
+        let dir = PathBuf::from(format!("/tmp/barman-reply-{}", std::process::id()));
+        let host = HostRuntime::acquire_at(&dir).unwrap();
+        let path = dir.join("barman.sock");
+        for _ in 0..5 {
+            let status = status_at_with_timeout(&path, Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(status["state"], "starting");
+        }
+        drop(host);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

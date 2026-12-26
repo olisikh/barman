@@ -101,7 +101,7 @@ Delivered hardening (details and validation evidence in [learnings](learnings.md
 
 Outstanding daily-use and hardening work:
 
-- **Rust quality hardening — in progress.** The [repair backlog](rust-quality-audit.md) records priorities, reproductions, acceptance tests, and proposed agent rules. This pass does not change window placement or stacking policy, or introduce partial package publication.
+- **Rust quality hardening — implemented and checked on arm64 macOS.** Host readiness and IPC, plugin isolation and work bounds, Git pin validation, and avoidable render copies were addressed from the [audit](rust-quality-audit.md). The [quality gate](rust-style.md), locked Rust 1.85 build, and isolated host startup/reload checks passed. Native font/pointer checks, allocation profiling, and the reported bugs below remain open.
 - Test display changes, sleep/wake, full-screen applications and Spaces; verify one bar per screen on a physical multi-display setup.
 - **Wake geometry — reported; deferred.** After waking, a bar can render in the middle of the screen. Each bar must re-anchor to the top edge of its own display after sleep/wake and display reconfiguration. Verify on physical hardware with unchanged and changed screen arrangements.
 - **Notification overlap — reported; deferred.** Native macOS notifications can appear behind the bar, hiding the collapse control. Ensure notification controls remain visible and clickable without breaking bar or popup interactions. Verify with a real notification on physical macOS.

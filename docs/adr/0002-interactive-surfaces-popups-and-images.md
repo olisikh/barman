@@ -1,6 +1,6 @@
 # Interactive surfaces, popups, and images
 
-**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work unit 11.2 (node/popup contract and cascade) is implemented; work units 11.3–11.8 are not implemented yet. The current bar renderer remains in place until 11.3.
+**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2 and 11.3 (node/popup contracts and the tree-preserving layout/view pipeline) are implemented; work units 11.4–11.8 are not implemented yet.
 
 Barman is pre-alpha. This decision extends the content and interaction contract in place without an API-version bump or compatibility adapter. It builds on [ADR 0001](0001-widget-styling-and-interaction.md): appearance remains user-owned and typed, Lua exchanges data rather than AppKit objects, plugin callbacks stay on workers, and the renderer uses public AppKit APIs only.
 
@@ -57,7 +57,7 @@ background = "#313244"
 background = "#45475a"
 ```
 
-Precedence within a surface tree follows the existing principle: host/bar defaults and user theme apply first; plugin root and node styles provide widget defaults and inheritance; user root and node overrides win; matching state styles apply after base styles in host `hover`, host `pressed`, then plugin semantic order. Concretely, a child inherits its parent's resolved style including inherited active-state properties, then applies plugin node base style, plugin node matching state defaults, user node base style, and matching user node state styles. A node's user state override applies after its user base style and inherited parent state. Invalid node IDs, duplicate IDs, unknown node states, and malformed styles produce diagnostics rather than silently falling back.
+Precedence within a surface tree follows the existing principle: host/bar defaults and user theme apply first; plugin root and node styles provide widget defaults and inheritance; user root and node overrides win; matching state styles apply after base styles in host `hover`, host `pressed`, then plugin semantic order. Concretely, a child inherits inheritable typography, icon, and foreground properties from its parent's resolved style (including inherited active-state values); box properties such as background, padding, margin, border, radius, and dimensions remain per-node. The child then applies plugin node base style, plugin node matching state defaults, user node base style, and matching user node state styles. A node's user state override applies after its user base style and inherited parent properties. Invalid node IDs, duplicate IDs, unknown node states, and malformed styles produce diagnostics rather than silently falling back.
 
 Plugin updates may replace a full content tree or popup content tree; partial item updates preserve unrelated fields as today. Node additions/removals are reconciled by stable key, not traversal-only leaf order, so retained views, hover state, and in-flight image loads do not jump between controls.
 

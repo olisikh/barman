@@ -3,7 +3,7 @@
 use super::daemon::{Command, HostRuntime, Snapshot};
 use barman_core::{
     BarConfig, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig, MenuItemSpec,
-    NodeMeta, ResolvedContentStyle, ResolvedStyle, Theme,
+    NodeLayout, ResolvedContentNode, ResolvedStyle, Theme,
 };
 use std::{
     path::PathBuf,
@@ -937,36 +937,24 @@ struct ItemMeasurement {
     margin_top: f64,
     margin_bottom: f64,
     content: Content,
+    resolved_content: ResolvedContentNode,
     leaves: Vec<ContentMetrics>,
 }
 
-struct LeafView {
+struct NodeView {
+    key: String,
     container: Retained<NSView>,
+    content_clip: Retained<NSView>,
     icon_label: Retained<LeafTextView>,
     icon_image: Retained<NSImageView>,
     text_label: Retained<LeafTextView>,
+    children: Vec<NodeView>,
 }
 
 struct ItemView {
     container: Retained<NSView>,
-    leaves: Vec<LeafView>,
-}
-
-enum LeafRef<'a> {
-    Text { text: &'a str, meta: &'a NodeMeta },
-    Icon { icon: &'a Icon, meta: &'a NodeMeta },
-}
-
-fn collect_leaves<'a>(content: &'a Content, out: &mut Vec<LeafRef<'a>>) {
-    match content {
-        Content::Row { children, .. } | Content::Column { children, .. } => {
-            for child in children {
-                collect_leaves(child, out);
-            }
-        }
-        Content::Text { text, meta } => out.push(LeafRef::Text { text, meta }),
-        Content::Icon { icon, meta } => out.push(LeafRef::Icon { icon, meta }),
-    }
+    content_clip: Retained<NSView>,
+    nodes: Vec<NodeView>,
 }
 
 enum IconContent {
@@ -1059,53 +1047,66 @@ unsafe fn measure_text(text: &str, font: &NSFont) -> (f64, f64) {
 /// # Safety
 /// Uses AppKit font measurement and must run on the main thread inside a live autorelease
 /// pool.
-unsafe fn measure_leaf(
-    leaf: &LeafRef<'_>,
-    item_style: &ResolvedStyle,
-) -> Result<ContentMetrics, String> {
-    let resolved = barman_core::resolve_content_style(
-        item_style,
-        Some(match leaf {
-            LeafRef::Text { meta, .. } | LeafRef::Icon { meta, .. } => &meta.style,
-        }),
-    )
-    .map_err(|error| error.to_string())?;
-    match leaf {
-        LeafRef::Text { text, .. } => {
-            let (text_font, _) = make_font(resolved.font.as_ref(), 13);
-            if text.is_empty() {
-                return Ok(ContentMetrics {
-                    width: 0.0,
-                    height: 0.0,
-                });
-            }
-            let (width, height) = measure_text(text, &text_font);
-            Ok(ContentMetrics {
+unsafe fn measure_text_leaf(text: &str, style: &ResolvedStyle) -> ContentMetrics {
+    let (text_font, _) = make_font(style.font.as_ref(), 13);
+    if text.is_empty() {
+        return ContentMetrics {
+            width: 0.0,
+            height: 0.0,
+        };
+    }
+    let (width, height) = measure_text(text, &text_font);
+    ContentMetrics {
+        width: width + 2.0,
+        height,
+    }
+}
+
+/// # Safety
+/// Uses AppKit font/icon measurement and must run on the main thread inside a live
+/// autorelease pool.
+unsafe fn measure_icon_leaf(icon: &Icon, style: &ResolvedStyle) -> ContentMetrics {
+    let icon_spec = style.icon_font.as_ref().or(style.font.as_ref());
+    let (icon_font, default_icon_size) = make_font(icon_spec, 13);
+    let icon_size = f64::from(style.icon_size.unwrap_or(default_icon_size as u32));
+    match icon_content(icon) {
+        IconContent::None => ContentMetrics {
+            width: 0.0,
+            height: 0.0,
+        },
+        IconContent::Glyph(glyph) => {
+            let (width, height) = measure_text(&glyph, &icon_font);
+            ContentMetrics {
                 width: width + 2.0,
                 height,
-            })
-        }
-        LeafRef::Icon { icon, .. } => {
-            let icon_spec = resolved.icon_font.as_ref().or(resolved.font.as_ref());
-            let (icon_font, default_icon_size) = make_font(icon_spec, 13);
-            let icon_size = f64::from(resolved.icon_size.unwrap_or(default_icon_size as u32));
-            match icon_content(icon) {
-                IconContent::None => Ok(ContentMetrics {
-                    width: 0.0,
-                    height: 0.0,
-                }),
-                IconContent::Glyph(glyph) => {
-                    let (width, height) = measure_text(&glyph, &icon_font);
-                    Ok(ContentMetrics {
-                        width: width + 2.0,
-                        height,
-                    })
-                }
-                IconContent::SfSymbol(_) | IconContent::Image(_) => Ok(ContentMetrics {
-                    width: icon_size,
-                    height: icon_size,
-                }),
             }
+        }
+        IconContent::SfSymbol(_) | IconContent::Image(_) => ContentMetrics {
+            width: icon_size,
+            height: icon_size,
+        },
+    }
+}
+
+/// # Safety
+/// Uses AppKit font/icon measurement and must run on the main thread inside a live
+/// autorelease pool. `resolved` must mirror `content`'s child structure.
+unsafe fn collect_leaf_metrics(
+    content: &Content,
+    resolved: &ResolvedContentNode,
+    leaves: &mut Vec<ContentMetrics>,
+) {
+    match content {
+        Content::Row { children, .. } | Content::Column { children, .. } => {
+            for (child, resolved_child) in children.iter().zip(resolved.children.iter()) {
+                collect_leaf_metrics(child, resolved_child, leaves);
+            }
+        }
+        Content::Text { text, .. } => {
+            leaves.push(measure_text_leaf(text, &resolved.style));
+        }
+        Content::Icon { icon, .. } => {
+            leaves.push(measure_icon_leaf(icon, &resolved.style));
         }
     }
 }
@@ -1136,10 +1137,11 @@ fn item_content_geometry(
 
 fn item_measurement_from_content(
     content: Content,
+    resolved_content: ResolvedContentNode,
     leaves: Vec<ContentMetrics>,
     resolved: &ResolvedStyle,
 ) -> ItemMeasurement {
-    let root = barman_core::measure_content(&content, &leaves);
+    let root = barman_core::measure_styled_content(&content, &resolved_content, &leaves);
     let border = resolved
         .border
         .as_ref()
@@ -1159,6 +1161,7 @@ fn item_measurement_from_content(
         margin_top: f64::from(resolved.margin_top),
         margin_bottom: f64::from(resolved.margin_bottom),
         content,
+        resolved_content,
         leaves,
     }
 }
@@ -1166,15 +1169,20 @@ fn item_measurement_from_content(
 /// # Safety
 /// Uses AppKit font/icon measurement and must run on the main thread inside a live
 /// autorelease pool.
-unsafe fn measure_item(item: &Item, resolved: &ResolvedStyle) -> Result<ItemMeasurement, String> {
+unsafe fn measure_item(
+    item: &Item,
+    resolved: &ResolvedStyle,
+    resolved_content: ResolvedContentNode,
+) -> Result<ItemMeasurement, String> {
     let content = item.content.clone();
-    let mut leaf_refs = Vec::new();
-    collect_leaves(&content, &mut leaf_refs);
-    let mut leaves = Vec::with_capacity(leaf_refs.len());
-    for leaf in &leaf_refs {
-        leaves.push(measure_leaf(leaf, resolved)?);
-    }
-    Ok(item_measurement_from_content(content, leaves, resolved))
+    let mut leaves = Vec::new();
+    collect_leaf_metrics(&content, &resolved_content, &mut leaves);
+    Ok(item_measurement_from_content(
+        content,
+        resolved_content,
+        leaves,
+        resolved,
+    ))
 }
 
 fn layout_placed(
@@ -1349,38 +1357,79 @@ impl LeafTextView {
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `content` must be a valid
 /// live NSView that remains alive while the returned item container is attached.
-unsafe fn create_item_view(content: &NSView, height: f64, mtm: MainThreadMarker) -> ItemView {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
+unsafe fn paint_box_layer(view: &NSView, style: &ResolvedStyle) -> Result<(), String> {
+    let layer = view
+        .layer()
+        .ok_or_else(|| "item container has no CALayer".to_string())?;
+    let background_cg = match &style.background {
+        Some(background) => color(background).CGColor(),
+        None => NSColor::clearColor().CGColor(),
+    };
+    layer.setBackgroundColor(Some(&background_cg));
+    layer.setCornerRadius(f64::from(style.corner_radius));
+    layer.setMasksToBounds(true);
+    if let Some(border) = &style.border {
+        let border_cg = color(&border.color).CGColor();
+        layer.setBorderColor(Some(&border_cg));
+        layer.setBorderWidth(f64::from(border.width));
+    } else {
+        layer.setBorderWidth(0.0);
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool; `content` must be a valid
+/// live NSView that remains alive while the returned item container is attached.
+unsafe fn create_item_view(content: &NSView, mtm: MainThreadMarker) -> ItemView {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
     let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
     container.setWantsLayer(true);
+    let content_clip = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    content_clip.setWantsLayer(true);
+    if let Some(layer) = content_clip.layer() {
+        layer.setMasksToBounds(true);
+    }
+    container.addSubview(&content_clip);
     content.addSubview(&container);
     ItemView {
         container,
-        leaves: Vec::new(),
+        content_clip,
+        nodes: Vec::new(),
     }
 }
 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `parent` must be a valid
-/// live NSView that remains alive while the returned leaf view is attached.
-unsafe fn create_leaf_view(parent: &NSView, height: f64, mtm: MainThreadMarker) -> LeafView {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height));
+/// live NSView that remains alive while the returned node view is attached.
+unsafe fn create_node_view(parent_content: &NSView, mtm: MainThreadMarker) -> NodeView {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
     let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    container.setWantsLayer(true);
+    let content_clip = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    content_clip.setWantsLayer(true);
+    if let Some(layer) = content_clip.layer() {
+        layer.setMasksToBounds(true);
+    }
     let icon_label = LeafTextView::new(mtm, frame);
     let icon_image = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
     icon_image.setImageAlignment(NSImageAlignment::AlignCenter);
     icon_image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     icon_image.setImageFrameStyle(NSImageFrameStyle::None);
     let text_label = LeafTextView::new(mtm, frame);
-    parent.addSubview(&container);
-    container.addSubview(&icon_label);
-    container.addSubview(&icon_image);
-    container.addSubview(&text_label);
-    LeafView {
+    content_clip.addSubview(&icon_label);
+    content_clip.addSubview(&icon_image);
+    content_clip.addSubview(&text_label);
+    container.addSubview(&content_clip);
+    parent_content.addSubview(&container);
+    NodeView {
+        key: String::new(),
         container,
+        content_clip,
         icon_label,
         icon_image,
         text_label,
+        children: Vec::new(),
     }
 }
 
@@ -1411,33 +1460,29 @@ unsafe fn set_label(label: &LeafTextView, text: &str, font: &NSFont, text_color:
 }
 
 /// # Safety
-/// Must run on the main thread inside a live autorelease pool with valid live leaf views
-/// and finite frame geometry.
-unsafe fn update_leaf_view(
-    view: &LeafView,
-    frame: NSRect,
-    leaf: &LeafRef<'_>,
-    resolved: &ResolvedContentStyle,
+/// Must run on the main thread inside a live autorelease pool with valid live node views
+/// and finite content geometry.
+unsafe fn update_node_leaf(
+    view: &NodeView,
+    content: &Content,
+    style: &ResolvedStyle,
+    width: f64,
+    height: f64,
 ) {
-    view.container.setFrame(frame);
     view.icon_label.setHidden(true);
     view.icon_image.setHidden(true);
     view.text_label.setHidden(true);
-    let content_frame = NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(frame.size.width, frame.size.height),
-    );
-    let text_color = color(&resolved.foreground);
-    let icon_color = color(resolved.icon_color.as_ref().unwrap_or(&resolved.foreground));
-    match leaf {
-        LeafRef::Text { text, .. } => {
-            let (text_font, _) = make_font(resolved.font.as_ref(), 13);
+    let content_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
+    let text_color = color(&style.foreground);
+    let icon_color = color(style.icon_color.as_ref().unwrap_or(&style.foreground));
+    match content {
+        Content::Text { text, .. } => {
+            let (text_font, _) = make_font(style.font.as_ref(), 13);
             view.text_label.setFrame(content_frame);
             set_label(&view.text_label, text, &text_font, &text_color);
         }
-        LeafRef::Icon { icon, .. } => {
-            let (icon_font, _) =
-                make_font(resolved.icon_font.as_ref().or(resolved.font.as_ref()), 13);
+        Content::Icon { icon, .. } => {
+            let (icon_font, _) = make_font(style.icon_font.as_ref().or(style.font.as_ref()), 13);
             view.icon_label.setFrame(content_frame);
             view.icon_image.setFrame(content_frame);
             match icon_content(icon) {
@@ -1467,12 +1512,113 @@ unsafe fn update_leaf_view(
                 }
             }
         }
+        Content::Row { .. } | Content::Column { .. } => {}
+    }
+}
+
+fn node_key(content: &Content, parent_key: &str, index: usize, is_root: bool) -> String {
+    if let Some(id) = content.meta().id.as_deref() {
+        format!("id:{id}")
+    } else if is_root {
+        "path:root".into()
+    } else {
+        format!("path:{parent_key}/{index}")
     }
 }
 
 /// # Safety
+/// Must run on the main thread inside a live autorelease pool with valid live views.
+#[allow(clippy::too_many_arguments)]
+unsafe fn reconcile_node_view(
+    existing: Option<NodeView>,
+    parent_content: &NSView,
+    key: String,
+    content: &Content,
+    layout: &NodeLayout,
+    parent_origin_x: f64,
+    parent_origin_y: f64,
+    parent_content_height: f64,
+    mtm: MainThreadMarker,
+) -> Result<NodeView, String> {
+    let mut view = match existing {
+        Some(view) => view,
+        None => create_node_view(parent_content, mtm),
+    };
+    view.container.removeFromSuperview();
+    parent_content.addSubview(&view.container);
+    view.key = key;
+    let relative_x = layout.x - parent_origin_x;
+    let relative_y = layout.y - parent_origin_y;
+    let frame = NSRect::new(
+        NSPoint::new(
+            relative_x,
+            parent_content_height - relative_y - layout.height,
+        ),
+        NSSize::new(layout.width, layout.height),
+    );
+    view.container.setFrame(frame);
+    paint_box_layer(&view.container, &layout.style)?;
+
+    let content_left = layout.content.x - layout.x;
+    let content_top = layout.content.y - layout.y;
+    view.content_clip.setFrame(NSRect::new(
+        NSPoint::new(
+            content_left,
+            layout.height - content_top - layout.content.height,
+        ),
+        NSSize::new(layout.content.width, layout.content.height),
+    ));
+    update_node_leaf(
+        &view,
+        content,
+        &layout.style,
+        layout.content.width,
+        layout.content.height,
+    );
+
+    match content {
+        Content::Row { children, .. } | Content::Column { children, .. } => {
+            let mut old: std::collections::BTreeMap<String, NodeView> = view
+                .children
+                .drain(..)
+                .map(|node| (node.key.clone(), node))
+                .collect();
+            let mut next = Vec::with_capacity(children.len());
+            for (index, (child_content, child_layout)) in
+                children.iter().zip(layout.children.iter()).enumerate()
+            {
+                let child_key = node_key(child_content, &view.key, index, false);
+                let existing_child = old.remove(&child_key);
+                let child_view = reconcile_node_view(
+                    existing_child,
+                    &view.content_clip,
+                    child_key,
+                    child_content,
+                    child_layout,
+                    layout.content.x,
+                    layout.content.y,
+                    layout.content.height,
+                    mtm,
+                )?;
+                next.push(child_view);
+            }
+            for (_, stale) in old {
+                stale.container.removeFromSuperview();
+            }
+            view.children = next;
+        }
+        Content::Text { .. } | Content::Icon { .. } => {
+            for stale in view.children.drain(..) {
+                stale.container.removeFromSuperview();
+            }
+        }
+    }
+    Ok(view)
+}
+
+/// # Safety
 /// Must run on the main thread inside a live autorelease pool with valid live item views,
-/// finite frame geometry, and leaf views owned by the container.
+/// finite frame geometry, and node views owned by the content clip.
 unsafe fn update_item_view(
     view: &mut ItemView,
     placed: &PlacedItem,
@@ -1487,73 +1633,44 @@ unsafe fn update_item_view(
         NSSize::new(placed.box_width, box_height),
     );
     view.container.setFrame(frame);
-    let layer = view
-        .container
-        .layer()
-        .ok_or_else(|| "item container has no CALayer".to_string())?;
-    let background_cg = match &resolved.background {
-        Some(background) => color(background).CGColor(),
-        None => NSColor::clearColor().CGColor(),
-    };
-    layer.setBackgroundColor(Some(&background_cg));
-    layer.setCornerRadius(f64::from(resolved.corner_radius));
-    layer.setMasksToBounds(true);
-    if let Some(border) = &resolved.border {
-        let border_cg = color(&border.color).CGColor();
-        layer.setBorderColor(Some(&border_cg));
-        layer.setBorderWidth(f64::from(border.width));
-    } else {
-        layer.setBorderWidth(0.0);
-    }
+    paint_box_layer(&view.container, resolved)?;
 
-    let mut leaves = Vec::new();
-    collect_leaves(&measurement.content, &mut leaves);
-    while view.leaves.len() > leaves.len() {
-        let leaf = view.leaves.pop().expect("checked leaf count");
-        leaf.container.removeFromSuperview();
-    }
-    while view.leaves.len() < leaves.len() {
-        view.leaves
-            .push(create_leaf_view(&view.container, height, mtm));
-    }
-    let mut styles = Vec::with_capacity(leaves.len());
-    for leaf in &leaves {
-        let style = match leaf {
-            LeafRef::Text { meta, .. } | LeafRef::Icon { meta, .. } => &meta.style,
-        };
-        styles.push(
-            barman_core::resolve_content_style(resolved, Some(style))
-                .map_err(|error| error.to_string())?,
-        );
-    }
-    for leaf in &view.leaves {
-        leaf.container.setHidden(true);
-    }
     let (content_left, content_top_inset, inner_width, inner_height) =
         item_content_geometry(placed.box_width, box_height, resolved);
-    let placements = barman_core::layout_content(
+    view.content_clip.setFrame(NSRect::new(
+        NSPoint::new(content_left, box_height - content_top_inset - inner_height),
+        NSSize::new(inner_width, inner_height),
+    ));
+    let layout = barman_core::layout_styled_content(
         &measurement.content,
+        &measurement.resolved_content,
         &measurement.leaves,
         inner_width,
         inner_height,
         resolved.align,
     );
-    let content_top = box_height - content_top_inset;
-    for placement in placements {
-        let index = placement.leaf;
-        let leaf = &leaves[index];
-        let style = &styles[index];
-        let leaf_view = &view.leaves[index];
-        let leaf_frame = NSRect::new(
-            NSPoint::new(
-                content_left + placement.x,
-                content_top - placement.top - placement.height,
-            ),
-            NSSize::new(placement.width, placement.height),
-        );
-        leaf_view.container.setHidden(false);
-        update_leaf_view(leaf_view, leaf_frame, leaf, style);
+    let mut old: std::collections::BTreeMap<String, NodeView> = view
+        .nodes
+        .drain(..)
+        .map(|node| (node.key.clone(), node))
+        .collect();
+    let root_key = node_key(&measurement.content, "", 0, true);
+    let existing_root = old.remove(&root_key);
+    let root_view = reconcile_node_view(
+        existing_root,
+        &view.content_clip,
+        root_key,
+        &measurement.content,
+        &layout,
+        0.0,
+        0.0,
+        inner_height,
+        mtm,
+    )?;
+    for (_, stale) in old {
+        stale.container.removeFromSuperview();
     }
+    view.nodes = vec![root_view];
     Ok(())
 }
 
@@ -1575,6 +1692,7 @@ unsafe fn render_items(
     pressed: Option<&str>,
 ) -> Result<Vec<PlacedItem>, String> {
     let mtm = main_thread_marker();
+    let empty_nodes = std::collections::BTreeMap::new();
     let mut measurements = std::collections::BTreeMap::new();
     for id in groups.iter().flatten() {
         if let Some(item) = items.get(id).filter(|item| item.visible) {
@@ -1582,7 +1700,14 @@ unsafe fn render_items(
             let resolved =
                 barman_core::resolve_style_with(bar, theme, item_configs, id, item, &states)
                     .map_err(|error| error.to_string())?;
-            measurements.insert(id.clone(), measure_item(item, &resolved)?);
+            let nodes = item_configs
+                .get(id)
+                .map(|config| &config.nodes)
+                .unwrap_or(&empty_nodes);
+            let resolved_content =
+                barman_core::resolve_content_styles(&resolved, &item.content, nodes, &states)
+                    .map_err(|error| error.to_string())?;
+            measurements.insert(id.clone(), measure_item(item, &resolved, resolved_content)?);
         }
     }
     let spacing = f64::from(theme.item_spacing.unwrap_or(0));
@@ -1626,7 +1751,7 @@ unsafe fn render_items(
             .ok_or_else(|| format!("missing measurement for `{}`", placed_item.id))?;
         let view = views
             .entry(placed_item.id.clone())
-            .or_insert_with(|| create_item_view(content, height, mtm));
+            .or_insert_with(|| create_item_view(content, mtm));
         update_item_view(view, placed_item, &measurement, &resolved, height, mtm)?;
     }
     Ok(placed)
@@ -1872,6 +1997,23 @@ fn group_bounds(screen_width: f64, padding: f64, widths: [f64; 3]) -> [GroupBoun
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barman_core::NodeMeta;
+
+    fn default_resolved_content() -> ResolvedContentNode {
+        let style = barman_core::resolve_style_with(
+            &BarConfig::default(),
+            &Theme::default(),
+            &std::collections::BTreeMap::new(),
+            "test",
+            &Item::default(),
+            &[],
+        )
+        .unwrap();
+        ResolvedContentNode {
+            style,
+            children: Vec::new(),
+        }
+    }
 
     fn text_content(text: &str) -> Content {
         Content::Text {
@@ -2000,6 +2142,7 @@ mod tests {
                 margin_top: 0.0,
                 margin_bottom: 0.0,
                 content: Content::default(),
+                resolved_content: default_resolved_content(),
                 leaves: Vec::new(),
             },
         );
@@ -2284,14 +2427,20 @@ border={color="#ffffff",width=2}
             ..Default::default()
         };
         let resolved = barman_core::resolve_style(&config, "p.item", &item, &[]).unwrap();
-        let measurement = item_measurement_from_content(
-            text_content("x"),
-            vec![ContentMetrics {
-                width: 30.0,
-                height: 10.0,
-            }],
+        let content = text_content("x");
+        let leaves = vec![ContentMetrics {
+            width: 30.0,
+            height: 10.0,
+        }];
+        let resolved_content = barman_core::resolve_content_styles(
             &resolved,
-        );
+            &content,
+            &std::collections::BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let measurement =
+            item_measurement_from_content(content, resolved_content, leaves, &resolved);
         assert_eq!(measurement.box_width, 41.0); // 30 content + 7 padding + 4 border
         assert_eq!(measurement.total_width, 53.0); // border box + 12 transparent margin
         assert_eq!(
@@ -2312,14 +2461,20 @@ margin=10
         )
         .unwrap();
         let fixed_style = barman_core::resolve_style(&fixed, "p.item", &item, &[]).unwrap();
-        let fixed_measurement = item_measurement_from_content(
-            text_content("x"),
-            vec![ContentMetrics {
-                width: 30.0,
-                height: 10.0,
-            }],
+        let content = text_content("x");
+        let leaves = vec![ContentMetrics {
+            width: 30.0,
+            height: 10.0,
+        }];
+        let resolved_content = barman_core::resolve_content_styles(
             &fixed_style,
-        );
+            &content,
+            &std::collections::BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let fixed_measurement =
+            item_measurement_from_content(content, resolved_content, leaves, &fixed_style);
         assert_eq!(fixed_measurement.box_width, 50.0);
         assert_eq!(fixed_measurement.total_width, 70.0);
         assert_eq!(
@@ -2353,6 +2508,7 @@ margin=10
                 margin_top: 4.0,
                 margin_bottom: 6.0,
                 content: Content::default(),
+                resolved_content: default_resolved_content(),
                 leaves: Vec::new(),
             },
         );
@@ -2395,6 +2551,7 @@ margin=10
                 margin_top: 0.0,
                 margin_bottom: 0.0,
                 content: Content::default(),
+                resolved_content: default_resolved_content(),
                 leaves: Vec::new(),
             },
         );
@@ -2428,6 +2585,7 @@ margin=10
                     margin_top: 0.0,
                     margin_bottom: 0.0,
                     content: Content::default(),
+                    resolved_content: default_resolved_content(),
                     leaves: Vec::new(),
                 },
             );

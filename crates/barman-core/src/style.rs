@@ -863,6 +863,31 @@ pub struct ResolvedContentNode {
     pub children: Vec<ResolvedContentNode>,
 }
 
+fn inherited_resolved(parent: &ResolvedStyle) -> ResolvedStyle {
+    ResolvedStyle {
+        font: parent.font.clone(),
+        icon_font: parent.icon_font.clone(),
+        icon_color: parent.icon_color.clone(),
+        icon_size: parent.icon_size,
+        foreground: parent.foreground.clone(),
+        background: None,
+        padding_left: 0,
+        padding_right: 0,
+        padding_top: 0,
+        padding_bottom: 0,
+        margin_left: 0,
+        margin_right: 0,
+        margin_top: 0,
+        margin_bottom: 0,
+        corner_radius: 0,
+        border: None,
+        item_spacing: 0,
+        width: None,
+        height: None,
+        align: parent.align,
+    }
+}
+
 pub fn resolve_node_style(
     parent: &ResolvedStyle,
     meta: &NodeMeta,
@@ -885,7 +910,7 @@ pub fn resolve_node_style(
             states.push(state);
         }
     }
-    let mut resolved = parent.clone();
+    let mut resolved = inherited_resolved(parent);
     apply_style(&mut resolved, &meta.style);
     for state in &states {
         if let Some(style) = meta.states.get(*state) {
@@ -1446,6 +1471,356 @@ pub fn layout_content(
         &mut placements,
     );
     placements
+}
+
+/// AppKit-free rectangle in top-left coordinates, relative to an item's
+/// inner content box unless otherwise noted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl LayoutRect {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        self.width > 0.0
+            && self.height > 0.0
+            && x >= self.x
+            && x < self.x + self.width
+            && y >= self.y
+            && y < self.y + self.height
+    }
+
+    pub fn intersection(&self, other: &Self) -> Self {
+        let left = self.x.max(other.x);
+        let top = self.y.max(other.y);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        Self {
+            x: left,
+            y: top,
+            width: (right - left).max(0.0),
+            height: (bottom - top).max(0.0),
+        }
+    }
+}
+
+/// A laid-out content node. Border-box coordinates are in top-left item
+/// content coordinates; `outer` includes transparent margins, `content` is
+/// the inner box after border and padding, and `clip` is the ancestor clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeLayout {
+    pub style: ResolvedStyle,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub outer: LayoutRect,
+    pub content: LayoutRect,
+    pub clip: LayoutRect,
+    pub leaf: Option<usize>,
+    pub children: Vec<NodeLayout>,
+}
+
+struct LayoutPlan<'a> {
+    content: &'a Content,
+    resolved: &'a ResolvedContentNode,
+    leaf: Option<usize>,
+    natural_border_width: f64,
+    natural_border_height: f64,
+    children: Vec<LayoutPlan<'a>>,
+}
+
+fn style_border(style: &ResolvedStyle) -> f64 {
+    style
+        .border
+        .as_ref()
+        .map_or(0.0, |border| f64::from(border.width))
+}
+
+fn style_margins(style: &ResolvedStyle) -> (f64, f64, f64, f64) {
+    (
+        f64::from(style.margin_left),
+        f64::from(style.margin_right),
+        f64::from(style.margin_top),
+        f64::from(style.margin_bottom),
+    )
+}
+
+impl<'a> LayoutPlan<'a> {
+    fn border_width(&self) -> f64 {
+        self.resolved
+            .style
+            .width
+            .map(f64::from)
+            .unwrap_or(self.natural_border_width)
+            .max(0.0)
+    }
+
+    fn border_height(&self) -> f64 {
+        self.resolved
+            .style
+            .height
+            .map(f64::from)
+            .unwrap_or(self.natural_border_height)
+            .max(0.0)
+    }
+
+    fn outer_size(&self) -> (f64, f64) {
+        let (left, right, top, bottom) = style_margins(&self.resolved.style);
+        (
+            self.border_width() + left + right,
+            self.border_height() + top + bottom,
+        )
+    }
+}
+
+fn layout_plan<'a>(
+    content: &'a Content,
+    resolved: &'a ResolvedContentNode,
+    leaves: &[ContentMetrics],
+    leaf_cursor: &mut usize,
+) -> LayoutPlan<'a> {
+    let style = &resolved.style;
+    let border = style_border(style);
+    let extra_width = f64::from(style.padding_left) + f64::from(style.padding_right) + border * 2.0;
+    let extra_height =
+        f64::from(style.padding_top) + f64::from(style.padding_bottom) + border * 2.0;
+    match content {
+        Content::Text { .. } | Content::Icon { .. } => {
+            let index = *leaf_cursor;
+            *leaf_cursor += 1;
+            let metrics = leaves.get(index).copied().unwrap_or(ContentMetrics {
+                width: 0.0,
+                height: 0.0,
+            });
+            LayoutPlan {
+                content,
+                resolved,
+                leaf: Some(index),
+                natural_border_width: metrics.width + extra_width,
+                natural_border_height: metrics.height + extra_height,
+                children: Vec::new(),
+            }
+        }
+        Content::Row { gap, children, .. } | Content::Column { gap, children, .. } => {
+            let child_plans: Vec<_> = children
+                .iter()
+                .zip(resolved.children.iter())
+                .map(|(child, resolved_child)| {
+                    layout_plan(child, resolved_child, leaves, leaf_cursor)
+                })
+                .collect();
+            let gap = f64::from(gap.unwrap_or(0));
+            let is_row = matches!(content, Content::Row { .. });
+            let mut content_width = 0.0_f64;
+            let mut content_height = 0.0_f64;
+            if is_row {
+                for (index, child) in child_plans.iter().enumerate() {
+                    let (width, height) = child.outer_size();
+                    content_width += width;
+                    if index + 1 < child_plans.len() {
+                        content_width += gap;
+                    }
+                    content_height = content_height.max(height);
+                }
+            } else {
+                for (index, child) in child_plans.iter().enumerate() {
+                    let (width, height) = child.outer_size();
+                    content_width = content_width.max(width);
+                    content_height += height;
+                    if index + 1 < child_plans.len() {
+                        content_height += gap;
+                    }
+                }
+            }
+            LayoutPlan {
+                content,
+                resolved,
+                leaf: None,
+                natural_border_width: content_width + extra_width,
+                natural_border_height: content_height + extra_height,
+                children: child_plans,
+            }
+        }
+    }
+}
+
+/// Natural outer size of a styled content tree, including root margins.
+pub fn measure_styled_content(
+    content: &Content,
+    resolved: &ResolvedContentNode,
+    leaves: &[ContentMetrics],
+) -> ContentMetrics {
+    let plan = layout_plan(content, resolved, leaves, &mut 0);
+    let (width, height) = plan.outer_size();
+    ContentMetrics { width, height }
+}
+
+fn place_layout_plan(
+    plan: &LayoutPlan<'_>,
+    border_x: f64,
+    border_y: f64,
+    clip: LayoutRect,
+) -> NodeLayout {
+    let style = plan.resolved.style.clone();
+    let width = plan.border_width();
+    let height = plan.border_height();
+    let (margin_left, margin_right, margin_top, margin_bottom) = style_margins(&style);
+    let outer = LayoutRect {
+        x: border_x - margin_left,
+        y: border_y - margin_top,
+        width: width + margin_left + margin_right,
+        height: height + margin_top + margin_bottom,
+    };
+    let border = style_border(&style);
+    let content = LayoutRect {
+        x: border_x + border + f64::from(style.padding_left),
+        y: border_y + border + f64::from(style.padding_top),
+        width: (width
+            - f64::from(style.padding_left)
+            - f64::from(style.padding_right)
+            - border * 2.0)
+            .max(0.0),
+        height: (height
+            - f64::from(style.padding_top)
+            - f64::from(style.padding_bottom)
+            - border * 2.0)
+            .max(0.0),
+    };
+    let child_clip = clip.intersection(&content);
+    let children = match plan.content {
+        Content::Row { align, gap, .. } | Content::Column { align, gap, .. } => {
+            let gap = f64::from(gap.unwrap_or(0));
+            let is_row = matches!(plan.content, Content::Row { .. });
+            let default_align = if is_row {
+                ContentAlign::Center
+            } else {
+                ContentAlign::Start
+            };
+            let align = align.unwrap_or(default_align);
+            let mut positioned = Vec::with_capacity(plan.children.len());
+            if is_row {
+                let mut cursor_x = content.x;
+                for child in &plan.children {
+                    let (outer_width, outer_height) = child.outer_size();
+                    let (_, _, child_margin_top, _) = style_margins(&child.resolved.style);
+                    let outer_y = content.y
+                        + match align {
+                            ContentAlign::Start => 0.0,
+                            ContentAlign::Center => (content.height - outer_height) / 2.0,
+                            ContentAlign::End => content.height - outer_height,
+                        };
+                    positioned.push(place_layout_plan(
+                        child,
+                        cursor_x + f64::from(child.resolved.style.margin_left),
+                        outer_y + child_margin_top,
+                        child_clip,
+                    ));
+                    cursor_x += outer_width + gap;
+                }
+            } else {
+                let mut cursor_y = content.y;
+                for child in &plan.children {
+                    let (outer_width, outer_height) = child.outer_size();
+                    let (child_margin_left, _, _, _) = style_margins(&child.resolved.style);
+                    let outer_x = content.x
+                        + match align {
+                            ContentAlign::Start => 0.0,
+                            ContentAlign::Center => (content.width - outer_width) / 2.0,
+                            ContentAlign::End => content.width - outer_width,
+                        };
+                    positioned.push(place_layout_plan(
+                        child,
+                        outer_x + child_margin_left,
+                        cursor_y + f64::from(child.resolved.style.margin_top),
+                        child_clip,
+                    ));
+                    cursor_y += outer_height + gap;
+                }
+            }
+            positioned
+        }
+        Content::Text { .. } | Content::Icon { .. } => Vec::new(),
+    };
+    NodeLayout {
+        style,
+        x: border_x,
+        y: border_y,
+        width,
+        height,
+        outer,
+        content,
+        clip,
+        leaf: plan.leaf,
+        children,
+    }
+}
+
+/// Lay out a styled content tree inside an item's inner content box. The
+/// returned root and descendants use top-left coordinates relative to that
+/// inner box; clipping is represented explicitly on every node.
+pub fn layout_styled_content(
+    content: &Content,
+    resolved: &ResolvedContentNode,
+    leaves: &[ContentMetrics],
+    inner_width: f64,
+    inner_height: f64,
+    item_align: TextAlign,
+) -> NodeLayout {
+    let inner_width = inner_width.max(0.0);
+    let inner_height = inner_height.max(0.0);
+    let plan = layout_plan(content, resolved, leaves, &mut 0);
+    let (outer_width, outer_height) = plan.outer_size();
+    let (margin_left, _, margin_top, _) = style_margins(&plan.resolved.style);
+    let outer_x = match item_align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => ((inner_width - outer_width) / 2.0).max(0.0),
+        TextAlign::Right => (inner_width - outer_width).max(0.0),
+    };
+    let outer_y = if outer_height <= inner_height {
+        (inner_height - outer_height) / 2.0
+    } else {
+        0.0
+    };
+    let clip = LayoutRect {
+        x: 0.0,
+        y: 0.0,
+        width: inner_width,
+        height: inner_height,
+    };
+    place_layout_plan(&plan, outer_x + margin_left, outer_y + margin_top, clip)
+}
+
+/// Return the deepest laid-out node whose border box and ancestor clip contain
+/// the point. Margins stay transparent; descendants are checked before parents.
+pub fn hit_test_content<'a>(
+    content: &'a Content,
+    layout: &'a NodeLayout,
+    x: f64,
+    y: f64,
+) -> Option<(&'a Content, &'a NodeLayout)> {
+    let border = LayoutRect {
+        x: layout.x,
+        y: layout.y,
+        width: layout.width,
+        height: layout.height,
+    };
+    if !layout.clip.contains(x, y) || !border.contains(x, y) {
+        return None;
+    }
+    if let Content::Row { children, .. } | Content::Column { children, .. } = content {
+        for (index, child) in children.iter().enumerate().rev() {
+            if let Some(child_layout) = layout.children.get(index) {
+                if let Some(hit) = hit_test_content(child, child_layout, x, y) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    Some((content, layout))
 }
 
 #[cfg(test)]
@@ -2094,6 +2469,7 @@ foreground='#fedcba'
             meta: NodeMeta {
                 id: Some("body".into()),
                 style: Style {
+                    foreground: Some("#888888".into()),
                     background: Some("#222222".into()),
                     padding: Some(Insets::Uniform(3)),
                     height: Some(30),
@@ -2110,34 +2486,43 @@ foreground='#fedcba'
             },
             gap: Some(1),
             align: None,
-            children: vec![Content::Text {
-                meta: NodeMeta {
-                    id: Some("label".into()),
-                    action: Some("go".into()),
-                    style: Style {
-                        foreground: Some("#000000".into()),
+            children: vec![
+                Content::Text {
+                    meta: NodeMeta {
+                        id: Some("label".into()),
+                        action: Some("go".into()),
+                        style: Style {
+                            foreground: Some("#000000".into()),
+                            ..Default::default()
+                        },
+                        states: BTreeMap::from([
+                            (
+                                "hover".into(),
+                                Style {
+                                    background: Some("#333333".into()),
+                                    ..Default::default()
+                                },
+                            ),
+                            (
+                                "error".into(),
+                                Style {
+                                    foreground: Some("#ff0000".into()),
+                                    ..Default::default()
+                                },
+                            ),
+                        ]),
+                        state: Some("error".into()),
+                    },
+                    text: "hi".into(),
+                },
+                Content::Text {
+                    meta: NodeMeta {
+                        id: Some("subtitle".into()),
                         ..Default::default()
                     },
-                    states: BTreeMap::from([
-                        (
-                            "hover".into(),
-                            Style {
-                                background: Some("#333333".into()),
-                                ..Default::default()
-                            },
-                        ),
-                        (
-                            "error".into(),
-                            Style {
-                                foreground: Some("#ff0000".into()),
-                                ..Default::default()
-                            },
-                        ),
-                    ]),
-                    state: Some("error".into()),
+                    text: "artist".into(),
                 },
-                text: "hi".into(),
-            }],
+            ],
         };
         let item_config = config.items.get("demo.widget").unwrap();
         let base = resolve_style(&config, "demo.widget", &item, &[]).unwrap();
@@ -2149,7 +2534,11 @@ foreground='#fedcba'
         let label = &tree.children[0].style;
         assert_eq!(label.foreground, "#abcdef");
         assert_eq!(label.background.as_deref(), Some("#111111"));
-        assert_eq!(label.padding_left, 3);
+        assert_eq!(label.padding_left, 0);
+        let subtitle = &tree.children[1].style;
+        assert_eq!(subtitle.foreground, "#888888");
+        assert_eq!(subtitle.background, None);
+        assert_eq!(subtitle.padding_left, 0);
 
         item.popup = Some(Popup {
             trigger: PopupTrigger::Click,
@@ -2234,5 +2623,143 @@ foreground='#fedcba'
             ..Default::default()
         };
         assert!(matches!(validate_popup(&bad_style), Err(Error::Style(_))));
+    }
+
+    #[test]
+    fn styled_layout_boxes_paint_containers_and_hit_test_nested_nodes() {
+        let content = Content::Row {
+            meta: NodeMeta {
+                id: Some("root".into()),
+                style: Style {
+                    background: Some("#111111".into()),
+                    padding: Some(Insets::Uniform(4)),
+                    border: Some(Border {
+                        color: "#ffffff".into(),
+                        width: 1,
+                    }),
+                    width: Some(120),
+                    height: Some(40),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            gap: Some(2),
+            align: Some(ContentAlign::Center),
+            children: vec![
+                Content::Column {
+                    meta: NodeMeta {
+                        id: Some("meta".into()),
+                        style: Style {
+                            background: Some("#222222".into()),
+                            padding: Some(Insets::Uniform(1)),
+                            margin: Some(Insets::Uniform(2)),
+                            border: Some(Border {
+                                color: "#333333".into(),
+                                width: 1,
+                            }),
+                            width: Some(50),
+                            height: Some(20),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    gap: None,
+                    align: Some(ContentAlign::Start),
+                    children: vec![Content::Text {
+                        meta: NodeMeta {
+                            id: Some("title".into()),
+                            action: Some("play".into()),
+                            ..Default::default()
+                        },
+                        text: "Song".into(),
+                    }],
+                },
+                Content::Icon {
+                    meta: NodeMeta {
+                        id: Some("control".into()),
+                        action: Some("next".into()),
+                        style: Style {
+                            padding: Some(Insets::Uniform(2)),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    icon: "I".into(),
+                },
+            ],
+        };
+        let config: Config = toml::from_str("packages=[]").unwrap();
+        let base = resolve_style(&config, "demo.widget", &item(), &[]).unwrap();
+        let resolved = resolve_content_styles(&base, &content, &BTreeMap::new(), &[]).unwrap();
+        let leaves = [
+            ContentMetrics {
+                width: 30.0,
+                height: 10.0,
+            },
+            ContentMetrics {
+                width: 10.0,
+                height: 10.0,
+            },
+        ];
+        let layout =
+            layout_styled_content(&content, &resolved, &leaves, 300.0, 100.0, TextAlign::Left);
+        assert_eq!(
+            (layout.x, layout.y, layout.width, layout.height),
+            (0.0, 30.0, 120.0, 40.0)
+        );
+        assert_eq!(
+            (
+                layout.content.x,
+                layout.content.y,
+                layout.content.width,
+                layout.content.height
+            ),
+            (5.0, 35.0, 110.0, 30.0)
+        );
+        assert_eq!(layout.style.background.as_deref(), Some("#111111"));
+
+        let meta = &layout.children[0];
+        assert_eq!(meta.style.background.as_deref(), Some("#222222"));
+        assert_eq!(
+            (meta.x, meta.y, meta.width, meta.height),
+            (7.0, 40.0, 50.0, 20.0)
+        );
+        assert_eq!(
+            meta.outer,
+            LayoutRect {
+                x: 5.0,
+                y: 38.0,
+                width: 54.0,
+                height: 24.0
+            }
+        );
+        assert_eq!(
+            meta.content,
+            LayoutRect {
+                x: 9.0,
+                y: 42.0,
+                width: 46.0,
+                height: 16.0
+            }
+        );
+        let title = &meta.children[0];
+        assert_eq!(
+            (title.x, title.y, title.width, title.height),
+            (9.0, 42.0, 30.0, 10.0)
+        );
+        let control = &layout.children[1];
+        assert_eq!(
+            (control.x, control.y, control.width, control.height),
+            (61.0, 43.0, 14.0, 14.0)
+        );
+
+        let hit = hit_test_content(&content, &layout, title.x + 1.0, title.y + 1.0).unwrap();
+        assert_eq!(hit.0.meta().id.as_deref(), Some("title"));
+        let hit = hit_test_content(&content, &layout, meta.x + 0.5, meta.y + 0.5).unwrap();
+        assert_eq!(hit.0.meta().id.as_deref(), Some("meta"));
+        let hit =
+            hit_test_content(&content, &layout, meta.outer.x + 0.5, meta.outer.y + 0.5).unwrap();
+        assert_eq!(hit.0.meta().id.as_deref(), Some("root"));
+        assert!(hit_test_content(&content, &layout, layout.x - 1.0, layout.y).is_none());
     }
 }

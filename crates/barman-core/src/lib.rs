@@ -174,6 +174,14 @@ pub struct Config {
     pub layered_defaults: LayeredDefaults,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BarDisplays {
+    #[default]
+    All,
+    Active,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BarConfig {
@@ -185,6 +193,8 @@ pub struct BarConfig {
     pub background: String,
     #[serde(default = "default_bar_foreground")]
     pub foreground: String,
+    #[serde(default)]
+    pub displays: BarDisplays,
 }
 
 impl Default for BarConfig {
@@ -194,6 +204,7 @@ impl Default for BarConfig {
             padding: default_bar_padding(),
             background: default_bar_background(),
             foreground: default_bar_foreground(),
+            displays: BarDisplays::default(),
         }
     }
 }
@@ -801,6 +812,10 @@ mod tests {
         let config: Config = toml::from_str("packages=['p']").unwrap();
         assert_eq!(config.bar.height, 26);
         assert_eq!(config.bar.padding, 8);
+        assert_eq!(config.bar.displays, BarDisplays::All);
+        let active: Config = toml::from_str("packages=[]\n[bar]\ndisplays='active'").unwrap();
+        assert_eq!(active.bar.displays, BarDisplays::Active);
+        assert!(toml::from_str::<Config>("packages=[]\n[bar]\ndisplays='pointer'").is_err());
         validate_bar_config(&config.bar).unwrap();
         assert!(valid_color("#1e2Fff"));
         assert!(valid_color("#1e2Fff80"));

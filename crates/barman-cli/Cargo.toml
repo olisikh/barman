@@ -21,7 +21,7 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["alloc", "NSAttributedString", "NSAutoreleasePool", "NSDate", "NSDictionary", "NSObject", "NSRunLoop", "NSString", "NSURL", "NSValue"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSAttributedString", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSImage", "NSImageCell", "NSImageView", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSStringDrawing", "NSText", "NSTextField", "NSView", "NSWindow", "NSParagraphStyle", "NSRunningApplication", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSAttributedString", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSImage", "NSImageCell", "NSImageView", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSStringDrawing", "NSText", "NSTextField", "NSTrackingArea", "NSView", "NSWindow", "NSParagraphStyle", "NSRunningApplication", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFError", "CFURL"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColor"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation", "objc2-core-graphics"] }

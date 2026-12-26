@@ -929,23 +929,56 @@ pub fn resolve_node_style(
     Ok(resolved)
 }
 
-pub fn resolve_content_styles(
+pub fn resolve_content_styles<'a>(
     parent: &ResolvedStyle,
     content: &Content,
     user_nodes: &BTreeMap<String, NodeConfig>,
-    host_states: &[&str],
+    host_states: &'a [&'a str],
 ) -> Result<ResolvedContentNode, Error> {
-    let meta = content.meta();
-    let config = meta.id.as_deref().and_then(|id| user_nodes.get(id));
-    let style = resolve_node_style(parent, meta, config, host_states)?;
-    let children = match content {
-        Content::Row { children, .. } | Content::Column { children, .. } => children
-            .iter()
-            .map(|child| resolve_content_styles(&style, child, user_nodes, host_states))
-            .collect::<Result<Vec<_>, _>>()?,
-        Content::Text { .. } | Content::Icon { .. } => Vec::new(),
-    };
-    Ok(ResolvedContentNode { style, children })
+    resolve_content_styles_with(parent, content, user_nodes, |_, _| host_states.to_vec())
+}
+
+pub fn resolve_content_styles_with<'a, F>(
+    parent: &ResolvedStyle,
+    content: &Content,
+    user_nodes: &BTreeMap<String, NodeConfig>,
+    mut states_for: F,
+) -> Result<ResolvedContentNode, Error>
+where
+    F: FnMut(&Content, &[usize]) -> Vec<&'a str>,
+{
+    fn recurse<'a, F>(
+        parent: &ResolvedStyle,
+        content: &Content,
+        user_nodes: &BTreeMap<String, NodeConfig>,
+        path: &mut Vec<usize>,
+        states_for: &mut F,
+    ) -> Result<ResolvedContentNode, Error>
+    where
+        F: FnMut(&Content, &[usize]) -> Vec<&'a str>,
+    {
+        let meta = content.meta();
+        let config = meta.id.as_deref().and_then(|id| user_nodes.get(id));
+        let host_states = states_for(content, path);
+        let style = resolve_node_style(parent, meta, config, &host_states)?;
+        let children = match content {
+            Content::Row { children, .. } | Content::Column { children, .. } => {
+                let mut resolved_children = Vec::with_capacity(children.len());
+                for (index, child) in children.iter().enumerate() {
+                    path.push(index);
+                    let resolved = recurse(&style, child, user_nodes, path, states_for)?;
+                    path.pop();
+                    resolved_children.push(resolved);
+                }
+                resolved_children
+            }
+            Content::Text { .. } | Content::Icon { .. } => Vec::new(),
+        };
+        Ok(ResolvedContentNode { style, children })
+    }
+
+    let mut path = Vec::new();
+    recurse(parent, content, user_nodes, &mut path, &mut states_for)
 }
 
 fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
@@ -1794,33 +1827,70 @@ pub fn layout_styled_content(
     place_layout_plan(&plan, outer_x + margin_left, outer_y + margin_top, clip)
 }
 
+/// Return the hit path from the content root to the deepest laid-out node
+/// whose border box and ancestor clip contain the point. Margins stay
+/// transparent; descendants are checked before parents.
+pub fn hit_test_content_chain<'a>(
+    content: &'a Content,
+    layout: &'a NodeLayout,
+    x: f64,
+    y: f64,
+) -> Vec<(Vec<usize>, &'a Content, &'a NodeLayout)> {
+    fn visit<'a>(
+        content: &'a Content,
+        layout: &'a NodeLayout,
+        x: f64,
+        y: f64,
+        path: &mut Vec<usize>,
+        out: &mut Vec<(Vec<usize>, &'a Content, &'a NodeLayout)>,
+    ) -> bool {
+        let border = LayoutRect {
+            x: layout.x,
+            y: layout.y,
+            width: layout.width,
+            height: layout.height,
+        };
+        if !layout.clip.contains(x, y) || !border.contains(x, y) {
+            return false;
+        }
+        if let Content::Row { children, .. } | Content::Column { children, .. } = content {
+            for (index, child) in children.iter().enumerate().rev() {
+                if let Some(child_layout) = layout.children.get(index) {
+                    path.push(index);
+                    if visit(child, child_layout, x, y, path, out) {
+                        path.pop();
+                        out.push((path.clone(), content, layout));
+                        return true;
+                    }
+                    path.pop();
+                }
+            }
+        }
+        out.push((path.clone(), content, layout));
+        true
+    }
+
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    if visit(content, layout, x, y, &mut path, &mut out) {
+        out.reverse();
+        out
+    } else {
+        Vec::new()
+    }
+}
+
 /// Return the deepest laid-out node whose border box and ancestor clip contain
-/// the point. Margins stay transparent; descendants are checked before parents.
+/// the point.
 pub fn hit_test_content<'a>(
     content: &'a Content,
     layout: &'a NodeLayout,
     x: f64,
     y: f64,
 ) -> Option<(&'a Content, &'a NodeLayout)> {
-    let border = LayoutRect {
-        x: layout.x,
-        y: layout.y,
-        width: layout.width,
-        height: layout.height,
-    };
-    if !layout.clip.contains(x, y) || !border.contains(x, y) {
-        return None;
-    }
-    if let Content::Row { children, .. } | Content::Column { children, .. } = content {
-        for (index, child) in children.iter().enumerate().rev() {
-            if let Some(child_layout) = layout.children.get(index) {
-                if let Some(hit) = hit_test_content(child, child_layout, x, y) {
-                    return Some(hit);
-                }
-            }
-        }
-    }
-    Some((content, layout))
+    hit_test_content_chain(content, layout, x, y)
+        .pop()
+        .map(|(_, content, layout)| (content, layout))
 }
 
 #[cfg(test)]
@@ -2761,5 +2831,89 @@ foreground='#fedcba'
             hit_test_content(&content, &layout, meta.outer.x + 0.5, meta.outer.y + 0.5).unwrap();
         assert_eq!(hit.0.meta().id.as_deref(), Some("root"));
         assert!(hit_test_content(&content, &layout, layout.x - 1.0, layout.y).is_none());
+    }
+
+    #[test]
+    fn per_node_host_states_follow_pointer_paths_and_hit_chain_reports_paths() {
+        let state = |color: &str| Style {
+            background: Some(color.into()),
+            ..Default::default()
+        };
+        let content = Content::Column {
+            meta: NodeMeta::default(),
+            gap: Some(2),
+            align: Some(ContentAlign::Start),
+            children: vec![
+                Content::Text {
+                    meta: NodeMeta {
+                        id: Some("first".into()),
+                        action: Some("a".into()),
+                        style: Style {
+                            background: Some("#111111".into()),
+                            ..Default::default()
+                        },
+                        states: BTreeMap::from([
+                            ("hover".into(), state("#aaaaaa")),
+                            ("pressed".into(), state("#bbbbbb")),
+                        ]),
+                        ..Default::default()
+                    },
+                    text: "a".into(),
+                },
+                Content::Text {
+                    meta: NodeMeta {
+                        id: Some("second".into()),
+                        action: Some("b".into()),
+                        style: Style {
+                            background: Some("#222222".into()),
+                            ..Default::default()
+                        },
+                        states: BTreeMap::from([("hover".into(), state("#cccccc"))]),
+                        ..Default::default()
+                    },
+                    text: "b".into(),
+                },
+            ],
+        };
+        let config: Config = toml::from_str("packages=[]").unwrap();
+        let base = resolve_style(&config, "demo.widget", &item(), &[]).unwrap();
+        let resolved = resolve_content_styles_with(&base, &content, &BTreeMap::new(), |_, path| {
+            if path == [0] {
+                vec!["pressed"]
+            } else if path == [1] {
+                vec!["hover"]
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap();
+        assert_eq!(resolved.style.background, None);
+        assert_eq!(
+            resolved.children[0].style.background.as_deref(),
+            Some("#bbbbbb")
+        );
+        assert_eq!(
+            resolved.children[1].style.background.as_deref(),
+            Some("#cccccc")
+        );
+        let leaves = [
+            ContentMetrics {
+                width: 10.0,
+                height: 10.0,
+            },
+            ContentMetrics {
+                width: 10.0,
+                height: 10.0,
+            },
+        ];
+        let layout =
+            layout_styled_content(&content, &resolved, &leaves, 100.0, 100.0, TextAlign::Left);
+        let second = &layout.children[1];
+        let chain = hit_test_content_chain(&content, &layout, second.x + 1.0, second.y + 1.0);
+        assert_eq!(chain.len(), 2);
+        assert!(chain[0].0.is_empty());
+        assert_eq!(chain[1].0, vec![1]);
+        assert_eq!(chain[1].1.meta().id.as_deref(), Some("second"));
+        assert_eq!(chain[1].1.meta().action.as_deref(), Some("b"));
     }
 }

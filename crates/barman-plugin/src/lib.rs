@@ -1507,7 +1507,7 @@ mod tests {
                 handlers = {
                     count = {
                         click = function(e)
-                            return { { id = 'count', content = { type = 'text', text = 'clicks ' .. e.button } } }
+                            return { { id = 'count', content = { type = 'text', text = 'clicks ' .. e.button .. ' ' .. tostring(e.target) .. ' ' .. tostring(e.action) .. ' ' .. e.type } } }
                         end,
                     },
                 },
@@ -1518,13 +1518,17 @@ mod tests {
         let event = PluginEvent {
             kind: "click".into(),
             item: Some("count".into()),
+            target: Some("play".into()),
             button: Some(1),
             modifiers: Vec::new(),
-            action: None,
+            action: Some("toggle".into()),
         };
         assert!(handle.try_event(event).unwrap());
         let updates = wait_event(&handle).unwrap();
-        assert_eq!(content_text(&updates[0]), Some("clicks 1"));
+        assert_eq!(
+            content_text(&updates[0]),
+            Some("clicks 1 play toggle click")
+        );
         drop(handle);
         let _ = fs::remove_dir_all(p);
     }

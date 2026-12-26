@@ -169,8 +169,8 @@ use objc2_app_kit::{
     NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSImageAlignment, NSImageFrameStyle, NSImageScaling,
     NSImageView, NSLigatureAttributeName, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSScreen,
-    NSStringDrawing, NSStringDrawingOptions, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSStringDrawing, NSStringDrawingOptions, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedString, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber,
@@ -354,6 +354,18 @@ pub fn run_host(
         let content_view = window
             .contentView()
             .ok_or("AppKit window has no content view")?;
+        let tracking_area = NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            content_view.bounds(),
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect
+                | NSTrackingAreaOptions::EnabledDuringMouseDrag,
+            Some(content_view.as_ref()),
+            None,
+        );
+        content_view.addTrackingArea(&tracking_area);
         let mut views: std::collections::BTreeMap<String, ItemView> =
             std::collections::BTreeMap::new();
         let mut placed: Vec<PlacedItem> = render_items(
@@ -369,8 +381,8 @@ pub fn run_host(
             None,
             None,
         )?;
-        let mut hovered: Option<String> = None;
-        let mut pressed: Option<String> = None;
+        let mut hovered: Option<PointerSelection> = None;
+        let mut pressed: Option<PointerSelection> = None;
         window.setAcceptsMouseMovedEvents(true);
         // Explicitly order the window onscreen before entering the event loop.
         window.makeKeyAndOrderFront(None);
@@ -465,8 +477,8 @@ pub fn run_host(
                                             screen_frame,
                                             &mut views,
                                             &mut placed,
-                                            hovered.as_deref(),
-                                            pressed.as_deref(),
+                                            hovered.as_ref(),
+                                            pressed.as_ref(),
                                             &mut font_files,
                                             &mut registered_fonts,
                                             &snapshot,
@@ -519,8 +531,8 @@ pub fn run_host(
                                     screen_frame,
                                     &mut views,
                                     &mut placed,
-                                    hovered.as_deref(),
-                                    pressed.as_deref(),
+                                    hovered.as_ref(),
+                                    pressed.as_ref(),
                                     &mut font_files,
                                     &mut registered_fonts,
                                     &snapshot,
@@ -580,35 +592,33 @@ pub fn run_host(
             if let Some(event) = event {
                 match event.r#type() {
                     NSEventType::LeftMouseDown => {
-                        // Left mouse down.
-                        let location = event.locationInWindow();
-                        if let Some(hit) = hit_test_placed(&placed, location.x, location.y, height)
+                        if let Some(selection) =
+                            locate_pointer(&placed, &items, height, event.locationInWindow())
                         {
-                            let id = hit.id.clone();
-                            pressed = Some(id.clone());
+                            pressed = Some(selection);
                             interaction_changed = true;
-                            dispatch_item_event(
-                                &plugins,
-                                &id,
-                                "click",
-                                Some(1),
-                                event_modifiers(&event),
-                                None,
-                            );
                         }
                     }
                     NSEventType::LeftMouseUp => {
-                        // Left mouse up.
-                        if pressed.take().is_some() {
+                        let release =
+                            locate_pointer(&placed, &items, height, event.locationInWindow());
+                        if let Some(selection) = pressed.take() {
                             interaction_changed = true;
+                            if released_click(&selection, release.as_ref()).is_some() {
+                                dispatch_selection_event(
+                                    &plugins,
+                                    &selection,
+                                    "click",
+                                    Some(1),
+                                    event_modifiers(&event),
+                                );
+                            }
                         }
                     }
                     NSEventType::RightMouseDown => {
-                        // Right mouse down: show the item's menu, or send right_click.
                         let location = event.locationInWindow();
-                        if let Some(hit) = hit_test_placed(&placed, location.x, location.y, height)
-                        {
-                            let id = hit.id.clone();
+                        if let Some(selection) = locate_pointer(&placed, &items, height, location) {
+                            let id = selection.item.clone();
                             if let Some(item) = items.get(&id) {
                                 if !item.menu.is_empty() {
                                     if let Some(action) =
@@ -618,60 +628,45 @@ pub fn run_host(
                                             &plugins,
                                             &id,
                                             "menu_action",
+                                            None,
                                             Some(2),
                                             event_modifiers(&event),
                                             Some(action),
                                         );
                                     }
                                 } else {
-                                    dispatch_item_event(
+                                    dispatch_selection_event(
                                         &plugins,
-                                        &id,
+                                        &selection,
                                         "right_click",
                                         Some(2),
                                         event_modifiers(&event),
-                                        None,
                                     );
                                 }
                             }
                         }
                     }
-                    NSEventType::MouseMoved => {
-                        // Mouse moved: update the host-managed hover state.
-                        let location = event.locationInWindow();
-                        let new_hover = hit_test_placed(&placed, location.x, location.y, height)
-                            .map(|hit| hit.id.clone());
-                        if new_hover != hovered {
-                            if let Some(old) = hovered.take() {
-                                dispatch_item_event(
-                                    &plugins,
-                                    &old,
-                                    "hover_leave",
-                                    None,
-                                    Vec::new(),
-                                    None,
-                                );
-                            }
-                            if let Some(new) = new_hover {
-                                dispatch_item_event(
-                                    &plugins,
-                                    &new,
-                                    "hover_enter",
-                                    None,
-                                    Vec::new(),
-                                    None,
-                                );
-                                hovered = Some(new);
-                            } else {
-                                hovered = None;
-                            }
-                            interaction_changed = true;
-                        }
+                    NSEventType::MouseMoved | NSEventType::MouseEntered => {
+                        let new_hover =
+                            locate_pointer(&placed, &items, height, event.locationInWindow());
+                        interaction_changed |= update_hover(&plugins, new_hover, &mut hovered);
+                    }
+                    NSEventType::MouseExited => {
+                        interaction_changed |= update_hover(&plugins, None, &mut hovered);
                     }
                     _ => {}
                 }
                 app.sendEvent(&event);
             }
+            // Reconcile hover from the current pointer position so enter/leave and
+            // layout changes do not depend on continuous MouseMoved events.
+            let pointer_selection = locate_pointer(
+                &placed,
+                &items,
+                height,
+                window.mouseLocationOutsideOfEventStream(),
+            );
+            interaction_changed |= update_hover(&plugins, pointer_selection, &mut hovered);
 
             let now = std::time::Instant::now();
             if now >= next_tick {
@@ -744,8 +739,8 @@ pub fn run_host(
                     &items,
                     &group_ids,
                     &mut views,
-                    hovered.as_deref(),
-                    pressed.as_deref(),
+                    hovered.as_ref(),
+                    pressed.as_ref(),
                 ) {
                     Ok(next) => placed = next,
                     Err(error) => eprintln!("barman: render error: {error}"),
@@ -777,8 +772,8 @@ unsafe fn apply_session(
     screen_frame: NSRect,
     views: &mut std::collections::BTreeMap<String, ItemView>,
     placed: &mut Vec<PlacedItem>,
-    hovered: Option<&str>,
-    pressed: Option<&str>,
+    hovered: Option<&PointerSelection>,
+    pressed: Option<&PointerSelection>,
     font_files: &mut Vec<PathBuf>,
     registered_fonts: &mut std::collections::HashSet<PathBuf>,
     snapshot: &Arc<RwLock<Snapshot>>,
@@ -924,6 +919,22 @@ struct PlacedItem {
     box_width: f64,
     margin_top: f64,
     margin_bottom: f64,
+    content_left: f64,
+    content_top_inset: f64,
+    layout: Option<NodeLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NodeTarget {
+    path: Vec<usize>,
+    id: Option<String>,
+    action: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PointerSelection {
+    item: String,
+    node: Option<NodeTarget>,
 }
 
 #[derive(Clone, Debug)]
@@ -1247,6 +1258,9 @@ fn layout_placed(
                 box_width,
                 margin_top: measurement.margin_top,
                 margin_bottom: measurement.margin_bottom,
+                content_left: 0.0,
+                content_top_inset: 0.0,
+                layout: None,
             });
             remaining -= width;
             x += width;
@@ -1267,6 +1281,39 @@ fn hit_test_placed(placed: &[PlacedItem], x: f64, y: f64, bar_height: f64) -> Op
             && y >= item.margin_bottom
             && y < bar_height - item.margin_top
     })
+}
+
+fn locate_pointer(
+    placed: &[PlacedItem],
+    items: &std::collections::BTreeMap<String, Item>,
+    bar_height: f64,
+    location: NSPoint,
+) -> Option<PointerSelection> {
+    let hit = hit_test_placed(placed, location.x, location.y, bar_height)?;
+    let item = items.get(&hit.id)?;
+    let mut selection = PointerSelection {
+        item: hit.id.clone(),
+        node: None,
+    };
+    let Some(layout) = &hit.layout else {
+        return Some(selection);
+    };
+    let box_height = (bar_height - hit.margin_top - hit.margin_bottom).max(0.0);
+    let x = location.x - hit.box_x - hit.content_left;
+    let y = box_height - (location.y - hit.margin_bottom) - hit.content_top_inset;
+    let chain = barman_core::hit_test_content_chain(&item.content, layout, x, y);
+    if let Some((path, content, _)) = chain
+        .iter()
+        .rev()
+        .find(|(_, content, _)| content.meta().action.is_some())
+    {
+        selection.node = Some(NodeTarget {
+            path: path.clone(),
+            id: content.meta().id.clone(),
+            action: content.meta().action.clone(),
+        });
+    }
+    Some(selection)
 }
 
 fn main_thread_marker() -> MainThreadMarker {
@@ -1621,7 +1668,7 @@ unsafe fn reconcile_node_view(
 /// finite frame geometry, and node views owned by the content clip.
 unsafe fn update_item_view(
     view: &mut ItemView,
-    placed: &PlacedItem,
+    placed: &mut PlacedItem,
     measurement: &ItemMeasurement,
     resolved: &ResolvedStyle,
     height: f64,
@@ -1637,6 +1684,8 @@ unsafe fn update_item_view(
 
     let (content_left, content_top_inset, inner_width, inner_height) =
         item_content_geometry(placed.box_width, box_height, resolved);
+    placed.content_left = content_left;
+    placed.content_top_inset = content_top_inset;
     view.content_clip.setFrame(NSRect::new(
         NSPoint::new(content_left, box_height - content_top_inset - inner_height),
         NSSize::new(inner_width, inner_height),
@@ -1671,6 +1720,7 @@ unsafe fn update_item_view(
         stale.container.removeFromSuperview();
     }
     view.nodes = vec![root_view];
+    placed.layout = Some(layout);
     Ok(())
 }
 
@@ -1688,15 +1738,29 @@ unsafe fn render_items(
     items: &std::collections::BTreeMap<String, Item>,
     groups: &[Vec<String>; 3],
     views: &mut std::collections::BTreeMap<String, ItemView>,
-    hovered: Option<&str>,
-    pressed: Option<&str>,
+    hovered: Option<&PointerSelection>,
+    pressed: Option<&PointerSelection>,
 ) -> Result<Vec<PlacedItem>, String> {
     let mtm = main_thread_marker();
     let empty_nodes = std::collections::BTreeMap::new();
     let mut measurements = std::collections::BTreeMap::new();
     for id in groups.iter().flatten() {
         if let Some(item) = items.get(id).filter(|item| item.visible) {
-            let states = active_states(id, item, hovered, pressed);
+            let hovered_item = hovered
+                .filter(|selection| selection.item == *id)
+                .map(|_| id.as_str());
+            let pressed_item = pressed
+                .filter(|selection| selection.item == *id)
+                .map(|_| id.as_str());
+            let states = active_states(id, item, hovered_item, pressed_item);
+            let hovered_path = hovered
+                .filter(|selection| selection.item == *id)
+                .and_then(|selection| selection.node.as_ref())
+                .map(|node| node.path.clone());
+            let pressed_path = pressed
+                .filter(|selection| selection.item == *id)
+                .and_then(|selection| selection.node.as_ref())
+                .map(|node| node.path.clone());
             let resolved =
                 barman_core::resolve_style_with(bar, theme, item_configs, id, item, &states)
                     .map_err(|error| error.to_string())?;
@@ -1704,14 +1768,27 @@ unsafe fn render_items(
                 .get(id)
                 .map(|config| &config.nodes)
                 .unwrap_or(&empty_nodes);
-            let resolved_content =
-                barman_core::resolve_content_styles(&resolved, &item.content, nodes, &states)
-                    .map_err(|error| error.to_string())?;
+            let resolved_content = barman_core::resolve_content_styles_with(
+                &resolved,
+                &item.content,
+                nodes,
+                |_, path| {
+                    let mut node_states = Vec::new();
+                    if hovered_path.as_deref() == Some(path) {
+                        node_states.push("hover");
+                    }
+                    if pressed_path.as_deref() == Some(path) {
+                        node_states.push("pressed");
+                    }
+                    node_states
+                },
+            )
+            .map_err(|error| error.to_string())?;
             measurements.insert(id.clone(), measure_item(item, &resolved, resolved_content)?);
         }
     }
     let spacing = f64::from(theme.item_spacing.unwrap_or(0));
-    let placed = layout_placed(
+    let mut placed = layout_placed(
         screen_width,
         f64::from(bar.padding),
         groups,
@@ -1731,11 +1808,17 @@ unsafe fn render_items(
             view.container.removeFromSuperview();
         }
     }
-    for placed_item in &placed {
+    for placed_item in &mut placed {
         let item = items
             .get(&placed_item.id)
             .ok_or_else(|| format!("placed item `{}` is missing", placed_item.id))?;
-        let states = active_states(&placed_item.id, item, hovered, pressed);
+        let hovered_item = hovered
+            .filter(|selection| selection.item == placed_item.id)
+            .map(|_| placed_item.id.as_str());
+        let pressed_item = pressed
+            .filter(|selection| selection.item == placed_item.id)
+            .map(|_| placed_item.id.as_str());
+        let states = active_states(&placed_item.id, item, hovered_item, pressed_item);
         let resolved = barman_core::resolve_style_with(
             bar,
             theme,
@@ -1782,6 +1865,7 @@ fn dispatch_item_event(
     plugins: &[barman_plugin::PluginHandle],
     qualified: &str,
     kind: &str,
+    target: Option<String>,
     button: Option<u32>,
     modifiers: Vec<String>,
     action: Option<String>,
@@ -1796,12 +1880,58 @@ fn dispatch_item_event(
         let event = barman_core::PluginEvent {
             kind: kind.into(),
             item: Some(local.into()),
+            target,
             button,
             modifiers,
             action,
         };
         let _ = plugin.try_event(event);
     }
+}
+
+fn dispatch_selection_event(
+    plugins: &[barman_plugin::PluginHandle],
+    selection: &PointerSelection,
+    kind: &str,
+    button: Option<u32>,
+    modifiers: Vec<String>,
+) {
+    let target = selection.node.as_ref().and_then(|node| node.id.clone());
+    let action = selection.node.as_ref().and_then(|node| node.action.clone());
+    dispatch_item_event(
+        plugins,
+        &selection.item,
+        kind,
+        target,
+        button,
+        modifiers,
+        action,
+    );
+}
+
+fn released_click<'a>(
+    pressed: &'a PointerSelection,
+    release: Option<&PointerSelection>,
+) -> Option<&'a PointerSelection> {
+    release.filter(|value| *value == pressed).map(|_| pressed)
+}
+
+fn update_hover(
+    plugins: &[barman_plugin::PluginHandle],
+    new_hover: Option<PointerSelection>,
+    hovered: &mut Option<PointerSelection>,
+) -> bool {
+    if *hovered == new_hover {
+        return false;
+    }
+    if let Some(old) = hovered.take() {
+        dispatch_selection_event(plugins, &old, "hover_leave", None, Vec::new());
+    }
+    if let Some(new) = new_hover {
+        dispatch_selection_event(plugins, &new, "hover_enter", None, Vec::new());
+        *hovered = Some(new);
+    }
+    true
 }
 
 fn event_modifiers(event: &NSEvent) -> Vec<String> {
@@ -2638,7 +2768,7 @@ margin=10
                 handlers = {
                     widget = {
                         click = function(e)
-                            return { { id = 'widget', content = { type = 'text', text = 'clicked '..tostring(e.button)..' '..e.type } } }
+                            return { { id = 'widget', content = { type = 'text', text = 'clicked '..tostring(e.button)..' '..e.type..' '..tostring(e.target)..' '..tostring(e.action) } } }
                         end,
                     },
                 },
@@ -2651,13 +2781,20 @@ margin=10
             &root.join(".test-cache"),
         );
         let handle = handles.pop().unwrap().unwrap();
-        dispatch_item_event(
+        let selection = PointerSelection {
+            item: "clock.extra.widget".into(),
+            node: Some(NodeTarget {
+                path: vec![0],
+                id: Some("control".into()),
+                action: Some("toggle".into()),
+            }),
+        };
+        dispatch_selection_event(
             std::slice::from_ref(&handle),
-            "clock.extra.widget",
+            &selection,
             "click",
             Some(1),
             Vec::new(),
-            None,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let updates = loop {
@@ -2667,7 +2804,191 @@ margin=10
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
-        assert_eq!(update_text(&updates[0]), Some("clicked 1 click"));
+        assert_eq!(
+            update_text(&updates[0]),
+            Some("clicked 1 click control toggle")
+        );
+        drop(handle);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pointer_selection_hover_state_and_release_activation_are_node_aware() {
+        let content = Content::Column {
+            meta: NodeMeta::default(),
+            gap: Some(2),
+            align: Some(barman_core::ContentAlign::Start),
+            children: vec![
+                Content::Text {
+                    meta: NodeMeta {
+                        id: Some("first".into()),
+                        action: Some("tap".into()),
+                        ..Default::default()
+                    },
+                    text: "one".into(),
+                },
+                Content::Text {
+                    meta: NodeMeta {
+                        id: Some("second".into()),
+                        ..Default::default()
+                    },
+                    text: "two".into(),
+                },
+            ],
+        };
+        let config: barman_core::Config = toml::from_str("packages=[]").unwrap();
+        let item = Item {
+            id: "demo".into(),
+            content: content.clone(),
+            ..Default::default()
+        };
+        let item_style = barman_core::resolve_style(&config, "demo.item", &item, &[]).unwrap();
+        let resolved_content = barman_core::resolve_content_styles(
+            &item_style,
+            &item.content,
+            &std::collections::BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let leaves = [
+            ContentMetrics {
+                width: 10.0,
+                height: 10.0,
+            },
+            ContentMetrics {
+                width: 10.0,
+                height: 10.0,
+            },
+        ];
+        let layout = barman_core::layout_styled_content(
+            &item.content,
+            &resolved_content,
+            &leaves,
+            100.0,
+            30.0,
+            barman_core::TextAlign::Left,
+        );
+        let placed = vec![PlacedItem {
+            id: "demo.item".into(),
+            x: 0.0,
+            width: 100.0,
+            box_x: 10.0,
+            box_width: 100.0,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            content_left: 0.0,
+            content_top_inset: 0.0,
+            layout: Some(layout),
+        }];
+        let mut items = std::collections::BTreeMap::new();
+        items.insert("demo.item".into(), item);
+
+        let first = locate_pointer(&placed, &items, 30.0, NSPoint::new(11.0, 25.0)).unwrap();
+        assert_eq!(
+            first,
+            PointerSelection {
+                item: "demo.item".into(),
+                node: Some(NodeTarget {
+                    path: vec![0],
+                    id: Some("first".into()),
+                    action: Some("tap".into()),
+                }),
+            }
+        );
+        let second = locate_pointer(&placed, &items, 30.0, NSPoint::new(11.0, 13.0)).unwrap();
+        assert_eq!(second.node, None);
+        assert!(locate_pointer(&placed, &items, 30.0, NSPoint::new(500.0, 25.0)).is_none());
+
+        let mut hovered = None;
+        assert!(update_hover(&[], Some(first.clone()), &mut hovered));
+        assert_eq!(hovered, Some(first.clone()));
+        assert!(!update_hover(&[], Some(first.clone()), &mut hovered));
+        assert!(update_hover(&[], None, &mut hovered));
+        assert!(hovered.is_none());
+
+        assert!(released_click(&first, Some(&first)).is_some());
+        assert!(released_click(&first, Some(&second)).is_none());
+        assert!(released_click(&first, None).is_none());
+        assert!(released_click(&second, Some(&second)).is_some());
+    }
+
+    #[test]
+    fn hover_enter_and_leave_dispatch_node_targets_without_continuous_motion() {
+        let root = std::env::temp_dir().join(format!(
+            "barman-hover-dispatch-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("plugin.toml"),
+            "id='hover'
+version='1'
+api_version=1
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("init.lua"),
+            r#"return {
+                items = { { id = 'widget', content = { type = 'text', text = 'x' } } },
+                handlers = {
+                    widget = {
+                        hover_enter = function(e)
+                            return { { id = 'widget', content = { type = 'text', text = 'enter '..tostring(e.target)..' '..tostring(e.action) } } }
+                        end,
+                        hover_leave = function(e)
+                            return { { id = 'widget', content = { type = 'text', text = 'leave '..tostring(e.target)..' '..tostring(e.action) } } }
+                        end,
+                    },
+                },
+            }"#,
+        )
+        .unwrap();
+        let mut handles = barman_plugin::load_parallel_with_cache_root(
+            vec![(root.clone(), None)],
+            1,
+            &root.join(".test-cache"),
+        );
+        let handle = handles.pop().unwrap().unwrap();
+        let selection = PointerSelection {
+            item: "hover.widget".into(),
+            node: Some(NodeTarget {
+                path: vec![0],
+                id: Some("control".into()),
+                action: Some("toggle".into()),
+            }),
+        };
+        let mut hovered = None;
+        assert!(update_hover(
+            std::slice::from_ref(&handle),
+            Some(selection.clone()),
+            &mut hovered
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let enter = loop {
+            if let Some(result) = handle.take_event_result() {
+                break result.unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(update_text(&enter[0]), Some("enter control toggle"));
+        assert!(update_hover(
+            std::slice::from_ref(&handle),
+            None,
+            &mut hovered
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let leave = loop {
+            if let Some(result) = handle.take_event_result() {
+                break result.unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(update_text(&leave[0]), Some("leave control toggle"));
+        assert!(hovered.is_none());
         drop(handle);
         let _ = std::fs::remove_dir_all(root);
     }

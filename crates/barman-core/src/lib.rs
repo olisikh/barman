@@ -405,6 +405,8 @@ pub struct PluginEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub button: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifiers: Vec<String>,
@@ -420,6 +422,7 @@ impl From<&str> for PluginEvent {
             Self {
                 kind: value.into(),
                 item: None,
+                target: None,
                 button: None,
                 modifiers: Vec::new(),
                 action: None,
@@ -445,6 +448,7 @@ impl PluginEvent {
         Self {
             kind: "tick".into(),
             item: None,
+            target: None,
             button: None,
             modifiers: Vec::new(),
             action: None,
@@ -454,6 +458,7 @@ impl PluginEvent {
         Self {
             kind: "animation".into(),
             item: None,
+            target: None,
             button: None,
             modifiers: Vec::new(),
             action: None,
@@ -463,6 +468,7 @@ impl PluginEvent {
         Self {
             kind: kind.into(),
             item: Some(item.into()),
+            target: None,
             button: None,
             modifiers: Vec::new(),
             action: None,

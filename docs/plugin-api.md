@@ -118,18 +118,23 @@ Preparation checks layout ownership and duplicates, but widget existence can onl
 
 ## Events and lifecycle
 
-The host sends structured event tables. Global `on_event(event)` handles `tick` events (`{ type = "tick" }`) and, for opted-in plugins only, `animation` events (`{ type = "animation" }`); per-item `handlers[item_id][event_type]` functions handle item events. Event tables contain `type`, optional `item`, `button`, `modifiers`, and `action`:
+The host sends structured event tables. Global `on_event(event)` handles `tick` events (`{ type = "tick" }`) and, for opted-in plugins only, `animation` events (`{ type = "animation" }`); per-item `handlers[item_id][event_type]` functions handle item events. Event tables contain `type`, optional `item`, `target`, `button`, `modifiers`, and `action`. `target` is the stable node ID of the deepest node with an action under the pointer (when present); `action` is that node’s action string. Item-root events and native-menu actions omit `target`.
 
 ```lua
 { type = "tick" }
+{ type = "click", item = "now_playing", target = "play", action = "play_pause", button = 1, modifiers = { "ctrl" } }
 { type = "click", item = "battery", button = 1, modifiers = { "ctrl" } }
 { type = "right_click", item = "battery", button = 2 }
+{ type = "hover_enter", item = "now_playing", target = "play", action = "play_pause" }
+{ type = "hover_leave", item = "now_playing", target = "play", action = "play_pause" }
 { type = "hover_enter", item = "battery" }
 { type = "hover_leave", item = "battery" }
 { type = "menu_action", item = "battery", action = "refresh" }
 ```
 
-Handlers return the same partial item-update arrays as before; updates to undeclared or repeated IDs are rejected. An update containing `content` replaces the item's full content tree; there is no partial tree patching or flat text/icon update mode. Hover and pressed style states are applied by the host; hover events are sent to plugins that register handlers. Menus are declarative snapshots attached to items; the host renders a native context menu and sends `menu_action` with the selected action ID. Events are queued with bounded capacity, and pending ticks/animation events are skipped rather than blocking AppKit. Animation events are limited to one queued event per plugin, so repeated animation submissions cannot fill the shared queue or crowd out interactive events. Ordinary plugins retain the immediate then roughly one-second `tick` cadence; animation events use each opted-in plugin's interval without changing tick semantics. Reload takes effect with the newly loaded manifest defaults.
+Click events dispatch on mouse-up only when the press began on the same item and deepest action-node selection and the pointer is still inside that node; releasing outside cancels activation. Hover and pressed visuals are host-managed for the owning item and per interactive node; hover events fire on selection transitions, and pointer tracking reconciles enter/leave even when the pointer stops moving or leaves the bar. The host never waits on a plugin callback during pointer dispatch.
+
+Handlers return the same partial item-update arrays as before; updates to undeclared or repeated IDs are rejected. An update containing `content` replaces the item's full content tree; there is no partial tree patching or flat text/icon update mode. Hover and pressed style states are applied by the host to the owning item and to the deepest interactive node path; hover events are sent to plugins that register item handlers with the active target/action context. Menus are declarative snapshots attached to items; the host renders a native context menu and sends `menu_action` with the selected action ID. Events are queued with bounded capacity, and pending ticks/animation events are skipped rather than blocking AppKit. Animation events are limited to one queued event per plugin, so repeated animation submissions cannot fill the shared queue or crowd out interactive events. Ordinary plugins retain the immediate then roughly one-second `tick` cadence; animation events use each opted-in plugin's interval without changing tick semantics. Reload takes effect with the newly loaded manifest defaults.
 
 Barman is pre-alpha; this structured contract replaces the earlier string-event API in place without an API-version bump or compatibility adapter. `shutdown()` has no arguments. Explicit `PluginHandle::shutdown()` requests it and waits for completion. Dropping a handle attempts to enqueue shutdown without waiting and detaches the worker; if its bounded queue is full, cleanup may not be queued. It does not wait for the callback, since a callback may block in native code.
 

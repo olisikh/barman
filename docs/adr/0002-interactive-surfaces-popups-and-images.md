@@ -1,6 +1,6 @@
 # Interactive surfaces, popups, and images
 
-**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2 and 11.3 (node/popup contracts and the tree-preserving layout/view pipeline) are implemented; work units 11.4–11.8 are not implemented yet.
+**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.4 (node/popup contracts, the tree-preserving layout/view pipeline, and pointer/event routing) are implemented; work units 11.5–11.8 are not implemented yet.
 
 Barman is pre-alpha. This decision extends the content and interaction contract in place without an API-version bump or compatibility adapter. It builds on [ADR 0001](0001-widget-styling-and-interaction.md): appearance remains user-owned and typed, Lua exchanges data rather than AppKit objects, plugin callbacks stay on workers, and the renderer uses public AppKit APIs only.
 

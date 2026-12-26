@@ -4,9 +4,10 @@ use super::daemon::{Command, HostRuntime, Snapshot};
 use crate::images::{
     image_display_action, ImageDisplayAction, ImageKey, ImageLookup, ImageRequest, ImageService,
 };
+use crate::popup::{compute_popup_frame, Rect, POPUP_GAP};
 use barman_core::{
     BarConfig, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig, MenuItemSpec,
-    NodeLayout, ResolvedContentNode, ResolvedStyle, Theme,
+    NodeLayout, PopupTrigger, ResolvedContentNode, ResolvedStyle, Theme,
 };
 use std::{
     path::PathBuf,
@@ -171,9 +172,9 @@ use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSImageAlignment, NSImageFrameStyle, NSImageScaling,
-    NSImageView, NSLigatureAttributeName, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSScreen,
-    NSStringDrawing, NSStringDrawingOptions, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSImageView, NSLigatureAttributeName, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel,
+    NSScreen, NSStringDrawing, NSStringDrawingOptions, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedString, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber,
@@ -333,7 +334,7 @@ pub fn run_host(
         );
         // Keep the bar above normal/floating windows but below the macOS menu bar
         // (and status items), so an auto-hidden menu bar can appear over it.
-        window.setLevel(NSMainMenuWindowLevel - 1);
+        window.setLevel(NSMainMenuWindowLevel - 2);
         window.setOpaque(color_alpha(&bar.background) == 255);
         window.setHasShadow(false);
         window.setBackgroundColor(Some(&color(&bar.background)));
@@ -394,6 +395,12 @@ pub fn run_host(
         }
         let mut hovered: Option<PointerSelection> = None;
         let mut pressed: Option<PointerSelection> = None;
+        let mut open_popup: Option<OpenPopup> = None;
+        let mut hovered_popup: Option<PointerSelection> = None;
+        let mut pressed_popup: Option<PointerSelection> = None;
+        let mut popup_close_deadline: Option<std::time::Instant> = None;
+        let mut popup_pointer_inside = false;
+        let mut mouse_buttons_down: usize = 0;
         window.setAcceptsMouseMovedEvents(true);
         // Explicitly order the window onscreen before entering the event loop.
         window.makeKeyAndOrderFront(None);
@@ -471,6 +478,15 @@ pub fn run_host(
                                             publication_result = Some(publication);
                                         }
                                     } else {
+                                        close_popup(
+                                            &mut open_popup,
+                                            &plugins,
+                                            &mut hovered_popup,
+                                            &mut pressed_popup,
+                                            &mut popup_close_deadline,
+                                            false,
+                                        );
+                                        popup_pointer_inside = false;
                                         apply_session(
                                             candidate,
                                             &mut bar,
@@ -526,6 +542,15 @@ pub fn run_host(
                             publication_result.take().expect("publication result owner");
                         match result {
                             Ok(()) => {
+                                close_popup(
+                                    &mut open_popup,
+                                    &plugins,
+                                    &mut hovered_popup,
+                                    &mut pressed_popup,
+                                    &mut popup_close_deadline,
+                                    false,
+                                );
+                                popup_pointer_inside = false;
                                 apply_session(
                                     candidate,
                                     &mut bar,
@@ -602,40 +627,117 @@ pub fn run_host(
                 true,
             );
             let mut interaction_changed = false;
+            let mut popup_changed = false;
+            let mut pending_popup_toggle: Option<String> = None;
             if let Some(event) = event {
+                let modifiers = event_modifiers(&event);
+                let screen_location = NSEvent::mouseLocation();
+                let bar_frame = window.frame();
+                let bar_selection =
+                    locate_bar_at_screen(&placed, &items, height, bar_frame, screen_location);
+                let inside_popup = open_popup
+                    .as_ref()
+                    .is_some_and(|open| pointer_inside_popup(open, screen_location));
+                let popup_selection = open_popup
+                    .as_ref()
+                    .and_then(|open| locate_popup_pointer(open, screen_location));
+                let on_popup_owner = bar_selection.as_ref().is_some_and(|selection| {
+                    open_popup
+                        .as_ref()
+                        .is_some_and(|open| selection.item == open.item_id)
+                });
+                if open_popup.is_some()
+                    && !inside_popup
+                    && !on_popup_owner
+                    && matches!(
+                        event.r#type(),
+                        NSEventType::LeftMouseDown | NSEventType::RightMouseDown
+                    )
+                {
+                    close_popup(
+                        &mut open_popup,
+                        &plugins,
+                        &mut hovered_popup,
+                        &mut pressed_popup,
+                        &mut popup_close_deadline,
+                        true,
+                    );
+                    popup_changed = true;
+                    popup_pointer_inside = false;
+                }
+                let previous_pressed = pressed.clone();
+                let previous_pressed_popup = pressed_popup.clone();
                 match event.r#type() {
                     NSEventType::LeftMouseDown => {
-                        if let Some(selection) =
-                            locate_pointer(&placed, &items, height, event.locationInWindow())
-                        {
-                            pressed = Some(selection);
-                            interaction_changed = true;
+                        if inside_popup {
+                            pressed_popup =
+                                popup_selection.filter(|selection| selection.node.is_some());
+                            pressed = None;
+                        } else {
+                            pressed_popup = None;
+                            pressed = bar_selection.clone();
                         }
                     }
                     NSEventType::LeftMouseUp => {
-                        let release =
-                            locate_pointer(&placed, &items, height, event.locationInWindow());
-                        if let Some(selection) = pressed.take() {
-                            interaction_changed = true;
-                            if released_click(&selection, release.as_ref()).is_some() {
+                        if let Some(selection) = pressed_popup.take() {
+                            let release = if inside_popup { popup_selection } else { None };
+                            if selection.node.is_some() && release.as_ref() == Some(&selection) {
                                 dispatch_selection_event(
                                     &plugins,
                                     &selection,
                                     "click",
                                     Some(1),
-                                    event_modifiers(&event),
+                                    modifiers.clone(),
                                 );
+                            }
+                        } else if let Some(selection) = pressed.take() {
+                            if released_click(&selection, bar_selection.as_ref()).is_some() {
+                                dispatch_selection_event(
+                                    &plugins,
+                                    &selection,
+                                    "click",
+                                    Some(1),
+                                    modifiers.clone(),
+                                );
+                                if items
+                                    .get(&selection.item)
+                                    .and_then(|item| item.popup.as_ref())
+                                    .is_some_and(|popup| popup.trigger == PopupTrigger::Click)
+                                {
+                                    pending_popup_toggle = Some(selection.item.clone());
+                                }
                             }
                         }
                     }
                     NSEventType::RightMouseDown => {
-                        let location = event.locationInWindow();
-                        if let Some(selection) = locate_pointer(&placed, &items, height, location) {
+                        if inside_popup {
+                            if let Some(selection) = popup_selection {
+                                if selection.node.is_some() {
+                                    dispatch_selection_event(
+                                        &plugins,
+                                        &selection,
+                                        "right_click",
+                                        Some(2),
+                                        modifiers.clone(),
+                                    );
+                                }
+                            }
+                        } else if let Some(selection) = bar_selection.clone() {
                             let id = selection.item.clone();
                             if let Some(item) = items.get(&id) {
-                                if !item.menu.is_empty() {
+                                if item
+                                    .popup
+                                    .as_ref()
+                                    .is_some_and(|popup| popup.trigger == PopupTrigger::RightClick)
+                                {
+                                    pending_popup_toggle = Some(id);
+                                } else if !item.menu.is_empty() {
+                                    let local = NSPoint::new(
+                                        screen_location.x - bar_frame.origin.x,
+                                        screen_location.y - bar_frame.origin.y,
+                                    );
                                     if let Some(action) =
-                                        show_context_menu(&content_view, location, &item.menu)
+                                        show_context_menu(&content_view, local, &item.menu)
                                     {
                                         dispatch_item_event(
                                             &plugins,
@@ -643,7 +745,7 @@ pub fn run_host(
                                             "menu_action",
                                             None,
                                             Some(2),
-                                            event_modifiers(&event),
+                                            modifiers.clone(),
                                             Some(action),
                                         );
                                     }
@@ -653,33 +755,64 @@ pub fn run_host(
                                         &selection,
                                         "right_click",
                                         Some(2),
-                                        event_modifiers(&event),
+                                        modifiers.clone(),
                                     );
                                 }
                             }
                         }
                     }
-                    NSEventType::MouseMoved | NSEventType::MouseEntered => {
-                        let new_hover =
-                            locate_pointer(&placed, &items, height, event.locationInWindow());
-                        interaction_changed |= update_hover(&plugins, new_hover, &mut hovered);
-                    }
-                    NSEventType::MouseExited => {
-                        interaction_changed |= update_hover(&plugins, None, &mut hovered);
-                    }
                     _ => {}
+                }
+                if pressed != previous_pressed {
+                    interaction_changed = true;
+                }
+                if pressed_popup != previous_pressed_popup {
+                    popup_changed = true;
                 }
                 app.sendEvent(&event);
             }
-            // Reconcile hover from the current pointer position so enter/leave and
-            // layout changes do not depend on continuous MouseMoved events.
-            let pointer_selection = locate_pointer(
-                &placed,
-                &items,
-                height,
-                window.mouseLocationOutsideOfEventStream(),
-            );
-            interaction_changed |= update_hover(&plugins, pointer_selection, &mut hovered);
+            // Reconcile hover and popup pointer state from the current global
+            // pointer position so enter/leave do not depend on continuous motion.
+            let screen_location = NSEvent::mouseLocation();
+            let bar_frame = window.frame();
+            let bar_pointer_selection =
+                locate_bar_at_screen(&placed, &items, height, bar_frame, screen_location);
+            interaction_changed |=
+                update_hover(&plugins, bar_pointer_selection.clone(), &mut hovered);
+            let inside_popup_now = open_popup
+                .as_ref()
+                .is_some_and(|open| pointer_inside_popup(open, screen_location));
+            let popup_hover_selection = open_popup
+                .as_ref()
+                .and_then(|open| locate_popup_pointer(open, screen_location))
+                .filter(|selection| selection.node.is_some());
+            popup_changed |= update_hover(&plugins, popup_hover_selection, &mut hovered_popup);
+            if inside_popup_now != popup_pointer_inside {
+                popup_pointer_inside = inside_popup_now;
+                popup_changed = true;
+            }
+
+            let buttons = NSEvent::pressedMouseButtons();
+            let newly_pressed = (buttons & !mouse_buttons_down) & 0b11;
+            mouse_buttons_down = buttons;
+            if newly_pressed != 0 {
+                if let Some(open) = open_popup.as_ref() {
+                    let on_owner = bar_pointer_selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.item == open.item_id);
+                    if !inside_popup_now && !on_owner {
+                        close_popup(
+                            &mut open_popup,
+                            &plugins,
+                            &mut hovered_popup,
+                            &mut pressed_popup,
+                            &mut popup_close_deadline,
+                            true,
+                        );
+                        popup_changed = true;
+                    }
+                }
+            }
 
             let now = std::time::Instant::now();
             if now >= next_tick {
@@ -696,7 +829,7 @@ pub fn run_host(
             for diagnostic in images.take_diagnostics() {
                 eprintln!("barman: {diagnostic}");
             }
-            let mut changed = interaction_changed || image_changed;
+            let mut bar_changed = interaction_changed || image_changed;
             for plugin in &plugins {
                 if failed.contains(&plugin.manifest.id) {
                     continue;
@@ -708,7 +841,7 @@ pub fn run_host(
                                 let id = format!("{}.{}", plugin.manifest.id, update.id);
                                 if let Some(item) = items.get_mut(&id) {
                                     apply_update(item, update);
-                                    changed = true;
+                                    bar_changed = true;
                                 }
                             }
                         }
@@ -726,12 +859,169 @@ pub fn run_host(
                                     !id.starts_with(&format!("{}.", plugin.manifest.id))
                                 });
                             }
-                            changed = true;
+                            bar_changed = true;
                         }
                     }
                 }
             }
-            if changed {
+
+            if let Some(item_id) = pending_popup_toggle.take() {
+                if open_popup
+                    .as_ref()
+                    .is_some_and(|open| open.item_id == item_id)
+                {
+                    close_popup(
+                        &mut open_popup,
+                        &plugins,
+                        &mut hovered_popup,
+                        &mut pressed_popup,
+                        &mut popup_close_deadline,
+                        true,
+                    );
+                    popup_changed = true;
+                    popup_pointer_inside = false;
+                } else if items
+                    .get(&item_id)
+                    .and_then(|item| item.popup.as_ref())
+                    .is_some()
+                {
+                    close_popup(
+                        &mut open_popup,
+                        &plugins,
+                        &mut hovered_popup,
+                        &mut pressed_popup,
+                        &mut popup_close_deadline,
+                        true,
+                    );
+                    open_popup = open_popup_for(
+                        &item_id,
+                        &placed,
+                        &items,
+                        &bar,
+                        &theme,
+                        &item_configs,
+                        &window,
+                        mtm,
+                        backing_scale_milli,
+                        &mut images,
+                    );
+                    if open_popup.is_some() {
+                        popup_changed = true;
+                        popup_pointer_inside = false;
+                    }
+                }
+            }
+
+            let close_missing = open_popup.as_ref().is_some_and(|open| {
+                !items
+                    .get(&open.item_id)
+                    .is_some_and(|item| item.visible && item.popup.is_some())
+            });
+            if close_missing {
+                let item_exists = open_popup
+                    .as_ref()
+                    .is_some_and(|open| items.contains_key(&open.item_id));
+                close_popup(
+                    &mut open_popup,
+                    &plugins,
+                    &mut hovered_popup,
+                    &mut pressed_popup,
+                    &mut popup_close_deadline,
+                    item_exists,
+                );
+                popup_changed = true;
+                popup_pointer_inside = false;
+            }
+
+            if let Some(owner_id) = hovered.as_ref().map(|selection| selection.item.clone()) {
+                let wants_hover_popup = items
+                    .get(&owner_id)
+                    .and_then(|item| item.popup.as_ref())
+                    .is_some_and(|popup| popup.trigger == PopupTrigger::Hover);
+                // Open a hover popup immediately only when nothing is open.
+                // Click/right-click popups persist until dismissal, and an
+                // existing hover popup is not replaced until its leave grace
+                // expires so adjacent hover transitions do not race/flash.
+                if wants_hover_popup && open_popup.is_none() {
+                    open_popup = open_popup_for(
+                        &owner_id,
+                        &placed,
+                        &items,
+                        &bar,
+                        &theme,
+                        &item_configs,
+                        &window,
+                        mtm,
+                        backing_scale_milli,
+                        &mut images,
+                    );
+                    if open_popup.is_some() {
+                        popup_changed = true;
+                        popup_pointer_inside = false;
+                    }
+                }
+            }
+
+            let mut close_hover = false;
+            if let Some(open) = open_popup.as_ref() {
+                if open.trigger == PopupTrigger::Hover {
+                    let anchor_hovered = hovered
+                        .as_ref()
+                        .is_some_and(|selection| selection.item == open.item_id);
+                    if anchor_hovered || inside_popup_now {
+                        popup_close_deadline = None;
+                    } else {
+                        match popup_close_deadline {
+                            None => {
+                                popup_close_deadline =
+                                    Some(now + std::time::Duration::from_millis(200));
+                            }
+                            Some(deadline) if now >= deadline => close_hover = true,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    popup_close_deadline = None;
+                }
+            }
+            if close_hover {
+                close_popup(
+                    &mut open_popup,
+                    &plugins,
+                    &mut hovered_popup,
+                    &mut pressed_popup,
+                    &mut popup_close_deadline,
+                    true,
+                );
+                popup_changed = true;
+                popup_pointer_inside = false;
+                if let Some(owner_id) = hovered.as_ref().map(|selection| selection.item.clone()) {
+                    let wants_hover_popup = items
+                        .get(&owner_id)
+                        .and_then(|item| item.popup.as_ref())
+                        .is_some_and(|popup| popup.trigger == PopupTrigger::Hover);
+                    if wants_hover_popup {
+                        open_popup = open_popup_for(
+                            &owner_id,
+                            &placed,
+                            &items,
+                            &bar,
+                            &theme,
+                            &item_configs,
+                            &window,
+                            mtm,
+                            backing_scale_milli,
+                            &mut images,
+                        );
+                        if open_popup.is_some() {
+                            popup_changed = true;
+                            popup_pointer_inside = false;
+                        }
+                    }
+                }
+            }
+
+            if bar_changed {
                 update_snapshot(
                     &snapshot,
                     &config_path,
@@ -764,6 +1054,56 @@ pub fn run_host(
                     Ok(next) => placed = next,
                     Err(error) => eprintln!("barman: render error: {error}"),
                 }
+                if open_popup.is_some() {
+                    popup_changed = true;
+                }
+            }
+            if open_popup.is_some() && (bar_changed || popup_changed) {
+                let pointer_inside = open_popup
+                    .as_ref()
+                    .is_some_and(|open| pointer_inside_popup(open, screen_location));
+                let result = if let Some(open) = open_popup.as_mut() {
+                    update_popup_window(
+                        open,
+                        &placed,
+                        &items,
+                        &bar,
+                        &theme,
+                        &item_configs,
+                        &window,
+                        hovered_popup.as_ref(),
+                        pressed_popup.as_ref(),
+                        pointer_inside,
+                        mtm,
+                        backing_scale_milli,
+                        &mut images,
+                    )
+                } else {
+                    Ok(true)
+                };
+                match result {
+                    Ok(true) => {
+                        popup_pointer_inside = pointer_inside;
+                    }
+                    Ok(false) => {
+                        let item_exists = open_popup
+                            .as_ref()
+                            .is_some_and(|open| items.contains_key(&open.item_id));
+                        close_popup(
+                            &mut open_popup,
+                            &plugins,
+                            &mut hovered_popup,
+                            &mut pressed_popup,
+                            &mut popup_close_deadline,
+                            item_exists,
+                        );
+                        popup_pointer_inside = false;
+                    }
+                    Err(error) => eprintln!("barman: popup render error: {error}"),
+                }
+            }
+            for diagnostic in images.take_diagnostics() {
+                eprintln!("barman: {diagnostic}");
             }
         }
     }
@@ -1312,25 +1652,24 @@ fn hit_test_placed(placed: &[PlacedItem], x: f64, y: f64, bar_height: f64) -> Op
     })
 }
 
-fn locate_pointer(
-    placed: &[PlacedItem],
-    items: &std::collections::BTreeMap<String, Item>,
-    bar_height: f64,
+fn locate_surface_pointer(
+    item_id: &str,
+    content: &Content,
+    hit: &PlacedItem,
+    surface_height: f64,
     location: NSPoint,
 ) -> Option<PointerSelection> {
-    let hit = hit_test_placed(placed, location.x, location.y, bar_height)?;
-    let item = items.get(&hit.id)?;
     let mut selection = PointerSelection {
-        item: hit.id.clone(),
+        item: item_id.to_string(),
         node: None,
     };
     let Some(layout) = &hit.layout else {
         return Some(selection);
     };
-    let box_height = (bar_height - hit.margin_top - hit.margin_bottom).max(0.0);
+    let box_height = (surface_height - hit.margin_top - hit.margin_bottom).max(0.0);
     let x = location.x - hit.box_x - hit.content_left;
     let y = box_height - (location.y - hit.margin_bottom) - hit.content_top_inset;
-    let chain = barman_core::hit_test_content_chain(&item.content, layout, x, y);
+    let chain = barman_core::hit_test_content_chain(content, layout, x, y);
     if let Some((path, content, _)) = chain
         .iter()
         .rev()
@@ -1345,6 +1684,395 @@ fn locate_pointer(
     Some(selection)
 }
 
+fn locate_pointer(
+    placed: &[PlacedItem],
+    items: &std::collections::BTreeMap<String, Item>,
+    bar_height: f64,
+    location: NSPoint,
+) -> Option<PointerSelection> {
+    let hit = hit_test_placed(placed, location.x, location.y, bar_height)?;
+    let item = items.get(&hit.id)?;
+    locate_surface_pointer(&hit.id, &item.content, hit, bar_height, location)
+}
+
+fn locate_bar_at_screen(
+    placed: &[PlacedItem],
+    items: &std::collections::BTreeMap<String, Item>,
+    bar_height: f64,
+    window_frame: NSRect,
+    screen_location: NSPoint,
+) -> Option<PointerSelection> {
+    let local = NSPoint::new(
+        screen_location.x - window_frame.origin.x,
+        screen_location.y - window_frame.origin.y,
+    );
+    locate_pointer(placed, items, bar_height, local)
+}
+
+struct OpenPopup {
+    item_id: String,
+    trigger: PopupTrigger,
+    panel: Retained<PopupPanel>,
+    surface: Retained<PopupContentView>,
+    view: ItemView,
+    content: Content,
+    placed: PlacedItem,
+    width: f64,
+    height: f64,
+}
+
+fn pointer_inside_popup(open: &OpenPopup, screen_location: NSPoint) -> bool {
+    let frame = open.panel.frame();
+    screen_location.x >= frame.origin.x
+        && screen_location.x < frame.origin.x + frame.size.width
+        && screen_location.y >= frame.origin.y
+        && screen_location.y < frame.origin.y + frame.size.height
+}
+
+fn locate_popup_pointer(open: &OpenPopup, screen_location: NSPoint) -> Option<PointerSelection> {
+    if !pointer_inside_popup(open, screen_location) {
+        return None;
+    }
+    let frame = open.panel.frame();
+    let local = NSPoint::new(
+        screen_location.x - frame.origin.x,
+        screen_location.y - frame.origin.y,
+    );
+    locate_surface_pointer(
+        &open.item_id,
+        &open.content,
+        &open.placed,
+        open.height,
+        local,
+    )
+}
+
+fn anchor_rect(
+    placed: &[PlacedItem],
+    item_id: &str,
+    bar_frame: NSRect,
+    bar_height: f64,
+) -> Option<Rect> {
+    let item = placed.iter().find(|item| item.id == item_id)?;
+    let box_height = (bar_height - item.margin_top - item.margin_bottom).max(0.0);
+    Some(Rect::new(
+        bar_frame.origin.x + item.box_x,
+        bar_frame.origin.y + item.margin_bottom,
+        item.box_width,
+        box_height,
+    ))
+}
+
+fn screen_visible_rect(mtm: MainThreadMarker, anchor: Rect) -> Rect {
+    for screen in NSScreen::screens(mtm).iter() {
+        let frame = screen.frame();
+        let contains = anchor.mid_x() >= frame.origin.x
+            && anchor.mid_x() < frame.origin.x + frame.size.width
+            && anchor.mid_y() >= frame.origin.y
+            && anchor.mid_y() < frame.origin.y + frame.size.height;
+        if contains {
+            let visible = screen.visibleFrame();
+            return Rect::new(
+                visible.origin.x,
+                visible.origin.y,
+                visible.size.width,
+                visible.size.height,
+            );
+        }
+    }
+    NSScreen::mainScreen(mtm).map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |screen| {
+        let visible = screen.visibleFrame();
+        Rect::new(
+            visible.origin.x,
+            visible.origin.y,
+            visible.size.width,
+            visible.size.height,
+        )
+    })
+}
+
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool.
+unsafe fn create_open_popup(
+    mtm: MainThreadMarker,
+    item_id: &str,
+    trigger: PopupTrigger,
+) -> OpenPopup {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+    let panel = PopupPanel::new(mtm, frame);
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(true);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    panel.setHidesOnDeactivate(false);
+    panel.setBecomesKeyOnlyIfNeeded(true);
+    panel.setMovable(false);
+    panel.setAcceptsMouseMovedEvents(true);
+    panel.setReleasedWhenClosed(false);
+    // Set the level after panel configuration so AppKit's floating-panel
+    // defaults do not replace it; above the bar and below the menu bar.
+    panel.setLevel(NSMainMenuWindowLevel - 1);
+    let surface = PopupContentView::new(mtm, frame);
+    surface.setWantsLayer(true);
+    panel.setContentView(Some(&surface));
+    let view = create_item_view(&surface, mtm);
+    OpenPopup {
+        item_id: item_id.to_string(),
+        trigger,
+        panel,
+        surface,
+        view,
+        content: Content::default(),
+        placed: PlacedItem {
+            id: item_id.to_string(),
+            x: 0.0,
+            width: 1.0,
+            box_x: 0.0,
+            box_width: 1.0,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            content_left: 0.0,
+            content_top_inset: 0.0,
+            layout: None,
+        },
+        width: 1.0,
+        height: 1.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool with valid live views.
+unsafe fn update_popup_window(
+    open: &mut OpenPopup,
+    placed_bar: &[PlacedItem],
+    items: &std::collections::BTreeMap<String, Item>,
+    bar: &BarConfig,
+    theme: &Theme,
+    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    window: &NSWindow,
+    hovered_popup: Option<&PointerSelection>,
+    pressed_popup: Option<&PointerSelection>,
+    popup_pointer_inside: bool,
+    mtm: MainThreadMarker,
+    backing_scale_milli: u32,
+    images: &mut ImageService,
+) -> Result<bool, String> {
+    unsafe {
+        let Some(item) = items.get(&open.item_id).filter(|item| item.visible) else {
+            return Ok(false);
+        };
+        let Some(popup) = item.popup.as_ref() else {
+            return Ok(false);
+        };
+        let bar_height = f64::from(bar.height);
+        let Some(anchor) = anchor_rect(placed_bar, &open.item_id, window.frame(), bar_height)
+        else {
+            return Ok(false);
+        };
+        let visible = screen_visible_rect(mtm, anchor);
+        let empty_nodes = std::collections::BTreeMap::new();
+        let popup_nodes = item_configs
+            .get(&open.item_id)
+            .and_then(|config| config.popup.as_ref())
+            .map(|config| &config.nodes)
+            .unwrap_or(&empty_nodes);
+        let mut root_states = Vec::new();
+        if popup_pointer_inside {
+            root_states.push("hover");
+        }
+        if pressed_popup.is_some_and(|selection| selection.item == open.item_id) {
+            root_states.push("pressed");
+        }
+        let root_style = barman_core::resolve_popup_style_with(
+            bar,
+            theme,
+            item_configs,
+            &open.item_id,
+            item,
+            &root_states,
+        )
+        .map_err(|error| error.to_string())?;
+        let hovered_path = hovered_popup
+            .filter(|selection| selection.item == open.item_id)
+            .and_then(|selection| selection.node.as_ref())
+            .map(|node| node.path.clone());
+        let pressed_path = pressed_popup
+            .filter(|selection| selection.item == open.item_id)
+            .and_then(|selection| selection.node.as_ref())
+            .map(|node| node.path.clone());
+        let content = popup.content.clone();
+        let resolved_content = barman_core::resolve_content_styles_with(
+            &root_style,
+            &content,
+            popup_nodes,
+            |_, path| {
+                let mut states = Vec::new();
+                if hovered_path.as_deref() == Some(path) {
+                    states.push("hover");
+                }
+                if pressed_path.as_deref() == Some(path) {
+                    states.push("pressed");
+                }
+                states
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let mut leaves = Vec::new();
+        collect_leaf_metrics(&content, &resolved_content, &mut leaves);
+        let measurement =
+            item_measurement_from_content(content.clone(), resolved_content, leaves, &root_style);
+        let root_metrics = barman_core::measure_styled_content(
+            &content,
+            &measurement.resolved_content,
+            &measurement.leaves,
+        );
+        let border = root_style
+            .border
+            .as_ref()
+            .map_or(0.0, |border| f64::from(border.width));
+        let natural_height = f64::from(root_style.padding_top)
+            + f64::from(root_style.padding_bottom)
+            + root_metrics.height
+            + border * 2.0;
+        let requested_width = root_style
+            .width
+            .map(f64::from)
+            .unwrap_or(measurement.box_width)
+            .max(1.0);
+        let requested_height = root_style
+            .height
+            .map(f64::from)
+            .unwrap_or(natural_height)
+            .max(1.0);
+        let preliminary = compute_popup_frame(
+            anchor,
+            requested_width,
+            requested_height,
+            popup.placement,
+            visible,
+            POPUP_GAP,
+        );
+        let width = preliminary.width.max(1.0);
+        let height = preliminary.height.max(1.0);
+        let mut placed = PlacedItem {
+            id: open.item_id.clone(),
+            x: 0.0,
+            width,
+            box_x: 0.0,
+            box_width: width,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            content_left: 0.0,
+            content_top_inset: 0.0,
+            layout: None,
+        };
+        update_item_view(
+            &mut open.view,
+            &mut placed,
+            &measurement,
+            &root_style,
+            height,
+            mtm,
+            backing_scale_milli,
+            images,
+        )?;
+        let final_frame =
+            compute_popup_frame(anchor, width, height, popup.placement, visible, POPUP_GAP);
+        open.panel.setFrame_display(
+            NSRect::new(
+                NSPoint::new(final_frame.x, final_frame.y),
+                NSSize::new(final_frame.width, final_frame.height),
+            ),
+            true,
+        );
+        open.surface.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(final_frame.width, final_frame.height),
+        ));
+        open.trigger = popup.trigger;
+        open.content = content;
+        open.placed = placed;
+        open.width = final_frame.width;
+        open.height = final_frame.height;
+        Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// Must run on the main thread inside a live autorelease pool.
+unsafe fn open_popup_for(
+    item_id: &str,
+    placed_bar: &[PlacedItem],
+    items: &std::collections::BTreeMap<String, Item>,
+    bar: &BarConfig,
+    theme: &Theme,
+    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    window: &NSWindow,
+    mtm: MainThreadMarker,
+    backing_scale_milli: u32,
+    images: &mut ImageService,
+) -> Option<OpenPopup> {
+    let trigger = items.get(item_id)?.popup.as_ref()?.trigger;
+    let mut open = create_open_popup(mtm, item_id, trigger);
+    match update_popup_window(
+        &mut open,
+        placed_bar,
+        items,
+        bar,
+        theme,
+        item_configs,
+        window,
+        None,
+        None,
+        false,
+        mtm,
+        backing_scale_milli,
+        images,
+    ) {
+        Ok(true) => {
+            open.panel.orderFrontRegardless();
+            Some(open)
+        }
+        Ok(false) => {
+            open.panel.orderOut(None);
+            None
+        }
+        Err(error) => {
+            eprintln!("barman: popup render error: {error}");
+            open.panel.orderOut(None);
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_popup(
+    open: &mut Option<OpenPopup>,
+    plugins: &[barman_plugin::PluginHandle],
+    hovered_popup: &mut Option<PointerSelection>,
+    pressed_popup: &mut Option<PointerSelection>,
+    deadline: &mut Option<std::time::Instant>,
+    notify: bool,
+) {
+    if notify {
+        if let Some(old) = hovered_popup.take() {
+            dispatch_selection_event(plugins, &old, "hover_leave", None, Vec::new());
+        }
+    } else {
+        *hovered_popup = None;
+    }
+    *pressed_popup = None;
+    *deadline = None;
+    if let Some(popup) = open.take() {
+        popup.panel.orderOut(None);
+    }
+}
 fn main_thread_marker() -> MainThreadMarker {
     MainThreadMarker::new().expect("AppKit host must run on the main thread")
 }
@@ -1390,6 +2118,72 @@ impl BarWindow {
 }
 
 define_class!(
+    #[unsafe(super = NSPanel)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct PopupPanel;
+
+    unsafe impl NSObjectProtocol for PopupPanel {}
+
+    impl PopupPanel {
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect(&self, frame_rect: NSRect, _screen: Option<&NSScreen>) -> NSRect {
+            frame_rect
+        }
+
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+impl PopupPanel {
+    fn new(mtm: MainThreadMarker, content_rect: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe {
+            objc2::msg_send![
+                super(this),
+                initWithContentRect: content_rect,
+                styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        }
+    }
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct PopupContentView;
+
+    unsafe impl NSObjectProtocol for PopupContentView {}
+
+    impl PopupContentView {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            // Pointer routing is host-managed from global locations; returning
+            // the panel content view keeps first-click acceptance consistent.
+            self as *const Self as *mut NSView
+        }
+    }
+);
+
+impl PopupContentView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { objc2::msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+define_class!(
     #[unsafe(super = NSView)]
     #[thread_kind = MainThreadOnly]
     #[ivars = RefCell<Option<Retained<NSAttributedString>>>]
@@ -1400,6 +2194,11 @@ define_class!(
     impl LeafTextView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
         }
 
@@ -3111,5 +3910,82 @@ api_version=1
         assert!(hovered.is_none());
         drop(handle);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn popup_surface_hit_testing_selects_deepest_action_node() {
+        let content: Content = toml::from_str(
+            "type='column'\ngap=4\nchildren=[{type='text',id='title',text='Title'},{type='text',id='go',action='run',text='Go',style={padding=4}}]\n",
+        )
+        .unwrap();
+        let item_style = barman_core::resolve_style_with(
+            &BarConfig::default(),
+            &Theme::default(),
+            &std::collections::BTreeMap::new(),
+            "pop.anchor",
+            &Item::default(),
+            &[],
+        )
+        .unwrap();
+        let resolved = barman_core::resolve_content_styles(
+            &item_style,
+            &content,
+            &std::collections::BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let leaves = [
+            ContentMetrics {
+                width: 10.0,
+                height: 10.0,
+            },
+            ContentMetrics {
+                width: 20.0,
+                height: 16.0,
+            },
+        ];
+        let layout = barman_core::layout_styled_content(
+            &content,
+            &resolved,
+            &leaves,
+            100.0,
+            100.0,
+            barman_core::TextAlign::Left,
+        );
+        let go = &layout.children[1];
+        let (go_x, go_y) = (go.x, go.y);
+        let placed = PlacedItem {
+            id: "pop.anchor".into(),
+            x: 0.0,
+            width: 100.0,
+            box_x: 0.0,
+            box_width: 100.0,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            content_left: 0.0,
+            content_top_inset: 0.0,
+            layout: Some(layout),
+        };
+        let selection = locate_surface_pointer(
+            "pop.anchor",
+            &content,
+            &placed,
+            100.0,
+            NSPoint::new(go_x + 2.0, 100.0 - (go_y + 2.0)),
+        )
+        .unwrap();
+        let node = selection.node.expect("action node");
+        assert_eq!(node.id.as_deref(), Some("go"));
+        assert_eq!(node.action.as_deref(), Some("run"));
+        assert_eq!(node.path, vec![1]);
+        let background = locate_surface_pointer(
+            "pop.anchor",
+            &content,
+            &placed,
+            100.0,
+            NSPoint::new(99.0, 1.0),
+        )
+        .unwrap();
+        assert!(background.node.is_none());
     }
 }

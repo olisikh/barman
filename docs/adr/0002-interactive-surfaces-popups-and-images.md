@@ -1,6 +1,6 @@
 # Interactive surfaces, popups, and images
 
-**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.5 (node/popup contracts, the tree-preserving layout/view pipeline, pointer/event routing, and the async image leaf/pipeline) are implemented; work units 11.6–11.8 are not implemented yet.
+**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.6 (node/popup contracts, tree-preserving layout/view pipeline, pointer/event routing, async image leaf/pipeline, and host-owned popup surfaces/lifecycle) are implemented; work units 11.7–11.8 are not implemented yet.
 
 Barman is pre-alpha. This decision extends the content and interaction contract in place without an API-version bump or compatibility adapter. It builds on [ADR 0001](0001-widget-styling-and-interaction.md): appearance remains user-owned and typed, Lua exchanges data rather than AppKit objects, plugin callbacks stay on workers, and the renderer uses public AppKit APIs only.
 
@@ -128,7 +128,7 @@ For the first implementation:
 
 Popup panels use public AppKit APIs: a nonactivating borderless panel at a level above the bar and below the menu bar/status items, transparent where content is transparent, joining all spaces and ignoring cycle like the bar. Placement uses the owner item's border-box frame converted to screen coordinates, prefers below, flips above or shifts horizontally when needed, and clamps to the visible frame of the screen containing the anchor. The bar itself remains primary-screen only until separate multi-display work; popup anchoring must not bake primary-screen assumptions into its API.
 
-Popup lifecycle is host-owned and integrated into the existing nonblocking AppKit loop. Opening and closing never call Lua synchronously. Item removal, plugin failure, strict reload, or a removed popup declaration closes the affected popup without dispatching events to stale nodes. Open popup content updates in place when the plugin publishes a new popup snapshot or partial field.
+Popup lifecycle is host-owned and integrated into the existing nonblocking AppKit loop. Opening and closing never call Lua synchronously. Item removal, plugin failure, strict reload, or a removed popup declaration closes the affected popup without dispatching events to stale nodes. Open popup content updates in place when the plugin publishes a new popup snapshot or partial field. The first implemented slice keeps one active popup at a time, uses a 4-point anchor gap and a 200 ms hover leave grace period, and places the nonactivating non-key panel at `NSMainMenuWindowLevel - 1` with the bar at `- 2` (both below the menu bar). Click/right-click popups persist until dismissal and are not replaced by hovering another item; adjacent hover-popup replacement waits for the current hover popup’s leave grace. Pointer hit testing and outside-button dismissal use delivered mouse-down events plus current global pointer/button state, so dismissal works without focus activation.
 
 ### 3. Pointer, activation, and event semantics
 

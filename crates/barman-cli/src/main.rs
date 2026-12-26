@@ -8,6 +8,8 @@ mod images;
 mod layers;
 mod management;
 mod packages;
+#[cfg(target_os = "macos")]
+mod popup;
 mod server;
 
 #[cfg(test)]

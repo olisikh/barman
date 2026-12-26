@@ -180,6 +180,12 @@ Record discoveries that affect future work, with evidence and limitations. Keep 
 - **Display changes rebuild surfaces safely.** Screen frames are polled every 250 ms. When the set of frames changes, the host closes any open popup, clears hover/press state, creates replacement surfaces, closes the old windows, and rerenders. This covers display add/remove, resolution changes, and arrangement changes at a small bounded delay.
 - **Validation:** 209 workspace tests pass, including new pure tests for per-screen bar frames, screen-local pointer hit testing, and same-surface click release; formatting and warning-denied Clippy pass. An isolated single-display host smoke with `examples/plugins/popup` reported `host_running: true` and empty stderr. Physical multi-display runtime verification remains pending because the current environment reports one display.
 
+## Rust quality audit (review complete; fixes pending)
+
+- At `28cea01`, formatting, 206 workspace tests and warning-denied default Clippy passed on arm64 macOS. Targeted Clippy found zero production `unwrap()` calls, 11 `expect()` calls, three redundant clones and 77 undocumented unsafe-block diagnostics. The latter are documentation findings, not proof of unsoundness.
+- Isolated checks reproduced false startup readiness, oversized status responses lost over IPC, and healthy startup rejection at a requested concurrency above 16. The published latency fixture still used a removed Lua schema and could not run, so rendering and startup copy costs remain unmeasured.
+- The [audit](rust-quality-audit.md) records the source evidence, reproduction status, acceptance test for each fix, and proposed lint rollout. It does not change application behavior or mark MVP hardening complete.
+
 ## Recording future work
 
 For each milestone, add findings that would change a future implementation or investigation. Cite the relevant code, test, command or external source; distinguish verified observations from hypotheses and unresolved issues. Update the roadmap's status and acceptance evidence only when supported by validation. Avoid repeating API reference details or treating a planned feature as implemented.

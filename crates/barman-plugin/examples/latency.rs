@@ -23,10 +23,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     ));
     fs::create_dir_all(&root)?;
+    let _guard = TempDir(root.clone());
     let lua = r#"
 return {
-  items = { { id = "tick", text = "ready" } },
-  on_event = function(event) return { { id = "tick", text = event } } end,
+  items = { { id = "tick", content = { type = "text", text = "ready" } } },
+  on_event = function(event) return { { id = "tick", content = { type = "text", text = event.type } } } end,
   shutdown = function() end,
 }
 "#;
@@ -53,9 +54,9 @@ return {
     let startup = startup_started.elapsed();
 
     let callback_started = Instant::now();
-    for iteration in 0..callback_iterations {
+    for _ in 0..callback_iterations {
         for handle in &handles {
-            let updates = handle.event(iteration.to_string())?;
+            let updates = handle.event("tick")?;
             assert_eq!(updates.len(), 1);
         }
     }
@@ -89,7 +90,6 @@ return {
     for handle in &mut handles {
         let _ = handle.shutdown();
     }
-    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -99,4 +99,11 @@ fn sysctl(key: &str) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }

@@ -188,6 +188,13 @@ Record discoveries that affect future work, with evidence and limitations. Keep 
 - Isolated checks reproduced false startup readiness, oversized status responses lost over IPC, and healthy startup rejection at a requested concurrency above 16. The published latency fixture still used a removed Lua schema and could not run, so rendering and startup copy costs remain unmeasured.
 - The [audit](rust-quality-audit.md) records the source evidence, reproduction status, acceptance test for each fix, and proposed lint rollout. It does not change application behavior or mark MVP hardening complete.
 
+## Rust quality hardening (implemented)
+
+- Status readiness requires a matching PID and an AppKit-ready state. After a foreground macOS fixture exposed an intermittent `EINVAL` while changing socket timeouts between response reads, status probes switched to nonblocking I/O under one absolute deadline. Oversized responses preserve a useful terminal result and status reports omitted counts.
+- Unpublished plugin workers share one bounded shutdown slot. A late startup uses a rendezvous to hand off its permit; missed deadlines retain the permit through teardown and skip the shutdown hook. An isolated foreground fixture observed `starting` during initialization, then `running`; two invalid reloads returned in about 50 ms each, one shutdown hook ran, and a valid reload completed while that hook was blocked.
+- The hardening pass also covers exact plugin/widget ownership, bounded content and image work, shared Git pin consistency, package-entry comment preservation where representable, render-copy reduction, and the repaired latency fixture. Run [the macOS gate](rust-style.md); a locked build passed with Rust 1.85.0 on arm64. Native font/pointer visuals and render allocation measurements are still open.
+- Wake geometry, notification overlap, and partial plugin publication are deferred independently in [milestone 10](roadmap.md#10-mvp-hardening-and-daily-use-trial--in-progress).
+
 ## Recording future work
 
 For each milestone, add findings that would change a future implementation or investigation. Cite the relevant code, test, command or external source; distinguish verified observations from hypotheses and unresolved issues. Update the roadmap's status and acceptance evidence only when supported by validation. Avoid repeating API reference details or treating a planned feature as implemented.

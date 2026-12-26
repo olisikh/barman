@@ -350,7 +350,6 @@ pub struct Item {
     pub id: String,
     #[serde(default)]
     pub position: Position,
-    #[serde(default)]
     pub content: Content,
     #[serde(default = "yes")]
     pub visible: bool,
@@ -687,6 +686,13 @@ mod tests {
             popup: None,
         }
     }
+    #[test]
+    fn item_content_is_required_but_empty_row_is_valid() {
+        assert!(toml::from_str::<Item>("id='x'").is_err());
+        let item: Item = toml::from_str("id='x'\n[content]\ntype='row'").unwrap();
+        assert!(validate_content(&item.content).is_ok());
+    }
+
     #[test]
     fn content_validation_rejects_bad_styles_icons_depth_and_leaf_counts() {
         let content = Content::Column {

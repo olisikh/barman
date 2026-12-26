@@ -5,61 +5,51 @@ mod config;
 mod daemon;
 #[cfg(target_os = "macos")]
 mod images;
+mod inspection;
 mod layers;
 mod management;
 mod packages;
 #[cfg(target_os = "macos")]
 mod popup;
 mod server;
+mod staged_plugins;
 
 #[cfg(test)]
 use barman_core::load_config;
-use barman_core::{resolve_path, Config, Error, Item, Manifest};
-#[cfg(not(test))]
-use barman_plugin::load_parallel;
-use barman_plugin::PluginHandle;
-use serde::Serialize;
+use barman_core::Config;
+#[cfg(target_os = "macos")]
+use inspection::{collect_font_files, render_groups};
+use inspection::{inspect_config_with_paths, report_errors, Inspection, Report};
+#[cfg(target_os = "macos")]
+use staged_plugins::StagedPlugins;
 use std::{
-    collections::{HashMap, HashSet},
     env,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process,
     sync::Arc,
 };
-
-#[derive(Serialize)]
-struct Report {
-    packages: Vec<PackageReport>,
-    layout: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    layout_error: Option<String>,
-    configuration_errors: Vec<String>,
-}
-#[derive(Serialize)]
-struct PackageReport {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    path: String,
-    items: Vec<Item>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-struct Inspection {
-    report: Report,
-    runtimes: Vec<PluginHandle>,
-    font_files: Vec<PathBuf>,
-}
+#[cfg(test)]
+use {
+    barman_core::Item,
+    inspection::{inspect_config, PackageReport},
+};
 
 #[cfg(target_os = "macos")]
 fn make_session(
     config: Config,
-    groups: [Vec<(String, Item)>; 3],
-    plugins: Vec<PluginHandle>,
-    font_files: Vec<PathBuf>,
+    groups: [Vec<String>; 3],
+    plugins: StagedPlugins,
+    font_dirs: Vec<PathBuf>,
     diagnostics: Vec<String>,
     failed_plugins: Vec<(String, String)>,
 ) -> bar::Session {
+    let mut font_files = Vec::new();
+    for directory in font_dirs {
+        collect_font_files(&directory, &mut font_files);
+    }
+    font_files.sort();
+    font_files.dedup();
     bar::Session {
         bar: config.bar,
         theme: config.theme,
@@ -99,10 +89,10 @@ fn load_resolved_config(
     let defaults_bytes = layers::read_defaults(path)?;
     let config = layers::merge(user_bytes, defaults_bytes.as_deref(), path)?;
     barman_core::validate_bar_config(&config.bar).map_err(|error| error.to_string())?;
-    let effective = config.effective_packages();
-    let sources: Vec<String> = effective
-        .iter()
-        .map(|package| package.source.clone())
+    let sources: Vec<String> = config
+        .effective_packages()
+        .into_iter()
+        .map(|package| package.source)
         .collect();
     let prepared = if sources
         .iter()
@@ -125,7 +115,8 @@ fn load_startup_session(path: &Path) -> Result<bar::Session, String> {
     let Inspection {
         report,
         runtimes,
-        font_files,
+        font_dirs,
+        ..
     } = inspect_config_with_paths(
         &config,
         path,
@@ -146,7 +137,7 @@ fn load_startup_session(path: &Path) -> Result<bar::Session, String> {
         config,
         groups,
         runtimes,
-        font_files,
+        font_dirs,
         errors,
         failed_plugins,
     ))
@@ -158,7 +149,8 @@ fn load_candidate(path: &Path) -> Result<bar::Session, String> {
     let Inspection {
         report,
         runtimes,
-        font_files,
+        font_dirs,
+        ..
     } = inspect_config_with_paths(
         &config,
         path,
@@ -168,13 +160,10 @@ fn load_candidate(path: &Path) -> Result<bar::Session, String> {
     );
     let errors = report_errors(&report);
     if !errors.is_empty() {
-        for mut runtime in runtimes {
-            let _ = runtime.shutdown();
-        }
         return Err(errors.join("; "));
     }
     let groups = render_groups(&config, &report);
-    let mut session = make_session(config, groups, runtimes, font_files, Vec::new(), Vec::new());
+    let mut session = make_session(config, groups, runtimes, font_dirs, Vec::new(), Vec::new());
     session.publication = prepared;
     Ok(session)
 }
@@ -204,7 +193,7 @@ fn load_host_candidate(
         candidate.config,
         groups,
         candidate.inspection.runtimes,
-        candidate.inspection.font_files,
+        candidate.inspection.font_dirs,
         diagnostics,
         failed_plugins,
     );
@@ -420,12 +409,12 @@ fn validate_plist_target(destination: &Path) -> Result<(), String> {
 }
 
 fn main() {
-    if let Err(message) = run(env::args().skip(1).collect()) {
+    if let Err(message) = run(&env::args().skip(1).collect::<Vec<_>>()) {
         eprintln!("barman: {message}");
         process::exit(1);
     }
 }
-fn run(args: Vec<String>) -> Result<(), String> {
+fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("usage: barman <config|plugin|server> [options]".into());
     }
@@ -487,425 +476,6 @@ pub(crate) fn run_host(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn render_groups(config: &Config, report: &Report) -> [Vec<(String, Item)>; 3] {
-    let selected: HashSet<_> = report.layout.iter().cloned().collect();
-    let mut items = HashMap::new();
-    for package in &report.packages {
-        if let Some(id) = &package.id {
-            for item in &package.items {
-                let qualified = item.qualified_id(id);
-                if selected.contains(&qualified) {
-                    items.insert(qualified, item.clone());
-                }
-            }
-        }
-    }
-    std::array::from_fn(|index| {
-        let group = match index {
-            0 => &config.layout.left,
-            1 => &config.layout.center,
-            _ => &config.layout.right,
-        };
-        group
-            .iter()
-            .filter_map(|id| items.remove(id).map(|item| (id.clone(), item)))
-            .collect()
-    })
-}
-
-struct PackageSlot {
-    id: Option<String>,
-    path: String,
-    local_path: Option<PathBuf>,
-    manifest: Option<Manifest>,
-    error: Option<String>,
-    items: Vec<Item>,
-}
-
-#[cfg(test)]
-fn inspect_config(config: &Config, config_path: &Path) -> Inspection {
-    inspect_config_with_paths(config, config_path, None)
-}
-
-fn inspect_config_with_paths(
-    config: &Config,
-    config_path: &Path,
-    package_paths: Option<&[PathBuf]>,
-) -> Inspection {
-    let effective = config.effective_packages();
-    let mut slots: Vec<_> = effective
-        .iter()
-        .enumerate()
-        .map(|(index, package)| {
-            let configured_path = &package.source;
-            match match package_paths {
-                Some(paths) => paths.get(index).cloned().ok_or_else(|| {
-                    format!("missing resolved path for package `{configured_path}`")
-                }),
-                None => {
-                    resolve_path(config_path, configured_path).map_err(|error| error.to_string())
-                }
-            } {
-                Err(error) => PackageSlot {
-                    id: None,
-                    path: configured_path.clone(),
-                    local_path: None,
-                    manifest: None,
-                    error: Some(error),
-                    items: Vec::new(),
-                },
-                Ok(local_path) => match barman_core::load_manifest(&local_path.join("plugin.toml"))
-                {
-                    Ok(manifest) => {
-                        let declared_id = manifest.id.clone();
-                        if let Some(expected) = &package.plugin_id {
-                            if declared_id != *expected {
-                                let manifest_path = local_path.join("plugin.toml");
-                                let message = format!(
-                                    "plugin selected as `{expected}` declared ID `{declared_id}` at {}",
-                                    manifest_path.display()
-                                );
-                                return PackageSlot {
-                                    id: Some(declared_id),
-                                    path: local_path.display().to_string(),
-                                    local_path: Some(local_path),
-                                    manifest: Some(manifest),
-                                    error: Some(message),
-                                    items: Vec::new(),
-                                };
-                            }
-                        }
-                        PackageSlot {
-                            id: Some(declared_id),
-                            path: local_path.display().to_string(),
-                            local_path: Some(local_path),
-                            manifest: Some(manifest),
-                            error: None,
-                            items: Vec::new(),
-                        }
-                    }
-                    Err(error) => {
-                        let manifest_path = local_path.join("plugin.toml");
-                        PackageSlot {
-                            id: None,
-                            path: local_path.display().to_string(),
-                            local_path: Some(local_path),
-                            manifest: None,
-                            error: Some(format!(
-                                "cannot load manifest at {}: {error}",
-                                manifest_path.display()
-                            )),
-                            items: Vec::new(),
-                        }
-                    }
-                },
-            }
-        })
-        .collect();
-
-    let mut by_id = HashMap::<String, Vec<usize>>::new();
-    for (index, slot) in slots.iter().enumerate() {
-        if let Some(id) = &slot.id {
-            by_id.entry(id.clone()).or_default().push(index);
-        }
-    }
-    for (id, indices) in &by_id {
-        if indices.len() > 1 {
-            for &index in indices {
-                slots[index].error = Some(Error::DuplicatePackage(id.clone()).to_string());
-            }
-        }
-    }
-
-    let manifests_available = slots.iter().all(|slot| slot.manifest.is_some());
-    let mut configuration_errors = Vec::new();
-    if manifests_available {
-        let known_ids: HashSet<_> = by_id.keys().cloned().collect();
-        for id in config
-            .plugins
-            .keys()
-            .filter(|id| !known_ids.contains(*id) && !config.layered_defaults.plugins.contains(*id))
-        {
-            configuration_errors.push(format!(
-                "settings supplied for package `{id}` which is not listed in `packages`"
-            ));
-        }
-    }
-
-    let eligible: Vec<_> = slots
-        .iter()
-        .enumerate()
-        .filter(|(_, slot)| slot.error.is_none() && slot.manifest.is_some())
-        .map(|(index, slot)| {
-            (
-                index,
-                slot.local_path.clone().expect("valid manifest has path"),
-                slot.id
-                    .as_ref()
-                    .and_then(|id| config.plugins.get(id))
-                    .cloned(),
-            )
-        })
-        .collect();
-    let inputs = eligible
-        .iter()
-        .map(|(_, path, settings)| (path.clone(), settings.clone()))
-        .collect();
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    #[cfg(test)]
-    let results = barman_plugin::load_parallel_with_cache_root(
-        inputs,
-        workers,
-        &config_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(".barman-test-cache"),
-    );
-    #[cfg(not(test))]
-    let results = load_parallel(inputs, workers);
-    let mut runtimes = Vec::new();
-    let mut all_items = Vec::<(String, Item)>::new();
-    for ((slot_index, _, _), result) in eligible.into_iter().zip(results) {
-        match result {
-            Ok(runtime) => {
-                slots[slot_index].items = runtime.items.clone();
-                all_items.extend(
-                    runtime
-                        .items
-                        .iter()
-                        .cloned()
-                        .map(|item| (runtime.manifest.id.clone(), item)),
-                );
-                runtimes.push(runtime);
-            }
-            Err(error) => {
-                let label = slots[slot_index].id.as_deref().unwrap_or("unknown");
-                slots[slot_index].error = Some(format!("plugin `{label}` failed: {error}"));
-            }
-        }
-    }
-
-    let package_failed = slots.iter().any(|slot| slot.error.is_some());
-    for (plugin, item) in &all_items {
-        let qualified = item.qualified_id(plugin);
-        if let Err(error) = barman_core::resolve_style(config, &qualified, item, &[]) {
-            configuration_errors.push(format!("item `{qualified}`: {error}"));
-        }
-        for state in item.states.keys() {
-            if let Err(error) =
-                barman_core::resolve_style(config, &qualified, item, &[state.as_str()])
-            {
-                configuration_errors.push(format!("item `{qualified}` state `{state}`: {error}"));
-            }
-        }
-    }
-    for (key, item_config) in &config.items {
-        let matching_item = all_items
-            .iter()
-            .find(|(plugin, item)| item.qualified_id(plugin) == *key)
-            .map(|(_, item)| item);
-        if !package_failed
-            && manifests_available
-            && !config.layered_defaults.items.contains(key)
-            && matching_item.is_none()
-        {
-            configuration_errors.push(format!(
-                "item configuration `{key}` does not match a configured item"
-            ));
-        }
-        if let Err(error) = barman_core::validate_style(&item_config.style) {
-            configuration_errors.push(format!("item `{key}` style: {error}"));
-        }
-        for (state, state_config) in &item_config.states {
-            if let Err(error) = barman_core::validate_style(&state_config.style) {
-                configuration_errors.push(format!("item `{key}` state `{state}`: {error}"));
-            }
-        }
-        for (node_id, node_config) in &item_config.nodes {
-            if let Err(error) = barman_core::validate_node_config(node_config) {
-                configuration_errors.push(format!("item `{key}` node `{node_id}`: {error}"));
-            }
-            if let Some(item) = matching_item {
-                if !barman_core::content_node_ids(&item.content).contains(node_id) {
-                    configuration_errors.push(format!(
-                        "item `{key}` node `{node_id}` does not match a content node"
-                    ));
-                }
-            }
-        }
-        if let Some(popup_config) = &item_config.popup {
-            if let Err(error) = barman_core::validate_popup_config(popup_config) {
-                configuration_errors.push(format!("item `{key}` popup: {error}"));
-            }
-            for (node_id, node_config) in &popup_config.nodes {
-                if let Err(error) = barman_core::validate_node_config(node_config) {
-                    configuration_errors
-                        .push(format!("item `{key}` popup node `{node_id}`: {error}"));
-                }
-            }
-            if let Some(item) = matching_item {
-                match &item.popup {
-                    Some(popup) => {
-                        let ids = barman_core::content_node_ids(&popup.content);
-                        for node_id in popup_config.nodes.keys() {
-                            if !ids.contains(node_id) {
-                                configuration_errors.push(format!(
-                                    "item `{key}` popup node `{node_id}` does not match a popup content node"
-                                ));
-                            }
-                        }
-                    }
-                    None => configuration_errors.push(format!(
-                        "item `{key}` popup configuration does not match a configured popup"
-                    )),
-                }
-            }
-        }
-    }
-
-    let failed_ids: HashSet<_> = slots
-        .iter()
-        .filter(|slot| slot.error.is_some())
-        .filter_map(|slot| slot.id.clone())
-        .collect();
-    let known_ids: HashSet<_> = slots.iter().filter_map(|slot| slot.id.clone()).collect();
-    let unknown_manifest_failure = slots.iter().any(|slot| slot.manifest.is_none());
-    let (layout, layout_error) = inspection_layout(
-        &config.layout,
-        &all_items,
-        &failed_ids,
-        &known_ids,
-        unknown_manifest_failure,
-        package_failed,
-    );
-    let mut font_files = Vec::new();
-    for slot in &slots {
-        if let Some(local_path) = &slot.local_path {
-            collect_font_files(local_path, &mut font_files);
-        }
-    }
-    font_files.sort();
-    font_files.dedup();
-    Inspection {
-        report: Report {
-            packages: slots
-                .into_iter()
-                .map(|slot| PackageReport {
-                    id: slot.id,
-                    path: slot.path,
-                    items: slot.items,
-                    error: slot.error,
-                })
-                .collect(),
-            layout,
-            layout_error,
-            configuration_errors,
-        },
-        runtimes,
-        font_files,
-    }
-}
-
-fn collect_font_files(directory: &Path, output: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        if metadata.is_dir() {
-            collect_font_files(&path, output);
-        } else if metadata.is_file()
-            && path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    matches!(
-                        extension.to_ascii_lowercase().as_str(),
-                        "ttf" | "otf" | "ttc"
-                    )
-                })
-        {
-            output.push(path);
-        }
-    }
-}
-
-fn report_errors(report: &Report) -> Vec<String> {
-    report
-        .packages
-        .iter()
-        .filter_map(|package| package.error.clone())
-        .chain(report.layout_error.iter().cloned())
-        .chain(report.configuration_errors.iter().cloned())
-        .collect()
-}
-
-fn inspection_layout(
-    layout: &barman_core::Layout,
-    items: &[(String, Item)],
-    failed_ids: &HashSet<String>,
-    known_ids: &HashSet<String>,
-    unknown_manifest_failure: bool,
-    package_failed: bool,
-) -> (Vec<String>, Option<String>) {
-    let mut errors = Vec::new();
-    let mut resolved = Vec::new();
-    let mut seen = HashSet::new();
-    let available: HashSet<_> = items
-        .iter()
-        .map(|(plugin, item)| item.qualified_id(plugin))
-        .collect();
-    let mut uncertain = false;
-    for id in layout
-        .left
-        .iter()
-        .chain(&layout.center)
-        .chain(&layout.right)
-    {
-        let package_id = id.split_once('.').map(|(package, _)| package);
-        if package_id.is_some_and(|package| failed_ids.contains(package)) {
-            continue;
-        }
-        if !available.contains(id) {
-            let package_is_unknown = match package_id {
-                Some(package) => !known_ids.contains(package),
-                None => true,
-            };
-            if unknown_manifest_failure && package_is_unknown {
-                uncertain = true;
-                continue;
-            }
-            errors.push(format!("layout references unknown item `{id}`"));
-            continue;
-        }
-        if !seen.insert(id) {
-            errors.push(format!("layout contains duplicate item `{id}`"));
-            continue;
-        }
-        resolved.push(id.clone());
-    }
-    if uncertain {
-        errors.push("layout has references that cannot be checked because a package manifest is unavailable".into());
-    }
-    if package_failed {
-        errors.push("layout is partial because one or more packages failed".into());
-    }
-    let error = if errors.is_empty() {
-        None
-    } else {
-        Some(errors.join("; "))
-    };
-    (resolved, error)
-}
-
 fn default_config() -> Result<PathBuf, String> {
     let home = env::var_os("HOME").ok_or("HOME is not set; pass --config PATH")?;
     Ok(Path::new(&home).join(".config/barman/config.toml"))
@@ -945,7 +515,7 @@ mod tests {
             .unwrap();
             std::fs::write(
                 package.join("init.lua"),
-                "return {init=function(s,c) local f=assert(io.open(c.cache_dir..'/context.txt','w')); f:write(c.package_dir..'\\n'..c.cache_dir); f:close() end, items={{id='item'}}}",
+                "return {init=function(s,c) local f=assert(io.open(c.cache_dir..'/context.txt','w')); f:write(c.package_dir..'\\n'..c.cache_dir); f:close() end, items={{id='item',content={type='row'}}}}",
             )
             .unwrap();
         }
@@ -1030,7 +600,7 @@ mod tests {
         .unwrap();
         fs::write(
             work.join("init.lua"),
-            "return {init=function(s,c) local f=assert(io.open(c.cache_dir..'/context.txt','w')); f:write(c.package_dir..'\\n'..c.cache_dir); f:close() end, items={{id='alpha'},{id='beta'}}}",
+            "return {init=function(s,c) local f=assert(io.open(c.cache_dir..'/context.txt','w')); f:write(c.package_dir..'\\n'..c.cache_dir); f:close() end, items={{id='alpha',content={type='row'}},{id='beta',content={type='row'}}}}",
         )
         .unwrap();
         run(&work, &["add", "."]);
@@ -1078,7 +648,7 @@ mod tests {
             .unwrap();
             let explicit = load_candidate(&config_path).unwrap();
             assert_eq!(explicit.groups[2].len(), 1);
-            assert_eq!(explicit.groups[2][0].0, "fixture.alpha");
+            assert_eq!(explicit.groups[2][0], "fixture.alpha");
             drop(explicit);
             assert_eq!(fs::read(&lock).unwrap(), original_lock);
 
@@ -1143,7 +713,11 @@ mod tests {
             "id='broken'\nversion='1'\napi_version=1\nunknown_field='bad'\n",
         )
         .unwrap();
-        fs::write(work.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+        fs::write(
+            work.join("init.lua"),
+            "return {items={{id='item',content={type='row'}}}}",
+        )
+        .unwrap();
         run(&work, &["add", "."]);
         run(&work, &["commit", "-m", "broken schema"]);
         run(&work, &["branch", "-M", "main"]);
@@ -1181,7 +755,7 @@ mod tests {
             assert_eq!(session.plugins.len(), 1);
             assert_eq!(session.plugins[0].manifest.id, "healthy");
             assert_eq!(session.groups[2].len(), 1);
-            assert_eq!(session.groups[2][0].0, "healthy.item");
+            assert_eq!(session.groups[2][0], "healthy.item");
             assert!(
                 session
                     .diagnostics
@@ -1299,7 +873,7 @@ mod tests {
     #[test]
     fn legacy_top_level_commands_are_rejected() {
         for command in ["status", "reload", "stop", "install-launch-agent"] {
-            let error = run(vec![command.into()]).unwrap_err();
+            let error = run(&[command.into()]).unwrap_err();
             assert_eq!(error, format!("unknown command `{command}`"));
         }
     }
@@ -1334,17 +908,11 @@ mod tests {
         };
         let groups = render_groups(&config, &report);
         assert_eq!(
-            groups[0]
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .collect::<Vec<_>>(),
+            groups[0].iter().map(String::as_str).collect::<Vec<_>>(),
             ["p.right"]
         );
         assert_eq!(
-            groups[1]
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .collect::<Vec<_>>(),
+            groups[1].iter().map(String::as_str).collect::<Vec<_>>(),
             ["p.left"]
         );
         assert!(groups[2].is_empty());

@@ -9,7 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{mpsc, Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const LAUNCH_AGENT_LABEL: &str = "com.barman.agent";
@@ -159,6 +159,7 @@ impl HostRuntime {
         let (stop_server, stop_rx) = mpsc::channel();
         let snapshot = Arc::new(RwLock::new(Snapshot {
             pid: std::process::id(),
+            state: "starting".into(),
             ..Snapshot::default()
         }));
         let server_snapshot = Arc::clone(&snapshot);
@@ -234,6 +235,10 @@ fn serve_client(
     commands: &mpsc::Sender<Command>,
     snapshot: &Arc<RwLock<Snapshot>>,
 ) {
+    // Accepted sockets may inherit the listener's nonblocking mode on macOS.
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
     if peer_uid(&stream) != Some(uid) {
@@ -274,32 +279,45 @@ fn serve_client(
     };
     match request.command.as_str() {
         "status" => {
-            let data = snapshot
-                .read()
-                .ok()
-                .and_then(|s| serde_json::to_value(&*s).ok());
-            let _ = write_response(
-                &mut stream,
-                Response {
-                    ok: true,
-                    message: "host status".into(),
-                    data,
+            let response = match snapshot.read() {
+                Ok(snapshot) => status_response(&snapshot),
+                Err(_) => Response {
+                    ok: false,
+                    message: "host status unavailable".into(),
+                    data: None,
                 },
-            );
+            };
+            let _ = write_response(&mut stream, response);
         }
         "plugins" => {
-            let data = snapshot
-                .read()
-                .ok()
-                .and_then(|s| serde_json::to_value(&s.plugins).ok());
-            let _ = write_response(
-                &mut stream,
-                Response {
-                    ok: true,
-                    message: "loaded plugins".into(),
-                    data,
-                },
-            );
+            let plugins = snapshot.read().map(|snapshot| snapshot.plugins.clone());
+            match plugins {
+                Ok(plugins) => {
+                    // Each piece is bounded even when an individual plugin name is large.
+                    let json = serde_json::to_string(&plugins).unwrap_or_else(|_| "[]".into());
+                    if write_chunks(&mut stream, "plugins_chunk", &json).is_err() {
+                        return;
+                    }
+                    let _ = write_response(
+                        &mut stream,
+                        Response {
+                            ok: true,
+                            message: "loaded plugins".into(),
+                            data: None,
+                        },
+                    );
+                }
+                Err(_) => {
+                    let _ = write_response(
+                        &mut stream,
+                        Response {
+                            ok: false,
+                            message: "plugin list unavailable".into(),
+                            data: None,
+                        },
+                    );
+                }
+            }
         }
         "reload" | "stop" | "manage" => {
             let (tx, rx) = mpsc::channel();
@@ -429,46 +447,93 @@ fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
         .map_err(|e| format!("read request frame: {e}"))?;
     serde_json::from_slice(&body).map_err(|e| format!("invalid request JSON: {e}"))
 }
-fn write_response(stream: &mut UnixStream, response: Response) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(&response)
-        .unwrap_or_else(|_| b"{\"ok\":false,\"message\":\"serialization failure\"}".to_vec());
+// Keep each frame bounded. Status is a summary with explicit omitted entry counts;
+// a full plugin list that cannot fit is rejected rather than silently shortened.
+fn status_response(snapshot: &Snapshot) -> Response {
+    let mut plugins = snapshot.plugins.clone();
+    let mut diagnostics = snapshot.diagnostics.clone();
+    let mut config = snapshot.config.clone();
+    loop {
+        let data = serde_json::json!({
+            "pid": snapshot.pid, "state": snapshot.state, "config": config,
+            "plugins": plugins, "diagnostics": diagnostics,
+            "plugins_omitted": snapshot.plugins.len() - plugins.len(),
+            "diagnostics_omitted": snapshot.diagnostics.len() - diagnostics.len(),
+            "config_truncated": config.len() != snapshot.config.len(),
+        });
+        let response = Response {
+            ok: true,
+            message: "host status".into(),
+            data: Some(data),
+        };
+        if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() <= MAX_FRAME) {
+            return response;
+        }
+        if !diagnostics.is_empty() {
+            diagnostics.pop();
+        } else if !plugins.is_empty() {
+            plugins.pop();
+        } else if !config.is_empty() {
+            config.clear();
+        } else {
+            return Response {
+                ok: false,
+                message: "host status fields exceed frame limit".into(),
+                data: None,
+            };
+        }
+    }
+}
+
+fn write_response(stream: &mut UnixStream, mut response: Response) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(&response).unwrap_or_default();
     if bytes.len() > MAX_FRAME {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "response exceeds 4096-byte frame limit",
-        ));
+        // Never turn a known rejection into an unknown transport outcome.
+        if response.ok {
+            response = Response {
+                ok: false,
+                message: "response exceeds frame limit; full plugin list unavailable".into(),
+                data: None,
+            };
+        } else {
+            let original = response.message;
+            let mut end = original.len().min(512);
+            while !original.is_char_boundary(end) {
+                end -= 1;
+            }
+            response.message = format!("{} [diagnostic truncated]", &original[..end]);
+            response.data = None;
+        }
+        bytes = serde_json::to_vec(&response).unwrap_or_else(|_| {
+            b"{\"ok\":false,\"message\":\"serialization failure\",\"data\":null}".to_vec()
+        });
     }
     stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
     stream.write_all(&bytes)
 }
-fn write_progress(stream: &mut UnixStream, message: &str) -> std::io::Result<()> {
+fn write_chunks(stream: &mut UnixStream, key: &str, message: &str) -> std::io::Result<()> {
     let mut remaining = message;
     while !remaining.is_empty() {
         let mut end = remaining.len().min(500);
-        while end > 0 && !remaining.is_char_boundary(end) {
+        while !remaining.is_char_boundary(end) {
             end -= 1;
-        }
-        if end == 0 {
-            end = remaining
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(remaining.len());
         }
         let (chunk, rest) = remaining.split_at(end);
         remaining = rest;
-        let bytes = serde_json::to_vec(&serde_json::json!({ "progress": chunk }))
-            .unwrap_or_else(|_| b"{\"progress\":\"\"}".to_vec());
+        let bytes = serde_json::to_vec(&serde_json::json!({ key: chunk }))?;
         if bytes.len() > MAX_FRAME {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "progress frame exceeds size limit",
+                "chunk exceeds size limit",
             ));
         }
         stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
         stream.write_all(&bytes)?;
     }
     Ok(())
+}
+fn write_progress(stream: &mut UnixStream, message: &str) -> std::io::Result<()> {
+    write_chunks(stream, "progress", message)
 }
 
 pub fn request(command: &str) -> Result<serde_json::Value, String> {
@@ -508,14 +573,74 @@ fn request_at_with_management(
     management: Option<crate::management::Request>,
     on_progress: &mut dyn FnMut(String),
 ) -> Result<serde_json::Value, String> {
-    let mut stream =
-        UnixStream::connect(path).map_err(|e| format!("cannot connect to Barman: {e}"))?;
-    stream
-        .set_read_timeout(Some(CLIENT_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(CLIENT_TIMEOUT))
-        .map_err(|e| e.to_string())?;
+    request_at_deadline(path, command, management, on_progress, None)
+}
+
+pub(crate) fn status_with_timeout(timeout: Duration) -> Result<Option<serde_json::Value>, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    status_at_with_timeout(
+        &PathBuf::from(home).join(".config/barman/run/barman.sock"),
+        timeout,
+    )
+}
+
+fn status_at_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> Result<Option<serde_json::Value>, String> {
+    let deadline = Instant::now() + timeout;
+    let address =
+        socket2::SockAddr::unix(path).map_err(|e| format!("invalid Barman socket path: {e}"))?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+        .map_err(|e| format!("cannot create Barman status socket: {e}"))?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("Barman status deadline expired before connecting".into());
+    }
+    match socket.connect_timeout(&address, remaining) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(format!("cannot connect to Barman: {error}")),
+    }
+    let fd: std::os::fd::OwnedFd = socket.into();
+    request_on_stream(fd.into(), "status", None, &mut |_| {}, Some(deadline)).map(Some)
+}
+
+fn request_at_deadline(
+    path: &Path,
+    command: &str,
+    management: Option<crate::management::Request>,
+    on_progress: &mut dyn FnMut(String),
+    deadline: Option<Instant>,
+) -> Result<serde_json::Value, String> {
+    let stream = UnixStream::connect(path).map_err(|e| format!("cannot connect to Barman: {e}"))?;
+    request_on_stream(stream, command, management, on_progress, deadline)
+}
+
+fn request_on_stream(
+    mut stream: UnixStream,
+    command: &str,
+    management: Option<crate::management::Request>,
+    on_progress: &mut dyn FnMut(String),
+    deadline: Option<Instant>,
+) -> Result<serde_json::Value, String> {
+    if deadline.is_some() {
+        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+    } else {
+        stream
+            .set_read_timeout(Some(CLIENT_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(CLIENT_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+    }
     let body = serde_json::to_vec(&Request {
         version: PROTOCOL_VERSION,
         command: command.into(),
@@ -525,25 +650,30 @@ fn request_at_with_management(
     if body.len() > MAX_FRAME {
         return Err("request exceeds 4096-byte frame limit".into());
     }
-    stream
-        .write_all(&(body.len() as u32).to_be_bytes())
-        .and_then(|_| stream.write_all(&body))
+    write_with_deadline(&mut stream, &(body.len() as u32).to_be_bytes(), deadline)
+        .and_then(|_| write_with_deadline(&mut stream, &body, deadline))
         .map_err(|e| format!("request outcome unknown: cannot send complete request: {e}"))?;
+    let mut plugin_chunks = String::new();
     loop {
         let mut prefix = [0; 4];
-        stream
-            .read_exact(&mut prefix)
+        read_with_deadline(&mut stream, &mut prefix, deadline)
             .map_err(|e| format!("request outcome unknown: cannot read response length: {e}"))?;
         let len = u32::from_be_bytes(prefix) as usize;
         if len > MAX_FRAME {
             return Err("request outcome unknown: response frame exceeded size limit".into());
         }
         let mut bytes = vec![0; len];
-        stream
-            .read_exact(&mut bytes)
+        read_with_deadline(&mut stream, &mut bytes, deadline)
             .map_err(|e| format!("request outcome unknown: cannot read response: {e}"))?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("request outcome unknown: invalid response: {e}"))?;
+        if let Some(chunk) = value.get("plugins_chunk").and_then(|value| value.as_str()) {
+            if command != "plugins" {
+                return Err("request outcome unknown: unexpected plugin data".into());
+            }
+            plugin_chunks.push_str(chunk);
+            continue;
+        }
         if let Some(progress) = value.get("progress").and_then(|value| value.as_str()) {
             on_progress(progress.to_string());
             continue;
@@ -553,12 +683,113 @@ fn request_at_with_management(
         if !response.ok {
             return Err(response.message);
         }
+        if !plugin_chunks.is_empty() {
+            return serde_json::from_str(&plugin_chunks)
+                .map_err(|e| format!("request outcome unknown: invalid plugin list: {e}"));
+        }
         return Ok(response
             .data
             .unwrap_or(serde_json::Value::String(response.message)));
     }
 }
 
+fn wait_for_socket(
+    stream: &UnixStream,
+    events: libc::c_short,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "status deadline expired",
+            ));
+        }
+        let timeout_ms = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: descriptor is valid for one pollfd and the stream owns its descriptor
+        // for the whole call. Poll neither retains the pointer nor changes ownership.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready > 0 {
+            return Ok(());
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn read_with_deadline(
+    stream: &mut UnixStream,
+    mut bytes: &mut [u8],
+    deadline: Option<Instant>,
+) -> std::io::Result<()> {
+    let Some(deadline) = deadline else {
+        return stream.read_exact(bytes);
+    };
+    while !bytes.is_empty() {
+        wait_for_socket(stream, libc::POLLIN, deadline)?;
+        match stream.read(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "response closed",
+                ))
+            }
+            Ok(n) => bytes = &mut bytes[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_with_deadline(
+    stream: &mut UnixStream,
+    mut bytes: &[u8],
+    deadline: Option<Instant>,
+) -> std::io::Result<()> {
+    let Some(deadline) = deadline else {
+        return stream.write_all(bytes);
+    };
+    while !bytes.is_empty() {
+        wait_for_socket(stream, libc::POLLOUT, deadline)?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "request closed",
+                ))
+            }
+            Ok(n) => bytes = &bytes[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 pub fn launch_agent_plist(
     executable: &Path,
     config: &Path,
@@ -587,6 +818,121 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_status_and_plugin_list_are_decodable() {
+        let dir = std::env::temp_dir().join(format!("barman-large-ipc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let host = HostRuntime::acquire_at(&dir).unwrap();
+        let plugins: Vec<_> = (0..100)
+            .map(|i| {
+                (
+                    format!("plugin-{i}-{}", "界".repeat(60)),
+                    "running".to_string(),
+                )
+            })
+            .collect();
+        {
+            let mut snapshot = host.snapshot.write().unwrap();
+            snapshot.state = "degraded".into();
+            snapshot.plugins = plugins.clone();
+            snapshot.diagnostics = vec!["😃\"".repeat(2000); 30];
+        }
+        let socket = dir.join("barman.sock");
+        let status = request_at(&socket, "status").unwrap();
+        assert_eq!(status["state"], "degraded");
+        assert!(status["diagnostics_omitted"].as_u64().unwrap() > 0);
+        assert!(status["plugins_omitted"].as_u64().unwrap() > 0);
+        assert_eq!(
+            request_at(&socket, "plugins").unwrap(),
+            serde_json::to_value(plugins).unwrap()
+        );
+        drop(host);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_control_error_remains_known_rejection() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        write_response(
+            &mut writer,
+            Response {
+                ok: false,
+                message: "界\"".repeat(5000),
+                data: None,
+            },
+        )
+        .unwrap();
+        let mut prefix = [0; 4];
+        reader.read_exact(&mut prefix).unwrap();
+        let mut bytes = vec![0; u32::from_be_bytes(prefix) as usize];
+        reader.read_exact(&mut bytes).unwrap();
+        let response: Response = serde_json::from_slice(&bytes).unwrap();
+        assert!(!response.ok);
+        assert!(response.message.contains("diagnostic truncated"));
+    }
+
+    #[test]
+    fn stalled_status_read_obeys_deadline() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let _ = read_request(&mut server);
+            std::thread::sleep(Duration::from_millis(250));
+        });
+        let start = Instant::now();
+        let error = request_on_stream(
+            client,
+            "status",
+            None,
+            &mut |_| {},
+            Some(start + Duration::from_millis(40)),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot read response"));
+        assert!(start.elapsed() < Duration::from_millis(200));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn deadline_client_reads_status_after_server_closes_reply() {
+        let dir = PathBuf::from(format!("/tmp/barman-reply-{}", std::process::id()));
+        let host = HostRuntime::acquire_at(&dir).unwrap();
+        let path = dir.join("barman.sock");
+        for _ in 0..5 {
+            let status = status_at_with_timeout(&path, Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(status["state"], "starting");
+        }
+        drop(host);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn status_deadline_applies_to_a_real_socket_with_no_acceptor() {
+        let path = PathBuf::from(format!("/tmp/barman-probe-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        // SAFETY: this live Unix listener owns the descriptor; reducing the backlog
+        // makes repeated client probes exercise a full accept queue without any peers.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let budget = Duration::from_millis(40);
+        let expired = status_at_with_timeout(&path, Duration::ZERO);
+        let started = Instant::now();
+        let probes: Vec<_> = (0..5)
+            .map(|_| status_at_with_timeout(&path, budget))
+            .collect();
+        let elapsed = started.elapsed();
+        drop(listener);
+        fs::remove_file(path).unwrap();
+        assert!(expired.unwrap_err().contains("before connecting"));
+        assert!(probes
+            .into_iter()
+            .all(|result| !matches!(result, Ok(Some(_)))));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "status probes stalled for {elapsed:?}"
+        );
+    }
+
     #[test]
     fn request_frames_reject_oversized_and_unknown_fields() {
         let (mut writer, mut reader) = UnixStream::pair().unwrap();

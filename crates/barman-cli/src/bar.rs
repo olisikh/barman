@@ -2,7 +2,8 @@
 
 use super::daemon::{Command, HostRuntime, Snapshot};
 use crate::images::{
-    image_display_action, ImageDisplayAction, ImageKey, ImageLookup, ImageRequest, ImageService,
+    image_display_action, ImageConsumer, ImageDisplayAction, ImageKey, ImageLookup, ImageRequest,
+    ImageService,
 };
 use crate::popup::{compute_popup_frame, Rect, POPUP_GAP};
 use barman_core::{
@@ -18,8 +19,8 @@ pub struct Session {
     pub bar: BarConfig,
     pub theme: barman_core::Theme,
     pub item_configs: std::collections::BTreeMap<String, barman_core::ItemConfig>,
-    pub groups: [Vec<(String, Item)>; 3],
-    pub plugins: Vec<barman_plugin::PluginHandle>,
+    pub groups: [Vec<String>; 3],
+    pub plugins: crate::staged_plugins::StagedPlugins,
     pub font_files: Vec<PathBuf>,
     pub publication: Option<crate::packages::Prepared>,
     pub diagnostics: Vec<String>,
@@ -35,15 +36,16 @@ type CandidateLoader = Arc<
         + Send
         + Sync,
 >;
-type ReloadResult = (
-    mpsc::Receiver<Result<Session, String>>,
-    Option<mpsc::Sender<Result<(), String>>>,
-    std::time::Instant,
-);
-type PublicationResult = (
-    mpsc::Receiver<(Session, Result<(), String>)>,
-    Option<mpsc::Sender<Result<(), String>>>,
-);
+type ControlReply = mpsc::Sender<Result<(), String>>;
+struct PendingReload {
+    result: mpsc::Receiver<Result<Session, String>>,
+    reply: ControlReply,
+    started: std::time::Instant,
+}
+struct PendingPublication {
+    result: mpsc::Receiver<(Session, Result<(), String>)>,
+    reply: ControlReply,
+}
 
 fn request_stop(
     reply: mpsc::Sender<Result<(), String>>,
@@ -69,7 +71,7 @@ fn request_stop(
 fn start_candidate_load(
     reply: mpsc::Sender<Result<(), String>>,
     publication_in_progress: bool,
-    reload_result: &mut Option<ReloadResult>,
+    reload_result: &mut Option<PendingReload>,
     reload_worker_gate: &ReloadWorkerGate,
     config_path: &std::path::Path,
     loader: &CandidateLoader,
@@ -90,7 +92,13 @@ fn start_candidate_load(
                 let _permit = permit;
                 let _ = tx.send(load(&path, operation, progress));
             }) {
-            Ok(_) => *reload_result = Some((rx, Some(reply), std::time::Instant::now())),
+            Ok(_) => {
+                *reload_result = Some(PendingReload {
+                    result: rx,
+                    reply,
+                    started: std::time::Instant::now(),
+                })
+            }
             Err(error) => {
                 let _ = reply.send(Err(format!(
                     "cannot start candidate worker; active configuration unchanged: {error}"
@@ -107,10 +115,15 @@ fn start_candidate_load(
 fn start_publication(
     candidate: Session,
     reply: mpsc::Sender<Result<(), String>>,
-) -> Option<PublicationResult> {
+) -> Option<PendingPublication> {
     let (tx, rx) = mpsc::channel();
     let mut candidate = candidate;
-    let publication = candidate.publication.take().expect("publication candidate");
+    let Some(publication) = candidate.publication.take() else {
+        let _ = reply.send(Err(
+            "missing package publication; active configuration unchanged".into(),
+        ));
+        return None;
+    };
     let spawn = std::thread::Builder::new()
         .name("barman-package-publication".into())
         .spawn(move || {
@@ -118,7 +131,7 @@ fn start_publication(
             let _ = tx.send((candidate, result));
         });
     match spawn {
-        Ok(_) => Some((rx, Some(reply))),
+        Ok(_) => Some(PendingPublication { result: rx, reply }),
         Err(error) => {
             // Spawn failure means commit was never authorized/executed.
             let _ = reply.send(Err(format!(
@@ -151,16 +164,12 @@ fn reload_deadline_expired(started: std::time::Instant, now: std::time::Instant)
     now.saturating_duration_since(started) >= RELOAD_DEADLINE
 }
 
-fn retire_timed_out_reload(reload_result: &mut Option<ReloadResult>) {
-    if let Some((receiver, reply, _)) = reload_result.take() {
-        if let Some(reply) = reply {
-            let _ = reply.send(Err(
-                "reload exceeded the 45-second host deadline; active configuration unchanged"
-                    .into(),
-            ));
-        }
+fn retire_timed_out_reload(reload_result: &mut Option<PendingReload>) {
+    if let Some(pending) = reload_result.take() {
+        let _ = pending.reply.send(Err(
+            "reload exceeded the 45-second host deadline; active configuration unchanged".into(),
+        ));
         // Dropping the receiver makes any eventual worker result unobservable.
-        drop(receiver);
     }
 }
 
@@ -200,7 +209,7 @@ unsafe fn register_font_files(
     registered: &mut std::collections::HashSet<PathBuf>,
 ) {
     for path in paths {
-        if !registered.insert(path.clone()) {
+        if registered.contains(path) {
             continue;
         }
         let value = objc2_foundation::NSString::from_str(&path.to_string_lossy());
@@ -210,13 +219,18 @@ unsafe fn register_font_files(
         // `url` retains the Objective-C object until CoreText registration returns.
         let borrowed_cf_url: *const objc2_core_foundation::CFURL =
             objc2::rc::Retained::as_ptr(&url).cast();
+        // SAFETY: the live NSURL supplies a toll-free bridged CFURL; error is a writable
+        // out parameter and scope 1 is kCTFontManagerScopeProcess.
         let ok = unsafe { CTFontManagerRegisterFontsForURL(borrowed_cf_url, 1, &mut error) };
-        if let Some(error) = std::ptr::NonNull::new(error.cast_mut()) {
-            // CoreText returns a +1 CFError through this out parameter. Adopt and release it
-            // with Core Foundation ownership rather than sending Objective-C `release`.
-            let _error = unsafe { objc2_core_foundation::CFRetained::from_raw(error) };
-        }
-        if !ok {
+        let already_registered = std::ptr::NonNull::new(error.cast_mut()).is_some_and(|error| {
+            // SAFETY: CoreText returns a +1 CFError through this out parameter.
+            let error = unsafe { objc2_core_foundation::CFRetained::from_raw(error) };
+            // kCTFontManagerErrorAlreadyRegistered, as defined in CTFontManagerErrors.h.
+            error.code() == 105
+        });
+        if ok || already_registered {
+            registered.insert(path.clone());
+        } else {
             eprintln!(
                 "barman: cannot register font {}; using fallback",
                 path.display()
@@ -279,40 +293,31 @@ pub fn run_host(
         mut bar,
         mut theme,
         mut item_configs,
-        mut groups,
-        mut plugins,
+        groups: mut group_ids,
+        plugins,
         mut font_files,
         mut diagnostics,
         mut failed_plugins,
         publication: _, // The caller has already published the initial session.
     } = session;
     let mut registered_fonts = std::collections::HashSet::new();
-    unsafe {
-        register_font_files(&font_files, &mut registered_fonts);
-    }
     let commands = runtime
         .commands
         .take()
-        .expect("host runtime command receiver");
+        .ok_or("host runtime command receiver was already taken")?;
     let snapshot = Arc::clone(&runtime.snapshot);
-    let mut reload_result: Option<ReloadResult> = None;
-    let mut publication_result: Option<PublicationResult> = None;
+    let mut reload_result: Option<PendingReload> = None;
+    let mut publication_result: Option<PendingPublication> = None;
     let mut deferred_stops = Vec::new();
     let mut stop_after_publication = false;
     let reload_worker_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut failed = std::collections::HashSet::<String>::new();
-    update_snapshot(
-        &snapshot,
-        &config_path,
-        &plugins,
-        "running",
-        &failed,
-        &failed_plugins,
-        &diagnostics,
-    );
-    let mtm = MainThreadMarker::new().expect("AppKit host must run on the main thread");
+    let mtm = MainThreadMarker::new().ok_or("AppKit host must run on the main thread")?;
+    // SAFETY: this entry point has the main-thread marker and keeps the pool alive
+    // for the host and all AppKit objects driven by this run loop.
     unsafe {
         let _pool = NSAutoreleasePool::new();
+        register_font_files(&font_files, &mut registered_fonts);
         let app = NSApplication::sharedApplication(mtm);
         let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let mut height = f64::from(bar.height);
@@ -325,8 +330,6 @@ pub fn run_host(
                     .map(move |item| (item.qualified_id(&plugin.manifest.id), item.clone()))
             })
             .collect();
-        let mut group_ids: [Vec<String>; 3] =
-            std::array::from_fn(|index| groups[index].iter().map(|(id, _)| id.clone()).collect());
         let mut images = ImageService::new();
         let screens = current_screens(mtm, bar.displays);
         if screens.is_empty() {
@@ -356,6 +359,16 @@ pub fn run_host(
         let mut mouse_buttons_down: usize = 0;
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
+        let mut plugins = plugins.activate();
+        update_snapshot(
+            &snapshot,
+            &config_path,
+            &plugins,
+            "running",
+            &failed,
+            &failed_plugins,
+            &diagnostics,
+        );
         let mut next_screen_check =
             std::time::Instant::now() + std::time::Duration::from_millis(250);
         let mut next_tick = std::time::Instant::now();
@@ -376,8 +389,7 @@ pub fn run_host(
                         true,
                     );
                     popup_pointer_inside = false;
-                    let _ = update_bar_hover(&plugins, None, &mut hovered);
-                    pressed = None;
+                    reset_bar_interaction(&plugins, &mut hovered, &mut pressed);
                     match create_bar_surfaces(
                         &screens,
                         mtm,
@@ -444,169 +456,102 @@ pub fn run_host(
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            if reload_result.as_ref().is_some_and(|(_, _, started)| {
-                reload_deadline_expired(*started, std::time::Instant::now())
+            if reload_result.as_ref().is_some_and(|pending| {
+                reload_deadline_expired(pending.started, std::time::Instant::now())
             }) {
                 retire_timed_out_reload(&mut reload_result);
             }
-            if let Some((rx, _, _)) = &reload_result {
-                match rx.try_recv() {
-                    Ok(candidate) => {
-                        let (_, reply, started) =
-                            reload_result.take().expect("reload result has owner");
-                        if let Some(reply) = reply {
-                            if reload_deadline_expired(started, std::time::Instant::now()) {
-                                drop(candidate);
-                                let _ = reply.send(Err(
-                                    "reload exceeded the 45-second host deadline; active configuration unchanged".into(),
-                                ));
-                                continue;
-                            }
-                            match candidate {
-                                Ok(candidate) => {
-                                    if candidate.publication.is_some() {
-                                        // Deadline was checked above. This is the sole authorization
-                                        // point; after it, wait for the worker rather than timing out.
-                                        if let Some(publication) =
-                                            start_publication(candidate, reply)
-                                        {
-                                            publication_result = Some(publication);
-                                        }
-                                    } else {
-                                        close_popup(
-                                            &mut open_popup,
-                                            &plugins,
-                                            &mut hovered_popup,
-                                            &mut pressed_popup,
-                                            &mut popup_close_deadline,
-                                            false,
-                                        );
-                                        popup_pointer_inside = false;
-                                        apply_session(
-                                            candidate,
-                                            &mut bar,
-                                            &mut theme,
-                                            &mut item_configs,
-                                            &mut groups,
-                                            &mut plugins,
-                                            &mut items,
-                                            &mut group_ids,
-                                            &mut height,
-                                            &mut failed,
-                                            &mut diagnostics,
-                                            &mut failed_plugins,
-                                            &mut surfaces,
-                                            hovered.as_ref(),
-                                            pressed.as_ref(),
-                                            &mut images,
-                                            &mut font_files,
-                                            &mut registered_fonts,
-                                            &snapshot,
-                                            &config_path,
-                                        );
-                                        next_screen_check = std::time::Instant::now();
-                                        let _ = reply.send(Ok(()));
-                                    }
+            let mut install = None;
+            if let Some(outcome) = reload_result
+                .as_ref()
+                .map(|pending| pending.result.try_recv())
+            {
+                if !matches!(outcome, Err(mpsc::TryRecvError::Empty)) {
+                    if let Some(pending) = reload_result.take() {
+                        if reload_deadline_expired(pending.started, std::time::Instant::now()) {
+                            let _ = pending.reply.send(Err("reload exceeded the 45-second host deadline; active configuration unchanged".into()));
+                        } else {
+                            match outcome {
+                                Ok(Ok(candidate)) if candidate.publication.is_some() => {
+                                    // This is the sole authorization point for publication.
+                                    publication_result =
+                                        start_publication(candidate, pending.reply);
                                 }
-                                Err(error) => {
-                                    let _ = reply.send(Err(format!(
+                                Ok(Ok(candidate)) => install = Some((candidate, pending.reply)),
+                                Ok(Err(error)) => {
+                                    let _ = pending.reply.send(Err(format!(
                                         "reload rejected; active configuration unchanged: {error}"
                                     )));
                                 }
+                                Err(_) => {
+                                    let _ = pending.reply.send(Err("reload worker exited without a candidate; active configuration unchanged".into()));
+                                }
                             }
-                        } else {
-                            // Retired reload receivers are dropped at timeout, so a late
-                            // candidate has no path back to the UI-thread commit point.
-                            drop(candidate);
                         }
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        if let Some((_, Some(reply), _)) = reload_result.take() {
-                            let _ = reply.send(Err("reload worker exited without a candidate; active configuration unchanged".into()));
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
-            if let Some((rx, _)) = &publication_result {
-                match rx.try_recv() {
-                    Ok((candidate, result)) => {
-                        let (_, reply) =
-                            publication_result.take().expect("publication result owner");
-                        match result {
-                            Ok(()) => {
-                                close_popup(
-                                    &mut open_popup,
-                                    &plugins,
-                                    &mut hovered_popup,
-                                    &mut pressed_popup,
-                                    &mut popup_close_deadline,
-                                    false,
-                                );
-                                popup_pointer_inside = false;
-                                apply_session(
-                                    candidate,
-                                    &mut bar,
-                                    &mut theme,
-                                    &mut item_configs,
-                                    &mut groups,
-                                    &mut plugins,
-                                    &mut items,
-                                    &mut group_ids,
-                                    &mut height,
-                                    &mut failed,
-                                    &mut diagnostics,
-                                    &mut failed_plugins,
-                                    &mut surfaces,
-                                    hovered.as_ref(),
-                                    pressed.as_ref(),
-                                    &mut images,
-                                    &mut font_files,
-                                    &mut registered_fonts,
-                                    &snapshot,
-                                    &config_path,
-                                );
-                                next_screen_check = std::time::Instant::now();
-                                if let Some(reply) = reply {
-                                    let _ = reply.send(Ok(()));
-                                }
+            let mut publication_finished = false;
+            if let Some(outcome) = publication_result
+                .as_ref()
+                .map(|pending| pending.result.try_recv())
+            {
+                if !matches!(outcome, Err(mpsc::TryRecvError::Empty)) {
+                    if let Some(pending) = publication_result.take() {
+                        publication_finished = true;
+                        match outcome {
+                            Ok((candidate, Ok(()))) => install = Some((candidate, pending.reply)),
+                            Ok((_, Err(error))) => {
+                                let _ = pending.reply.send(Err(format!(
+                                    "package publication: {error}; active UI configuration unchanged"
+                                )));
                             }
-                            Err(error) => {
-                                if let Some(reply) = reply {
-                                    let _ = reply.send(Err(format!(
-                                        "package publication: {error}; active UI configuration unchanged"
-                                    )));
-                                }
+                            Err(_) => {
+                                // A worker exiting after authorization leaves an unknown outcome.
+                                let _ = pending.reply.send(Err("package publication outcome is unknown; active UI configuration unchanged".into()));
                             }
                         }
-                        let should_stop = stop_after_publication || !deferred_stops.is_empty();
-                        for stop in deferred_stops.drain(..) {
-                            let _ = stop.send(Ok(()));
-                        }
-                        if should_stop {
-                            break;
-                        }
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        // A worker panic after authorization has an unknown filesystem
-                        // outcome. Do not describe it as a rejected publication.
-                        let (_, reply) =
-                            publication_result.take().expect("publication result owner");
-                        if let Some(reply) = reply {
-                            let _ = reply.send(Err(
-                                "package publication outcome is unknown; active UI configuration unchanged".into(),
-                            ));
-                        }
-                        let should_stop = stop_after_publication || !deferred_stops.is_empty();
-                        for stop in deferred_stops.drain(..) {
-                            let _ = stop.send(Ok(()));
-                        }
-                        if should_stop {
-                            break;
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
                 }
+            }
+            if let Some((candidate, reply)) = install {
+                close_popup(
+                    &mut open_popup,
+                    &plugins,
+                    &mut hovered_popup,
+                    &mut pressed_popup,
+                    &mut popup_close_deadline,
+                    false,
+                );
+                popup_pointer_inside = false;
+                reset_bar_interaction(&plugins, &mut hovered, &mut pressed);
+                apply_session(
+                    candidate,
+                    &mut bar,
+                    &mut theme,
+                    &mut item_configs,
+                    &mut plugins,
+                    &mut items,
+                    &mut group_ids,
+                    &mut height,
+                    &mut failed,
+                    &mut diagnostics,
+                    &mut failed_plugins,
+                    &mut surfaces,
+                    &mut images,
+                    &mut font_files,
+                    &mut registered_fonts,
+                    &snapshot,
+                    &config_path,
+                );
+                next_screen_check = std::time::Instant::now();
+                let _ = reply.send(Ok(()));
+            }
+            if publication_finished && (stop_after_publication || !deferred_stops.is_empty()) {
+                for stop in deferred_stops.drain(..) {
+                    let _ = stop.send(Ok(()));
+                }
+                break;
             }
             // Process at most one AppKit event, with a short deadline so plugin
             // completions and timer ticks are applied without a blocking callback.
@@ -853,14 +798,7 @@ pub fn run_host(
                                 plugin.manifest.id
                             );
                             failed.insert(plugin.manifest.id.clone());
-                            items.retain(|id, _| {
-                                !id.starts_with(&format!("{}.", plugin.manifest.id))
-                            });
-                            for group in &mut group_ids {
-                                group.retain(|id| {
-                                    !id.starts_with(&format!("{}.", plugin.manifest.id))
-                                });
-                            }
+                            remove_owned_items(&mut items, &plugin.manifest.id, &plugin.items);
                             bar_changed = true;
                         }
                     }
@@ -1364,7 +1302,6 @@ unsafe fn apply_session(
     bar: &mut BarConfig,
     theme: &mut barman_core::Theme,
     item_configs: &mut std::collections::BTreeMap<String, barman_core::ItemConfig>,
-    groups: &mut [Vec<(String, Item)>; 3],
     plugins: &mut Vec<barman_plugin::PluginHandle>,
     items: &mut std::collections::BTreeMap<String, Item>,
     group_ids: &mut [Vec<String>; 3],
@@ -1373,8 +1310,6 @@ unsafe fn apply_session(
     diagnostics: &mut Vec<String>,
     failed_plugins: &mut Vec<(String, String)>,
     surfaces: &mut [BarSurface],
-    hovered: Option<&BarSelection>,
-    pressed: Option<&BarSelection>,
     images: &mut ImageService,
     font_files: &mut Vec<PathBuf>,
     registered_fonts: &mut std::collections::HashSet<PathBuf>,
@@ -1388,8 +1323,7 @@ unsafe fn apply_session(
         *font_files = candidate.font_files;
         register_font_files(font_files, registered_fonts);
         *height = f64::from(bar.height);
-        *groups = candidate.groups;
-        *plugins = candidate.plugins;
+        *plugins = candidate.plugins.activate();
         *diagnostics = candidate.diagnostics;
         *failed_plugins = candidate.failed_plugins;
         *items = plugins
@@ -1400,7 +1334,7 @@ unsafe fn apply_session(
                     .map(move |item| (item.qualified_id(&p.manifest.id), item.clone()))
             })
             .collect();
-        *group_ids = std::array::from_fn(|i| groups[i].iter().map(|(id, _)| id.clone()).collect());
+        *group_ids = candidate.groups;
         failed.clear();
         for surface in surfaces.iter_mut() {
             let frame = bar_window_frame(surface.screen_frame, *height);
@@ -1420,8 +1354,8 @@ unsafe fn apply_session(
             item_configs,
             items,
             group_ids,
-            hovered,
-            pressed,
+            None,
+            None,
             images,
         );
         update_snapshot(
@@ -1462,6 +1396,16 @@ fn update_snapshot(
             };
             (p.manifest.id.clone(), status.to_string())
         }));
+    }
+}
+
+fn remove_owned_items(
+    items: &mut std::collections::BTreeMap<String, Item>,
+    plugin_id: &str,
+    declarations: &[Item],
+) {
+    for item in declarations {
+        items.remove(&item.qualified_id(plugin_id));
     }
 }
 
@@ -1541,7 +1485,7 @@ struct BarSelection {
     selection: PointerSelection,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ItemMeasurement {
     /// Border-box width (the configured `width` applies to this box).
     box_width: f64,
@@ -1551,7 +1495,7 @@ struct ItemMeasurement {
     margin_right: f64,
     margin_top: f64,
     margin_bottom: f64,
-    content: Content,
+    root_height: f64,
     resolved_content: ResolvedContentNode,
     leaves: Vec<ContentMetrics>,
 }
@@ -1564,6 +1508,7 @@ struct NodeView {
     icon_image: Retained<NSImageView>,
     text_label: Retained<LeafTextView>,
     image_view: Retained<NSImageView>,
+    image_consumer: ImageConsumer,
     image_key: Option<ImageKey>,
     image: Option<Retained<NSImage>>,
     children: Vec<NodeView>,
@@ -1775,12 +1720,12 @@ fn item_content_geometry(
 }
 
 fn item_measurement_from_content(
-    content: Content,
+    content: &Content,
     resolved_content: ResolvedContentNode,
     leaves: Vec<ContentMetrics>,
     resolved: &ResolvedStyle,
 ) -> ItemMeasurement {
-    let root = barman_core::measure_styled_content(&content, &resolved_content, &leaves);
+    let root = barman_core::measure_styled_content(content, &resolved_content, &leaves);
     let border = resolved
         .border
         .as_ref()
@@ -1799,7 +1744,7 @@ fn item_measurement_from_content(
         margin_right,
         margin_top: f64::from(resolved.margin_top),
         margin_bottom: f64::from(resolved.margin_bottom),
-        content,
+        root_height: root.height,
         resolved_content,
         leaves,
     }
@@ -1812,16 +1757,10 @@ unsafe fn measure_item(
     item: &Item,
     resolved: &ResolvedStyle,
     resolved_content: ResolvedContentNode,
-) -> Result<ItemMeasurement, String> {
-    let content = item.content.clone();
+) -> ItemMeasurement {
     let mut leaves = Vec::new();
-    collect_leaf_metrics(&content, &resolved_content, &mut leaves);
-    Ok(item_measurement_from_content(
-        content,
-        resolved_content,
-        leaves,
-        resolved,
-    ))
+    collect_leaf_metrics(&item.content, &resolved_content, &mut leaves);
+    item_measurement_from_content(&item.content, resolved_content, leaves, resolved)
 }
 
 fn layout_placed(
@@ -1832,16 +1771,14 @@ fn layout_placed(
     measurements: &std::collections::BTreeMap<String, ItemMeasurement>,
     spacing: f64,
 ) -> Vec<PlacedItem> {
-    let groups_items: [Vec<(&String, ItemMeasurement)>; 3] = std::array::from_fn(|index| {
+    let groups_items: [Vec<(&String, &ItemMeasurement)>; 3] = std::array::from_fn(|index| {
         groups[index]
             .iter()
             .filter_map(|id| {
-                items.get(id).filter(|item| item.visible).and_then(|_| {
-                    measurements
-                        .get(id)
-                        .cloned()
-                        .map(|measurement| (id, measurement))
-                })
+                items
+                    .get(id)
+                    .filter(|item| item.visible)
+                    .and_then(|_| measurements.get(id).map(|measurement| (id, measurement)))
             })
             .collect()
     });
@@ -2179,22 +2116,22 @@ unsafe fn update_popup_window(
         let hovered_path = hovered_popup
             .filter(|selection| selection.item == open.item_id)
             .and_then(|selection| selection.node.as_ref())
-            .map(|node| node.path.clone());
+            .map(|node| node.path.as_slice());
         let pressed_path = pressed_popup
             .filter(|selection| selection.item == open.item_id)
             .and_then(|selection| selection.node.as_ref())
-            .map(|node| node.path.clone());
-        let content = popup.content.clone();
+            .map(|node| node.path.as_slice());
+        let content = &popup.content;
         let resolved_content = barman_core::resolve_content_styles_with(
             &root_style,
-            &content,
+            content,
             popup_nodes,
             |_, path| {
                 let mut states = Vec::new();
-                if hovered_path.as_deref() == Some(path) {
+                if hovered_path == Some(path) {
                     states.push("hover");
                 }
-                if pressed_path.as_deref() == Some(path) {
+                if pressed_path == Some(path) {
                     states.push("pressed");
                 }
                 states
@@ -2202,21 +2139,16 @@ unsafe fn update_popup_window(
         )
         .map_err(|error| error.to_string())?;
         let mut leaves = Vec::new();
-        collect_leaf_metrics(&content, &resolved_content, &mut leaves);
+        collect_leaf_metrics(content, &resolved_content, &mut leaves);
         let measurement =
-            item_measurement_from_content(content.clone(), resolved_content, leaves, &root_style);
-        let root_metrics = barman_core::measure_styled_content(
-            &content,
-            &measurement.resolved_content,
-            &measurement.leaves,
-        );
+            item_measurement_from_content(content, resolved_content, leaves, &root_style);
         let border = root_style
             .border
             .as_ref()
             .map_or(0.0, |border| f64::from(border.width));
         let natural_height = f64::from(root_style.padding_top)
             + f64::from(root_style.padding_bottom)
-            + root_metrics.height
+            + measurement.root_height
             + border * 2.0;
         let requested_width = root_style
             .width
@@ -2253,6 +2185,7 @@ unsafe fn update_popup_window(
         update_item_view(
             &mut open.view,
             &mut placed,
+            content,
             &measurement,
             &root_style,
             height,
@@ -2274,7 +2207,7 @@ unsafe fn update_popup_window(
             NSSize::new(final_frame.width, final_frame.height),
         ));
         open.trigger = popup.trigger;
-        open.content = content;
+        open.content.clone_from(content);
         open.placed = placed;
         open.width = final_frame.width;
         open.height = final_frame.height;
@@ -2348,9 +2281,6 @@ fn close_popup(
     if let Some(popup) = open.take() {
         popup.panel.orderOut(None);
     }
-}
-fn main_thread_marker() -> MainThreadMarker {
-    MainThreadMarker::new().expect("AppKit host must run on the main thread")
 }
 
 define_class!(
@@ -2587,6 +2517,7 @@ unsafe fn create_node_view(parent_content: &NSView, mtm: MainThreadMarker) -> No
         icon_image,
         text_label,
         image_view,
+        image_consumer: ImageConsumer::default(),
         image_key: None,
         image: None,
         children: Vec::new(),
@@ -2638,6 +2569,7 @@ unsafe fn update_node_leaf(
         view.text_label.setHidden(true);
         view.image_view.setHidden(true);
         if !matches!(content, Content::Image { .. }) {
+            images.retire(&view.image_consumer);
             view.image_view.setImage(None);
             view.image_key = None;
             view.image = None;
@@ -2682,6 +2614,7 @@ unsafe fn update_node_leaf(
                 ..
             } => {
                 if width <= 0.0 || height <= 0.0 {
+                    images.retire(&view.image_consumer);
                     return;
                 }
                 view.image_view.setFrame(content_frame);
@@ -2695,7 +2628,7 @@ unsafe fn update_node_leaf(
                     scale_milli: backing_scale_milli.max(1),
                     fit: *fit,
                 };
-                let lookup = images.lookup(&request);
+                let lookup = images.lookup_for(&view.image_consumer, &request);
                 let action = image_display_action(view.image_key.as_ref(), Some(&lookup));
                 if action == ImageDisplayAction::Apply {
                     if let ImageLookup::Ready { key, image } = lookup {
@@ -2732,6 +2665,18 @@ unsafe fn update_node_leaf(
     }
 }
 
+/// Move retained views to a surface-local pool before matching the new tree.
+/// Named keys then follow an item to a new parent; anonymous keys remain path-based.
+fn collect_retained_views(view: NodeView, pool: &mut std::collections::BTreeMap<String, NodeView>) {
+    let mut view = view;
+    view.container.removeFromSuperview();
+    for child in view.children.drain(..) {
+        collect_retained_views(child, pool);
+    }
+    let key = std::mem::take(&mut view.key);
+    pool.insert(key, view);
+}
+
 fn node_key(content: &Content, parent_key: &str, index: usize, is_root: bool) -> String {
     if let Some(id) = content.meta().id.as_deref() {
         format!("id:{id}")
@@ -2746,7 +2691,7 @@ fn node_key(content: &Content, parent_key: &str, index: usize, is_root: bool) ->
 /// Must run on the main thread inside a live autorelease pool with valid live views.
 #[allow(clippy::too_many_arguments)]
 unsafe fn reconcile_node_view(
-    existing: Option<NodeView>,
+    old: &mut std::collections::BTreeMap<String, NodeView>,
     parent_content: &NSView,
     key: String,
     content: &Content,
@@ -2759,7 +2704,7 @@ unsafe fn reconcile_node_view(
     images: &mut ImageService,
 ) -> Result<NodeView, String> {
     unsafe {
-        let mut view = match existing {
+        let mut view = match old.remove(&key) {
             Some(view) => view,
             None => create_node_view(parent_content, mtm),
         };
@@ -2797,44 +2742,27 @@ unsafe fn reconcile_node_view(
             images,
         );
 
-        match content {
-            Content::Row { children, .. } | Content::Column { children, .. } => {
-                let mut old: std::collections::BTreeMap<String, NodeView> = view
-                    .children
-                    .drain(..)
-                    .map(|node| (node.key.clone(), node))
-                    .collect();
-                let mut next = Vec::with_capacity(children.len());
-                for (index, (child_content, child_layout)) in
-                    children.iter().zip(layout.children.iter()).enumerate()
-                {
-                    let child_key = node_key(child_content, &view.key, index, false);
-                    let existing_child = old.remove(&child_key);
-                    let child_view = reconcile_node_view(
-                        existing_child,
-                        &view.content_clip,
-                        child_key,
-                        child_content,
-                        child_layout,
-                        layout.content.x,
-                        layout.content.y,
-                        layout.content.height,
-                        mtm,
-                        backing_scale_milli,
-                        images,
-                    )?;
-                    next.push(child_view);
-                }
-                for (_, stale) in old {
-                    stale.container.removeFromSuperview();
-                }
-                view.children = next;
+        if let Content::Row { children, .. } | Content::Column { children, .. } = content {
+            let mut next = Vec::with_capacity(children.len());
+            for (index, (child_content, child_layout)) in
+                children.iter().zip(layout.children.iter()).enumerate()
+            {
+                let child_key = node_key(child_content, &view.key, index, false);
+                next.push(reconcile_node_view(
+                    old,
+                    &view.content_clip,
+                    child_key,
+                    child_content,
+                    child_layout,
+                    layout.content.x,
+                    layout.content.y,
+                    layout.content.height,
+                    mtm,
+                    backing_scale_milli,
+                    images,
+                )?);
             }
-            Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => {
-                for stale in view.children.drain(..) {
-                    stale.container.removeFromSuperview();
-                }
-            }
+            view.children = next;
         }
         Ok(view)
     }
@@ -2847,6 +2775,7 @@ unsafe fn reconcile_node_view(
 unsafe fn update_item_view(
     view: &mut ItemView,
     placed: &mut PlacedItem,
+    content: &Content,
     measurement: &ItemMeasurement,
     resolved: &ResolvedStyle,
     height: f64,
@@ -2872,25 +2801,23 @@ unsafe fn update_item_view(
             NSSize::new(inner_width, inner_height),
         ));
         let layout = barman_core::layout_styled_content(
-            &measurement.content,
+            content,
             &measurement.resolved_content,
             &measurement.leaves,
             inner_width,
             inner_height,
             resolved.align,
         );
-        let mut old: std::collections::BTreeMap<String, NodeView> = view
-            .nodes
-            .drain(..)
-            .map(|node| (node.key.clone(), node))
-            .collect();
-        let root_key = node_key(&measurement.content, "", 0, true);
-        let existing_root = old.remove(&root_key);
+        let mut old = std::collections::BTreeMap::new();
+        for node in view.nodes.drain(..) {
+            collect_retained_views(node, &mut old);
+        }
+        let root_key = node_key(content, "", 0, true);
         let root_view = reconcile_node_view(
-            existing_root,
+            &mut old,
             &view.content_clip,
             root_key,
-            &measurement.content,
+            content,
             &layout,
             0.0,
             0.0,
@@ -2899,9 +2826,6 @@ unsafe fn update_item_view(
             backing_scale_milli,
             images,
         )?;
-        for (_, stale) in old {
-            stale.container.removeFromSuperview();
-        }
         view.nodes = vec![root_view];
         placed.layout = Some(layout);
         Ok(())
@@ -2934,9 +2858,10 @@ unsafe fn render_items(
     backing_scale_milli: u32,
     images: &mut ImageService,
 ) -> Result<Vec<PlacedItem>, String> {
-    let mtm = main_thread_marker();
+    let mtm = MainThreadMarker::new().ok_or("AppKit rendering requires the main thread")?;
     let empty_nodes = std::collections::BTreeMap::new();
     let mut measurements = std::collections::BTreeMap::new();
+    let mut styles = std::collections::BTreeMap::new();
     for id in groups.iter().flatten() {
         if let Some(item) = items
             .get(id)
@@ -2952,11 +2877,11 @@ unsafe fn render_items(
             let hovered_path = hovered
                 .filter(|selection| selection.item == *id)
                 .and_then(|selection| selection.node.as_ref())
-                .map(|node| node.path.clone());
+                .map(|node| node.path.as_slice());
             let pressed_path = pressed
                 .filter(|selection| selection.item == *id)
                 .and_then(|selection| selection.node.as_ref())
-                .map(|node| node.path.clone());
+                .map(|node| node.path.as_slice());
             let resolved =
                 barman_core::resolve_style_with(bar, theme, item_configs, id, item, &states)
                     .map_err(|error| error.to_string())?;
@@ -2970,17 +2895,18 @@ unsafe fn render_items(
                 nodes,
                 |_, path| {
                     let mut node_states = Vec::new();
-                    if hovered_path.as_deref() == Some(path) {
+                    if hovered_path == Some(path) {
                         node_states.push("hover");
                     }
-                    if pressed_path.as_deref() == Some(path) {
+                    if pressed_path == Some(path) {
                         node_states.push("pressed");
                     }
                     node_states
                 },
             )
             .map_err(|error| error.to_string())?;
-            measurements.insert(id.clone(), measure_item(item, &resolved, resolved_content)?);
+            measurements.insert(id.clone(), measure_item(item, &resolved, resolved_content));
+            styles.insert(id.as_str(), resolved);
         }
     }
     let spacing = f64::from(theme.item_spacing.unwrap_or(0));
@@ -3008,25 +2934,11 @@ unsafe fn render_items(
         let item = items
             .get(&placed_item.id)
             .ok_or_else(|| format!("placed item `{}` is missing", placed_item.id))?;
-        let hovered_item = hovered
-            .filter(|selection| selection.item == placed_item.id)
-            .map(|_| placed_item.id.as_str());
-        let pressed_item = pressed
-            .filter(|selection| selection.item == placed_item.id)
-            .map(|_| placed_item.id.as_str());
-        let states = active_states(&placed_item.id, item, hovered_item, pressed_item);
-        let resolved = barman_core::resolve_style_with(
-            bar,
-            theme,
-            item_configs,
-            &placed_item.id,
-            item,
-            &states,
-        )
-        .map_err(|error| error.to_string())?;
+        let resolved = styles
+            .get(placed_item.id.as_str())
+            .ok_or_else(|| format!("missing style for `{}`", placed_item.id))?;
         let measurement = measurements
             .get(&placed_item.id)
-            .cloned()
             .ok_or_else(|| format!("missing measurement for `{}`", placed_item.id))?;
         let view = views
             .entry(placed_item.id.clone())
@@ -3034,8 +2946,9 @@ unsafe fn render_items(
         update_item_view(
             view,
             placed_item,
-            &measurement,
-            &resolved,
+            &item.content,
+            measurement,
+            resolved,
             height,
             mtm,
             backing_scale_milli,
@@ -3048,21 +2961,18 @@ unsafe fn render_items(
 fn split_owner<'a, 'b>(
     qualified: &'b str,
     plugins: &'a [barman_plugin::PluginHandle],
-) -> Option<(&'a str, &'b str)> {
-    let mut best: Option<(&str, &str)> = None;
-    for plugin in plugins {
-        let prefix = format!("{}.", plugin.manifest.id);
-        if let Some(local) = qualified.strip_prefix(&prefix) {
-            let longer = match best {
-                None => true,
-                Some((id, _)) => plugin.manifest.id.len() > id.len(),
-            };
-            if longer {
-                best = Some((plugin.manifest.id.as_str(), local));
-            }
-        }
-    }
-    best
+) -> Option<(&'a barman_plugin::PluginHandle, &'b str)> {
+    // Inspection rejects duplicate qualified IDs, so only one declared item can match.
+    plugins.iter().find_map(|plugin| {
+        let local = qualified
+            .strip_prefix(&plugin.manifest.id)?
+            .strip_prefix('.')?;
+        plugin
+            .items
+            .iter()
+            .any(|item| item.id == local)
+            .then_some((plugin, local))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3075,23 +2985,18 @@ fn dispatch_item_event(
     modifiers: Vec<String>,
     action: Option<String>,
 ) {
-    let Some((plugin_id, local)) = split_owner(qualified, plugins) else {
+    let Some((plugin, local)) = split_owner(qualified, plugins) else {
         return;
     };
-    if let Some(plugin) = plugins
-        .iter()
-        .find(|plugin| plugin.manifest.id == plugin_id)
-    {
-        let event = barman_core::PluginEvent {
-            kind: kind.into(),
-            item: Some(local.into()),
-            target,
-            button,
-            modifiers,
-            action,
-        };
-        let _ = plugin.try_event(event);
-    }
+    let event = barman_core::PluginEvent {
+        kind: kind.into(),
+        item: Some(local.into()),
+        target,
+        button,
+        modifiers,
+        action,
+    };
+    let _ = plugin.try_event(event);
 }
 
 fn dispatch_selection_event(
@@ -3145,6 +3050,15 @@ fn update_hover(
         *hovered = Some(new);
     }
     true
+}
+
+fn reset_bar_interaction(
+    plugins: &[barman_plugin::PluginHandle],
+    hovered: &mut Option<BarSelection>,
+    pressed: &mut Option<BarSelection>,
+) {
+    let _ = update_bar_hover(plugins, None, hovered);
+    *pressed = None;
 }
 
 fn update_bar_hover(
@@ -3224,7 +3138,7 @@ unsafe fn show_context_menu(
     if entries.is_empty() {
         return None;
     }
-    let mtm = main_thread_marker();
+    let mtm = MainThreadMarker::new()?;
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
     let target = MenuTarget::new(mtm);
@@ -3426,7 +3340,7 @@ mod tests {
                 format!("id='{id}'\nversion='1'\napi_version=1\n{defaults}"),
             )
             .unwrap();
-            std::fs::write(package.join("init.lua"), "return { items={{id='x'}}, on_event=function(e) return {{id='x', content={type='text', text=e.type}}} end }").unwrap();
+            std::fs::write(package.join("init.lua"), "return { items={{id='x',content={type='row'}}}, on_event=function(e) return {{id='x', content={type='text', text=e.type}}} end }").unwrap();
         }
         let loaded = barman_plugin::load_parallel_with_cache_root(
             ["animated", "ordinary"]
@@ -3502,7 +3416,7 @@ mod tests {
                 margin_right: 0.0,
                 margin_top: 0.0,
                 margin_bottom: 0.0,
-                content: Content::default(),
+                root_height: 0.0,
                 resolved_content: default_resolved_content(),
                 leaves: Vec::new(),
             },
@@ -3636,7 +3550,11 @@ mod tests {
     fn timed_out_reload_is_retired_and_late_result_cannot_block_new_reload() {
         let (old_tx, old_rx) = mpsc::channel();
         let (old_reply_tx, old_reply_rx) = mpsc::channel();
-        let mut current = Some((old_rx, Some(old_reply_tx), std::time::Instant::now()));
+        let mut current = Some(PendingReload {
+            result: old_rx,
+            reply: old_reply_tx,
+            started: std::time::Instant::now(),
+        });
         let (release_old_tx, release_old_rx) = mpsc::channel::<()>();
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let permit = acquire_reload_worker(&gate).expect("first loader acquires the gate");
@@ -3711,7 +3629,7 @@ mod tests {
                 theme: barman_core::Theme::default(),
                 item_configs: std::collections::BTreeMap::new(),
                 groups: std::array::from_fn(|_| Vec::new()),
-                plugins: Vec::new(),
+                plugins: Default::default(),
                 font_files: Vec::new(),
                 publication: Some(publication),
                 diagnostics: Vec::new(),
@@ -3721,21 +3639,26 @@ mod tests {
 
         let (root, _, prepared) = setup();
         let (reply_tx, reply_rx) = mpsc::channel();
-        let (result_rx, reply) = start_publication(session(prepared), reply_tx).unwrap();
+        let PendingPublication {
+            result: result_rx,
+            reply,
+        } = start_publication(session(prepared), reply_tx).unwrap();
         let (_, result) = result_rx.recv().unwrap();
         assert!(result.is_ok());
-        reply.unwrap().send(Ok(())).unwrap();
+        reply.send(Ok(())).unwrap();
         assert_eq!(reply_rx.recv().unwrap(), Ok(()));
         fs::remove_dir_all(root).unwrap();
 
         let (root, config, prepared) = setup();
         fs::write(&config, "packages = ['stale']\n").unwrap();
         let (reply_tx, reply_rx) = mpsc::channel();
-        let (result_rx, reply) = start_publication(session(prepared), reply_tx).unwrap();
+        let PendingPublication {
+            result: result_rx,
+            reply,
+        } = start_publication(session(prepared), reply_tx).unwrap();
         let (_, result) = result_rx.recv().unwrap();
         assert!(result.is_err());
         reply
-            .unwrap()
             .send(Err("package publication failed".into()))
             .unwrap();
         assert!(reply_rx.recv().unwrap().is_err());
@@ -3915,7 +3838,7 @@ border={color="#ffffff",width=2}
         )
         .unwrap();
         let measurement =
-            item_measurement_from_content(content, resolved_content, leaves, &resolved);
+            item_measurement_from_content(&content, resolved_content, leaves, &resolved);
         assert_eq!(measurement.box_width, 41.0); // 30 content + 7 padding + 4 border
         assert_eq!(measurement.total_width, 53.0); // border box + 12 transparent margin
         assert_eq!(
@@ -3949,7 +3872,7 @@ margin=10
         )
         .unwrap();
         let fixed_measurement =
-            item_measurement_from_content(content, resolved_content, leaves, &fixed_style);
+            item_measurement_from_content(&content, resolved_content, leaves, &fixed_style);
         assert_eq!(fixed_measurement.box_width, 50.0);
         assert_eq!(fixed_measurement.total_width, 70.0);
         assert_eq!(
@@ -3982,7 +3905,7 @@ margin=10
                 margin_right: 5.0,
                 margin_top: 4.0,
                 margin_bottom: 6.0,
-                content: Content::default(),
+                root_height: 0.0,
                 resolved_content: default_resolved_content(),
                 leaves: Vec::new(),
             },
@@ -4025,7 +3948,7 @@ margin=10
                 margin_right: 0.0,
                 margin_top: 0.0,
                 margin_bottom: 0.0,
-                content: Content::default(),
+                root_height: 0.0,
                 resolved_content: default_resolved_content(),
                 leaves: Vec::new(),
             },
@@ -4059,7 +3982,7 @@ margin=10
                     margin_right: 0.0,
                     margin_top: 0.0,
                     margin_bottom: 0.0,
-                    content: Content::default(),
+                    root_height: 0.0,
                     resolved_content: default_resolved_content(),
                     leaves: Vec::new(),
                 },
@@ -4103,6 +4026,55 @@ margin=10
         assert_eq!(item.display.as_deref(), Some("Secondary Display"));
         assert!(!item_visible_on_display(&item, "Main Display"));
         assert!(item_visible_on_display(&item, "Secondary Display"));
+    }
+
+    #[test]
+    fn plugin_failure_removes_only_its_declared_items() {
+        let widget = Item {
+            id: "widget".into(),
+            ..Default::default()
+        };
+        let mut items = std::collections::BTreeMap::from([
+            (widget.qualified_id("music"), widget.clone()),
+            (widget.qualified_id("music.extra"), widget.clone()),
+        ]);
+        remove_owned_items(&mut items, "music", &[widget]);
+        assert_eq!(
+            items.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["music.extra.widget"]
+        );
+    }
+
+    #[test]
+    fn session_interaction_reset_cancels_pending_press() {
+        let selection = BarSelection {
+            surface: 0,
+            selection: PointerSelection {
+                item: "p.widget".into(),
+                node: None,
+            },
+        };
+        let (mut hover, mut press) = (Some(selection.clone()), Some(selection));
+        reset_bar_interaction(&[], &mut hover, &mut press);
+        assert!(hover.is_none());
+        assert!(press.is_none());
+    }
+
+    #[test]
+    fn reparented_named_nodes_keep_keys_but_anonymous_paths_change() {
+        let mut named = text_content("x");
+        if let Content::Text { meta, .. } = &mut named {
+            meta.id = Some("retained".into());
+        }
+        assert_eq!(
+            node_key(&named, "path:a", 0, false),
+            node_key(&named, "path:b", 1, false)
+        );
+        let anonymous = text_content("x");
+        assert_ne!(
+            node_key(&anonymous, "path:a", 0, false),
+            node_key(&anonymous, "path:b", 1, false)
+        );
     }
 
     #[test]

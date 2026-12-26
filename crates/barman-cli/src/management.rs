@@ -221,18 +221,45 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
             let index = find_update_index(&proposed, &publication, id)?;
             let previous = publication.locked_revision(index);
             packages::progress_message(format!("Updating plugin `{id}`..."));
-            publication.update_at(index)?;
-            updated_indices.push(index);
+            let siblings = publication
+                .git_repositories()?
+                .into_iter()
+                .find(|(_, indices)| indices.contains(&index))
+                .map(|(_, indices)| indices)
+                .ok_or_else(|| format!("package `{id}` is local and cannot be Git-updated"))?;
+            let effective = proposed.effective_packages();
+            let expected: Vec<_> = siblings
+                .iter()
+                .map(|&i| {
+                    let expected =
+                        effective
+                            .get(i)
+                            .and_then(|p| p.plugin_id.clone())
+                            .or_else(|| {
+                                barman_core::load_manifest(
+                                    &publication.paths[i].join("plugin.toml"),
+                                )
+                                .ok()
+                                .map(|m| m.id)
+                            });
+                    (i, expected)
+                })
+                .collect();
+            updated_indices.extend(publication.update_at(index)?);
             let current = publication.locked_revision(index);
             report_update_progress(id, previous.as_deref(), current.as_deref());
-            let manifest =
-                barman_core::load_manifest(&publication.paths[index].join("plugin.toml"))
-                    .map_err(|e| format!("cannot load updated plugin manifest: {e}"))?;
-            if manifest.id != *id {
-                return Err(format!(
-                    "updated plugin ID changed from `{id}` to `{}`",
-                    manifest.id
-                ));
+            for (i, expected) in expected {
+                let manifest =
+                    barman_core::load_manifest(&publication.paths[i].join("plugin.toml"))
+                        .map_err(|e| format!("cannot load updated plugin manifest: {e}"))?;
+                if let Some(expected) = expected {
+                    if manifest.id != expected {
+                        return Err(format!(
+                            "updated plugin ID changed from `{expected}` to `{}`",
+                            manifest.id
+                        ));
+                    }
+                }
             }
             None
         }
@@ -280,8 +307,7 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
                         expected.len()
                     ));
                 }
-                publication.update_at(first)?;
-                updated_indices.extend(indices.iter().copied());
+                updated_indices.extend(publication.update_at(first)?);
                 let current = publication.locked_revision(first);
                 for (_, _, label) in &expected {
                     report_update_progress(label, previous.as_deref(), current.as_deref());
@@ -359,7 +385,10 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     }
     let selection = match operation {
         Operation::Install { widgets, .. } => Some((
-            seed.as_ref().expect("install has seed").plugin_id.as_str(),
+            seed.as_ref()
+                .ok_or("missing seed for package install")?
+                .plugin_id
+                .as_str(),
             widgets.as_slice(),
             seed.as_ref()
                 .and_then(|value| value.suggested_layout.as_ref()),
@@ -391,7 +420,11 @@ fn prepare_candidate(path: &Path, operation: &Operation) -> Result<Candidate, St
     if original_snapshot.is_none()
         || !matches!(operation, Operation::Update { .. } | Operation::UpdateAll)
     {
-        publication.set_config(candidate_text.into_bytes());
+        if updating && publication.git_indices()?.is_empty() {
+            publication.set_config_only_update(candidate_text.into_bytes());
+        } else {
+            publication.set_config(candidate_text.into_bytes());
+        }
     }
     if updating {
         packages::progress_message("Publishing updated plugin state...");
@@ -660,6 +693,11 @@ fn owned_layout_items(
         if !item.starts_with(&prefix) {
             continue;
         }
+        if inspection.ambiguous_items.contains(item) {
+            return Err(format!(
+                "layout item `{item}` has ambiguous plugin ownership"
+            ));
+        }
         let owners: Vec<_> = inspection
             .runtimes
             .iter()
@@ -860,33 +898,31 @@ pub fn run(args: &[String]) -> Result<String, String> {
     let action = args.first().ok_or(
         "usage: barman plugin <install SOURCE|remove ID|update [ID] [--verbose]|check> [options]",
     )?;
-    let mut argument = args
-        .get(1)
-        .filter(|value| !((action == "update" || action == "check") && value.starts_with('-')))
-        .cloned();
-    if argument.is_none() && action != "update" && action != "check" {
-        return Err("plugin command requires a source or ID".into());
-    }
+    let mut argument = None;
     let mut config = None;
     let mut widgets = Vec::new();
     let mut verbose = false;
-    let mut index = if argument.is_some() { 2 } else { 1 };
+    let mut index = 1;
+    let mut positional_only = false;
     while index < args.len() {
-        match args[index].as_str() {
-            "--config" | "-c" => {
+        let value = args[index].as_str();
+        match value {
+            "--" if !positional_only => positional_only = true,
+            "--config" | "-c" if !positional_only => {
                 index += 1;
                 config = Some(PathBuf::from(
                     args.get(index).ok_or("--config requires a path")?,
                 ));
             }
-            "--widget" => {
+            "--widget" if !positional_only => {
                 index += 1;
-                let value = args.get(index).ok_or("--widget requires ITEM=SECTION")?;
-                widgets.push(parse_widget_value(value)?);
+                widgets.push(parse_widget_value(
+                    args.get(index).ok_or("--widget requires ITEM=SECTION")?,
+                )?);
             }
-            "--verbose" => verbose = true,
-            value if action == "update" && argument.is_none() && !value.starts_with('-') => {
-                argument = Some(value.to_string());
+            "--verbose" if !positional_only => verbose = true,
+            value if (!value.starts_with('-') || positional_only) && argument.is_none() => {
+                argument = Some(value.to_string())
             }
             value => return Err(format!("unknown argument `{value}`")),
         }
@@ -983,7 +1019,7 @@ mod tests {
             .unwrap();
             fs::write(
                 plugin.join("init.lua"),
-                "return {init=function(c) assert(c.format=='suggested') end,items={{id='time'}}}",
+                "return {init=function(c) assert(c.format=='suggested') end,items={{id='time',content={type='row'}}}}",
             )
             .unwrap();
             Self(path)
@@ -1039,7 +1075,7 @@ mod tests {
         .unwrap();
         fs::write(
             other.join("init.lua"),
-            "return {items={{id='one',position='left'}}}",
+            "return {items={{id='one',position='left',content={type='row'}}}}",
         )
         .unwrap();
         let original = "# preserve\npackages=['other']\n[layout]\nleft=['other.one']\n";
@@ -1098,7 +1134,11 @@ mod tests {
             "id='other'\nversion='1'\napi_version=1\n",
         )
         .unwrap();
-        fs::write(other.join("init.lua"), "return {items={{id='one'}}}").unwrap();
+        fs::write(
+            other.join("init.lua"),
+            "return {items={{id='one',content={type='row'}}}}",
+        )
+        .unwrap();
         fs::write(
             fixture.config(),
             "packages=['other']\n[layout]\nleft=['other.one'] # unrelated\nright=[]\n",
@@ -1140,7 +1180,7 @@ mod tests {
         let fixture = Fixture::new();
         fs::write(
             fixture.0.join("clock/init.lua"),
-            "return {items={{id='time'},{id='other'}}}",
+            "return {items={{id='time',content={type='row'}},{id='other',content={type='row'}}}}",
         )
         .unwrap();
         fs::write(
@@ -1245,7 +1285,11 @@ mod tests {
             "id='other'\nversion='1'\napi_version=1\n",
         )
         .unwrap();
-        std::fs::write(other.join("init.lua"), "return {items={{id='one'}}}").unwrap();
+        std::fs::write(
+            other.join("init.lua"),
+            "return {items={{id='one',content={type='row'}}}}",
+        )
+        .unwrap();
         let installed = prepare(
             &path,
             &Operation::Install {
@@ -1308,7 +1352,11 @@ mod tests {
             "id='clock.extra'\nversion='1'\napi_version=1\n",
         )
         .unwrap();
-        fs::write(other.join("init.lua"), "return {items={{id='widget'}}}").unwrap();
+        fs::write(
+            other.join("init.lua"),
+            "return {items={{id='widget',content={type='row'}}}}",
+        )
+        .unwrap();
         fs::write(fixture.config(), "# keep\npackages=['clock', 'other']\n[plugins.clock]\nformat='suggested'\n[plugins.\"clock.extra\"]\nkeep=true\n[layout]\nleft=['clock.time','clock.extra.widget']\n").unwrap();
         let candidate =
             prepare(&fixture.config(), &Operation::Remove { id: "clock".into() }).unwrap();
@@ -1333,10 +1381,14 @@ mod tests {
             "id='clock.extra'\nversion='1'\napi_version=1\n",
         )
         .unwrap();
-        fs::write(other.join("init.lua"), "return {items={{id='widget'}}}").unwrap();
+        fs::write(
+            other.join("init.lua"),
+            "return {items={{id='widget',content={type='row'}}}}",
+        )
+        .unwrap();
         fs::write(
             fixture.0.join("clock/init.lua"),
-            "return {items={{id='extra.widget'}}}",
+            "return {items={{id='extra.widget',content={type='row'}}}}",
         )
         .unwrap();
         let config = "packages=['clock', 'other']\n[layout]\nleft=['clock.extra.widget']\n";
@@ -1497,7 +1549,11 @@ mod tests {
                     .as_str(),
                 Some("first")
             );
-            fs::write(work.join("init.lua"), "return {items={{id='wrong'}}}").unwrap();
+            fs::write(
+                work.join("init.lua"),
+                "return {items={{id='wrong',content={type='row'}}}}",
+            )
+            .unwrap();
             push("v3-bad-layout");
             let error = match prepare(
                 &fixture.config(),
@@ -1516,7 +1572,11 @@ mod tests {
                 "id='renamed'\nversion='1'\napi_version=1\n",
             )
             .unwrap();
-            fs::write(work.join("init.lua"), "return {items={{id='time'}}}").unwrap();
+            fs::write(
+                work.join("init.lua"),
+                "return {items={{id='time',content={type='row'}}}}",
+            )
+            .unwrap();
             push("v4-changed-id");
             let error = match prepare(
                 &fixture.config(),
@@ -1576,7 +1636,11 @@ mod tests {
             "id='gitbroken'\nversion='1'\napi_version=1\nunknown_field='bad'\n",
         )
         .unwrap();
-        fs::write(work.join("init.lua"), "return {items={{id='time'}}}").unwrap();
+        fs::write(
+            work.join("init.lua"),
+            "return {items={{id='time',content={type='row'}}}}",
+        )
+        .unwrap();
         run(&work, &["add", "."]);
         run(&work, &["commit", "-m", "broken v1"]);
         run(&work, &["push", "-u", "origin", "main"]);
@@ -1764,7 +1828,7 @@ mod tests {
                     "one",
                     "return {items={{id='item',content={type='text',text='v3'}}}}",
                 ),
-                ("two", "return {items={{id='wrong'}}}"),
+                ("two", "return {items={{id='wrong',content={type='row'}}}}"),
             ] {
                 let work = fixture.0.join(format!("work-{name}"));
                 fs::write(work.join("init.lua"), body).unwrap();
@@ -1883,6 +1947,27 @@ mod tests {
                 .publication
                 .commit()
                 .unwrap();
+            let lock_path = fixture.0.join(".config.toml.barman.lock");
+            let old_lock = fs::read(&lock_path).unwrap();
+            fs::write(
+                work.join("two/plugin.toml"),
+                "id='renamed'\nversion='1'\napi_version=1\n",
+            )
+            .unwrap();
+            run(&work, &["add", "."]);
+            run(&work, &["commit", "-m", "rename sibling"]);
+            run(&work, &["push"]);
+            let error = match prepare(&fixture.config(), &Operation::Update { id: "one".into() }) {
+                Ok(_) => panic!("sibling identity change was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.contains("updated plugin ID changed"), "{error}");
+            assert_eq!(fs::read(&lock_path).unwrap(), old_lock);
+            fs::write(
+                work.join("two/plugin.toml"),
+                "id='two'\nversion='1'\napi_version=1\n",
+            )
+            .unwrap();
             for name in ["one", "two"] {
                 fs::write(
                     work.join(name).join("init.lua"),
@@ -2110,6 +2195,24 @@ mod tests {
     }
 
     #[test]
+    fn defaults_only_local_update_does_not_create_lock() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.config()).unwrap();
+        fs::write(
+            fixture.0.join("default.toml"),
+            "packages=['clock']\n[plugins.clock]\nformat='suggested'\n",
+        )
+        .unwrap();
+        prepare(&fixture.config(), &Operation::UpdateAll)
+            .unwrap()
+            .publication
+            .commit()
+            .unwrap();
+        assert!(fixture.config().exists());
+        assert!(!fixture.0.join(".config.toml.barman.lock").exists());
+    }
+
+    #[test]
     fn update_rejects_local_source() {
         let fixture = Fixture::new();
         fs::write(
@@ -2133,7 +2236,7 @@ mod tests {
             "[plugins.clock]\nformat='suggested'\n[plugins.clock.nested]\nchosen=1\nadded=true\n",
         )
         .unwrap();
-        fs::write(fixture.0.join("clock/init.lua"), "return {init=function(c) assert(c.format=='user' and c.nested.chosen==9 and c.nested.added==true) end,items={{id='time'}}}").unwrap();
+        fs::write(fixture.0.join("clock/init.lua"), "return {init=function(c) assert(c.format=='user' and c.nested.chosen==9 and c.nested.added==true) end,items={{id='time',content={type='row'}}}}").unwrap();
         let candidate = prepare(&fixture.config(), &fixture.operation()).unwrap();
         candidate.publication.commit().unwrap();
         let text = fs::read_to_string(fixture.config()).unwrap();
@@ -2159,7 +2262,7 @@ mod tests {
         .unwrap();
         fs::write(
             fixture.0.join("clock/init.lua"),
-            "return {items={{id='time'}}}",
+            "return {items={{id='time',content={type='row'}}}}",
         )
         .unwrap();
         let before = fs::read(fixture.config()).unwrap();
@@ -2182,10 +2285,14 @@ mod tests {
             "id='other'\nversion='1'\napi_version=1\n",
         )
         .unwrap();
-        fs::write(other.join("init.lua"), "return {items={{id='one'}}}").unwrap();
+        fs::write(
+            other.join("init.lua"),
+            "return {items={{id='one',content={type='row'}}}}",
+        )
+        .unwrap();
         fs::write(
             fixture.0.join("clock/init.lua"),
-            "return {items={{id='time',position='right'},{id='hidden',position='center',visible=false}}}",
+            "return {items={{id='time',position='right',content={type='row'}},{id='hidden',position='center',visible=false,content={type='row'}}}}",
         )
         .unwrap();
         fs::write(

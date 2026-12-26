@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run from any directory; leave the caller's toolchain choice intact.
+set -eu
+cd "$(dirname "$0")/.."
+if [ "$(uname -s)" != Darwin ]; then
+    echo 'The Barman workspace gate must run on macOS (AppKit).' >&2
+    exit 1
+fi
+cargo fmt --all -- --check
+cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo clippy --workspace --locked --lib --bins -- -D clippy::unwrap_used
+cargo run --locked -p barman-plugin --example latency -- 1 1

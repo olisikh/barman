@@ -56,6 +56,50 @@ impl Changeset {
 
     /// Replace the user's package list with the effective package specs.
     pub(crate) fn set_packages(&mut self, packages: &[PackageSpec]) -> Result<(), String> {
+        if let Some(tables) = self
+            .document
+            .get_mut("packages")
+            .and_then(Item::as_array_of_tables_mut)
+        {
+            // Preserve [[packages]] where the new list is still representable as it stands.
+            // Mixed arrays require inline tables; inline values cannot carry all table decor.
+            let mut last_position = 0;
+            let ordered = packages.iter().all(|package| {
+                let PackageSpec::Collection { source, .. } = package else {
+                    return false;
+                };
+                let position = tables
+                    .iter()
+                    .position(|table| {
+                        table.get("source").and_then(Item::as_str) == Some(source.as_str())
+                    })
+                    .unwrap_or(usize::MAX);
+                let in_order = position >= last_position;
+                last_position = position;
+                in_order
+            });
+            if !packages.is_empty() && ordered {
+                let mut old: Vec<_> = std::mem::take(tables).into_iter().collect();
+                for package in packages {
+                    let PackageSpec::Collection { source, plugins } = package else {
+                        continue;
+                    };
+                    let position = old.iter().position(|table| {
+                        table.get("source").and_then(Item::as_str) == Some(source.as_str())
+                    });
+                    let mut table = position.map(|index| old.remove(index)).unwrap_or_default();
+                    if position.is_none() {
+                        table.insert("source", toml_edit::value(source.as_str()));
+                        table.insert("plugins", Item::Value(Value::Array(Array::new())));
+                    }
+                    if let Some(array) = table.get_mut("plugins").and_then(Item::as_array_mut) {
+                        update_package_selection(array, plugins);
+                    }
+                    tables.push(table);
+                }
+                return Ok(());
+            }
+        }
         let array = self.package_array_mut(true)?;
         let same = array.len() == packages.len()
             && array
@@ -63,9 +107,43 @@ impl Changeset {
                 .zip(packages.iter())
                 .all(|(value, expected)| package_from_value(value).as_ref() == Some(expected));
         if !same {
-            array.clear();
+            let mut existing: Vec<Value> = array.iter().cloned().collect();
+            let mut result = Vec::with_capacity(packages.len());
             for package in packages {
-                array.push(package_spec_value(package));
+                let exact = existing
+                    .iter()
+                    .position(|value| package_from_value(value).as_ref() == Some(package));
+                let collection =
+                    existing
+                        .iter()
+                        .position(|value| match (package_from_value(value), package) {
+                            (
+                                Some(PackageSpec::Collection { source: a, .. }),
+                                PackageSpec::Collection { source: b, .. },
+                            ) => a == *b,
+                            _ => false,
+                        });
+                if let Some(index) = exact {
+                    result.push(existing.remove(index));
+                } else if let Some(index) = collection {
+                    let mut value = existing.remove(index);
+                    if let (Some(table), PackageSpec::Collection { plugins, .. }) =
+                        (value.as_inline_table_mut(), package)
+                    {
+                        if let Some(selected) =
+                            table.get_mut("plugins").and_then(Value::as_array_mut)
+                        {
+                            update_package_selection(selected, plugins);
+                        }
+                    }
+                    result.push(value);
+                } else {
+                    result.push(package_spec_value(package));
+                }
+            }
+            array.clear();
+            for value in result {
+                array.push_formatted(value);
             }
         }
         Ok(())
@@ -428,6 +506,28 @@ impl Changeset {
     }
 }
 
+fn update_package_selection(array: &mut Array, plugins: &[String]) {
+    if array
+        .iter()
+        .map(Value::as_str)
+        .eq(plugins.iter().map(|plugin| Some(plugin.as_str())))
+    {
+        return;
+    }
+    let mut existing: Vec<_> = array.iter().cloned().collect();
+    array.clear();
+    for plugin in plugins {
+        if let Some(index) = existing
+            .iter()
+            .position(|value| value.as_str() == Some(plugin.as_str()))
+        {
+            array.push_formatted(existing.remove(index));
+        } else {
+            array.push(plugin.as_str());
+        }
+    }
+}
+
 fn package_spec_value(spec: &PackageSpec) -> Value {
     match spec {
         PackageSpec::Single(source) => Value::from(source.as_str()),
@@ -658,11 +758,7 @@ fn value_from_toml(value: &toml::Value) -> Value {
         toml::Value::Integer(value) => Value::from(*value),
         toml::Value::Float(value) => Value::from(*value),
         toml::Value::Boolean(value) => Value::from(*value),
-        toml::Value::Datetime(value) => value
-            .to_string()
-            .parse::<toml_edit::Datetime>()
-            .map(Value::from)
-            .expect("a toml datetime serializes as valid TOML"),
+        toml::Value::Datetime(value) => Value::from(*value),
         toml::Value::Array(values) => {
             let mut result = Array::new();
             for value in values {
@@ -915,6 +1011,58 @@ mod tests {
             toml::Value::Array(vec!["c.z".into()])
         );
     }
+    #[test]
+    fn package_edits_keep_surviving_entry_and_trailing_comments() {
+        let mut changes = Changeset::parse(
+            "packages = [\n  'one', # one comment\n  'two', # two comment\n] # trailing\n",
+        )
+        .unwrap();
+        changes
+            .set_packages(&[
+                PackageSpec::Single("one".into()),
+                PackageSpec::Single("two".into()),
+                PackageSpec::Single("three".into()),
+            ])
+            .unwrap();
+        let rendered = changes.render();
+        assert!(rendered.contains("# one comment"), "{rendered}");
+        assert!(rendered.contains("# two comment"), "{rendered}");
+        assert!(rendered.contains("# trailing"), "{rendered}");
+        let _: toml::Value = toml::from_str(&rendered).unwrap();
+    }
+
+    #[test]
+    fn collection_only_edit_preserves_array_of_tables_and_comments() {
+        let mut changes = Changeset::parse(
+            "# collection header
+[[packages]]
+source = 'github:org/repo' # source
+plugins = ['a'] # selected
+",
+        )
+        .unwrap();
+        let specs = vec![PackageSpec::Collection {
+            source: "github:org/repo".into(),
+            plugins: vec!["a".into(), "b".into()],
+        }];
+        changes.set_packages(&specs).unwrap();
+        let rendered = changes.render();
+        for expected in [
+            "[[packages]]",
+            "# collection header",
+            "# source",
+            "# selected",
+        ] {
+            assert!(rendered.contains(expected), "{rendered}");
+        }
+        assert_eq!(
+            toml::from_str::<barman_core::Config>(&rendered)
+                .unwrap()
+                .packages,
+            specs
+        );
+    }
+
     #[test]
     fn packages_accept_array_of_tables_and_collection_specs() {
         let mut changes = Changeset::parse(

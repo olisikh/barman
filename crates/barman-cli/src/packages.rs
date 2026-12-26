@@ -114,6 +114,7 @@ pub struct Prepared {
     _writer_lock: Option<StateLock>,
     writable: bool,
     proposed_config: Option<Vec<u8>>,
+    config_only_update: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -196,12 +197,24 @@ fn source(value: &str) -> Result<Source<'_>, String> {
     let subdir = plugin_subdir(value, &parts[3..])?;
     Ok(Source::Git {
         declaration: value,
-        repo_key: Cow::Owned(format!("git:github.com/{}/{}", parts[1], parts[2])),
-        root_source: Cow::Owned(format!("git:github.com/{}/{}", parts[1], parts[2])),
+        repo_key: Cow::Owned(format!("git:github.com/{owner}/{repo}")),
+        root_source: Cow::Owned(format!("git:github.com/{owner}/{repo}")),
         owner,
         repo,
         subdir,
     })
+}
+
+fn locked_key(lock: &LockFile, canonical: &str) -> Result<Option<String>, String> {
+    let legacy = format!("{canonical}.git");
+    match (lock.packages.get(canonical), lock.packages.get(&legacy)) {
+        (Some(a), Some(b)) if a.revision != b.revision => Err(format!(
+            "conflicting lock pins for {canonical} and {legacy}"
+        )),
+        (Some(_), _) => Ok(Some(canonical.to_owned())),
+        (None, Some(_)) => Ok(Some(legacy)),
+        _ => Ok(None),
+    }
 }
 
 pub enum InstallSource {
@@ -630,9 +643,10 @@ pub fn check_updates(config_path: &Path, sources: &[String]) -> Result<Vec<Plugi
     let mut updates = Vec::new();
     for (declaration, (owner, repo)) in git_sources {
         let latest = remote_head(&declaration, &owner, &repo)?;
-        let locked = lock
-            .packages
-            .get(&declaration)
+        let key = locked_key(&lock, &declaration)?;
+        let locked = key
+            .as_ref()
+            .and_then(|key| lock.packages.get(key))
             .map(|package| package.revision.clone());
         if locked.as_deref() != Some(latest.as_str()) {
             updates.push(PluginUpdate {
@@ -1014,10 +1028,12 @@ fn prepare_after_lock(
                 subdir,
                 ..
             } => {
-                let locked = lock
-                    .packages
-                    .get(repo_key.as_ref())
+                let existing_key = locked_key(&lock, repo_key.as_ref())?;
+                let locked = existing_key
+                    .as_ref()
+                    .and_then(|key| lock.packages.get(key))
                     .map(|p| p.revision.clone());
+                let checkout_key = existing_key.as_deref().unwrap_or(repo_key.as_ref());
                 let had_locked_checkout = locked.is_some();
                 let (root, revision) = match mode {
                     Mode::ReadOnly => {
@@ -1026,7 +1042,7 @@ fn prepare_after_lock(
                         if !valid_revision(&rev) {
                             return Err(format!("invalid locked revision for {declaration}"));
                         }
-                        let root = checkout_path(&cache, repo_key.as_ref(), &rev);
+                        let root = checkout_path(&cache, checkout_key, &rev);
                         verify_private_directory(&cache)?;
                         verify_private_directory(root.parent().ok_or("invalid checkout parent")?)?;
                         verify_checkout(&root, &rev)?;
@@ -1037,7 +1053,7 @@ fn prepare_after_lock(
                             if !valid_revision(&rev) {
                                 return Err(format!("invalid locked revision for {declaration}"));
                             }
-                            let root = checkout_path(&cache, repo_key.as_ref(), &rev);
+                            let root = checkout_path(&cache, checkout_key, &rev);
                             verify_private_directory(&cache)?;
                             verify_private_directory(
                                 root.parent().ok_or("invalid checkout parent")?,
@@ -1056,7 +1072,7 @@ fn prepare_after_lock(
                     && allow_missing_repositories
                         .is_some_and(|repositories| repositories.contains(repo_key.as_ref()));
                 let path = plugin_path(&root, declaration, &subdir, allow_missing)?;
-                if mode != Mode::ReadOnly {
+                if mode != Mode::ReadOnly && existing_key.is_none() {
                     lock.packages.insert(
                         repo_key.into_owned(),
                         LockedPackage {
@@ -1081,6 +1097,7 @@ fn prepare_after_lock(
         _writer_lock: writer_lock,
         writable: mode != Mode::ReadOnly,
         proposed_config: None,
+        config_only_update: false,
     })
 }
 
@@ -1127,14 +1144,16 @@ impl Prepared {
         let Source::Git { repo_key, .. } = source(source_value).ok()? else {
             return None;
         };
-        self.proposed_lock
-            .packages
-            .get(repo_key.as_ref())
+        locked_key(&self.proposed_lock, repo_key.as_ref())
+            .ok()
+            .flatten()
+            .as_ref()
+            .and_then(|key| self.proposed_lock.packages.get(key))
             .map(|package| package.revision.clone())
     }
 
     /// Stage a new HEAD for one already-declared Git source without publishing it.
-    pub fn update_at(&mut self, index: usize) -> Result<(), String> {
+    pub fn update_at(&mut self, index: usize) -> Result<Vec<usize>, String> {
         if !self.writable {
             return Err("cannot update a read-only package preparation".into());
         }
@@ -1175,19 +1194,28 @@ impl Prepared {
         }
         self.proposed_lock
             .packages
+            .remove(&format!("{}.git", repo_key));
+        self.proposed_lock
+            .packages
             .insert(repo_key.into_owned(), LockedPackage { revision });
+        let indices = refreshed.iter().map(|(position, _)| *position).collect();
         for (position, path) in refreshed {
             *self
                 .paths
                 .get_mut(position)
                 .ok_or("resolved package index is out of range")? = path;
         }
-        Ok(())
+        Ok(indices)
     }
 
     /// Attach an already validated config candidate to this package preparation.
     pub fn set_config(&mut self, candidate: Vec<u8>) {
         self.proposed_config = Some(candidate);
+    }
+
+    pub fn set_config_only_update(&mut self, candidate: Vec<u8>) {
+        self.proposed_config = Some(candidate);
+        self.config_only_update = true;
     }
 
     /// Drop one effective package from a prepared candidate (used by removal
@@ -1214,6 +1242,24 @@ impl Prepared {
         }
         if self.proposed_config.is_none() && self.proposed_lock == self.original_lock {
             return Ok(());
+        }
+        if self.config_only_update && self.proposed_lock == self.original_lock {
+            if let Some(candidate) = &self.proposed_config {
+                let mode = match fs::symlink_metadata(&self.config_path) {
+                    Ok(metadata) => {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        if !metadata.file_type().is_file()
+                            || metadata.uid() != unsafe { libc::geteuid() }
+                        {
+                            return Err("refusing unsafe config path".into());
+                        }
+                        metadata.permissions().mode() & 0o777
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
+                    Err(error) => return Err(format!("inspect config: {error}")),
+                };
+                return atomic_write(&self.config_path, candidate, mode);
+            }
         }
         let text = toml::to_string(&self.proposed_lock)
             .map_err(|e| format!("serialize package lock: {e}"))?;
@@ -2252,6 +2298,72 @@ mod tests {
             }
             other => panic!("expected Git source, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn suffixed_aliases_share_identity_and_legacy_conflicts_are_rejected() {
+        let canonical = repo_key_of_source("github:test/package").unwrap().unwrap();
+        assert_eq!(
+            repo_key_of_source("git:github.com/test/package.git")
+                .unwrap()
+                .unwrap(),
+            canonical
+        );
+        let mut lock = LockFile {
+            version: 1,
+            packages: BTreeMap::new(),
+        };
+        let legacy = format!("{canonical}.git");
+        lock.packages.insert(
+            legacy.clone(),
+            LockedPackage {
+                revision: "a".repeat(40),
+            },
+        );
+        assert_eq!(locked_key(&lock, &canonical).unwrap(), Some(legacy));
+        lock.packages.insert(
+            canonical.clone(),
+            LockedPackage {
+                revision: "b".repeat(40),
+            },
+        );
+        assert!(locked_key(&lock, &canonical)
+            .unwrap_err()
+            .contains("conflicting"));
+    }
+
+    #[test]
+    fn legacy_suffix_pin_reuses_checkout_then_migrates_on_update() {
+        let fixture = Fixture::new();
+        let repo = fixture.repo();
+        Fixture::push(&repo, &fixture.0, "v1");
+        let _guard = RewriteGuard::new(&repo);
+        let sources = vec![
+            "github:test/package".to_string(),
+            "git:github.com/test/package.git".to_string(),
+        ];
+        let prepared = prepare(&fixture.config(), &sources, Mode::Install).unwrap();
+        assert_eq!(prepared.paths[0], prepared.paths[1]);
+        let revision = prepared.locked_revision(0).unwrap();
+        prepared.commit().unwrap();
+        let (lock_path, cache, _) = paths_for_config(&fixture.config()).unwrap();
+        let canonical = "git:github.com/test/package";
+        let legacy = format!("{canonical}.git");
+        let old_path = checkout_path(&cache, canonical, &revision);
+        let legacy_path = checkout_path(&cache, &legacy, &revision);
+        fs::rename(old_path.parent().unwrap(), legacy_path.parent().unwrap()).unwrap();
+        let mut lock: LockFile = toml::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        let pin = lock.packages.remove(canonical).unwrap();
+        lock.packages.insert(legacy.clone(), pin);
+        fs::write(&lock_path, toml::to_string(&lock).unwrap()).unwrap();
+        let mut prepared = prepare(&fixture.config(), &sources, Mode::Install).unwrap();
+        assert_eq!(prepared.paths[0], legacy_path);
+        assert_eq!(prepared.paths[0], prepared.paths[1]);
+        assert_eq!(prepared.update_at(0).unwrap(), vec![0, 1]);
+        prepared.commit().unwrap();
+        let lock: LockFile = toml::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert!(lock.packages.contains_key(canonical));
+        assert!(!lock.packages.contains_key(&legacy));
     }
 
     #[test]

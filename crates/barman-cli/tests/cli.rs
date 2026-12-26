@@ -133,7 +133,11 @@ fn config_view_suppresses_items_of_known_failed_package() {
         "id='healthy'\nversion='1'\napi_version=1\n",
     )
     .unwrap();
-    fs::write(healthy.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    fs::write(
+        healthy.join("init.lua"),
+        "return {items={{id='item',content={type='row'}}}}",
+    )
+    .unwrap();
     fs::write(
         broken.join("plugin.toml"),
         "id='broken'\nversion='1'\napi_version=1\n",
@@ -181,7 +185,11 @@ fn config_view_reports_truly_unknown_reference_when_manifests_are_known() {
         "id='healthy'\nversion='1'\napi_version=1\n",
     )
     .unwrap();
-    fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    fs::write(
+        package.join("init.lua"),
+        "return {items={{id='item',content={type='row'}}}}",
+    )
+    .unwrap();
     let config = root.path().join("config.toml");
     fs::write(
         &config,
@@ -227,7 +235,7 @@ fn stopped_host_plugin_commands_preserve_config_and_sources() {
     .unwrap();
     fs::write(
         clock.join("init.lua"),
-        "return {init=function(c) assert(c.format=='user') end,items={{id='time'}}}",
+        "return {init=function(c) assert(c.format=='user') end,items={{id='time',content={type='row'}}}}",
     )
     .unwrap();
     let config = root.path().join("config.toml");
@@ -328,7 +336,11 @@ fn config_view_supports_yaml_and_defaults_to_toml() {
         "id='healthy'\nversion='1'\napi_version=1\n",
     )
     .unwrap();
-    fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    fs::write(
+        package.join("init.lua"),
+        "return {items={{id='item',content={type='row'}}}}",
+    )
+    .unwrap();
     let config = root.path().join("config.toml");
     fs::write(
         &config,
@@ -388,7 +400,11 @@ fn config_check_reports_unknown_style_override_and_invalid_style() {
         "id='healthy'\nversion='1'\napi_version=1\n",
     )
     .unwrap();
-    fs::write(package.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    fs::write(
+        package.join("init.lua"),
+        "return {items={{id='item',content={type='row'}}}}",
+    )
+    .unwrap();
     let config = root.path().join("config.toml");
     fs::write(
         &config,
@@ -607,7 +623,11 @@ fn config_view_defaults_to_stored_user_config_and_supports_effective_report() {
         "id='healthy'\nversion='1'\napi_version=1\n",
     )
     .unwrap();
-    fs::write(healthy.join("init.lua"), "return {items={{id='item'}}}").unwrap();
+    fs::write(
+        healthy.join("init.lua"),
+        "return {items={{id='item',content={type='row'}}}}",
+    )
+    .unwrap();
     fs::write(root.path().join("default.toml"), "[bar]\nheight=30\n").unwrap();
     let config = root.path().join("config.toml");
     let raw = "# keep this comment\npackages=['healthy']\n[layout]\nright=['healthy.item']\n";

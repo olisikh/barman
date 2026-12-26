@@ -2,6 +2,7 @@
 name = "barman"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -19,6 +20,7 @@ toml_edit = "0.22.27"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+socket2 = "0.6"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["alloc", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSDate", "NSDictionary", "NSEnumerator", "NSObject", "NSRunLoop", "NSString", "NSURL", "NSValue"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSAttributedString", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSImage", "NSImageCell", "NSImageView", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSScreen", "NSStringDrawing", "NSText", "NSTextField", "NSTrackingArea", "NSView", "NSWindow", "NSParagraphStyle", "NSRunningApplication", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core"] }

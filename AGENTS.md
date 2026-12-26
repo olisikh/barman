@@ -6,6 +6,8 @@ Track milestone progress in [docs/roadmap.md](docs/roadmap.md): mark work in pro
 
 Record evidence-backed discoveries and unresolved issues in [docs/learnings.md](docs/learnings.md) as work proceeds. Update the authoritative reference when behavior or a decision changes.
 
+Before changing Rust code, read [docs/rust-style.md](docs/rust-style.md) for ownership, error-handling, unsafe, and verification rules.
+
 ## Deployment completion
 
 Barman and plugin changes that affect the deployed bar are not complete until the dotfiles deployment is synchronized:

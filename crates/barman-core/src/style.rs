@@ -1,9 +1,9 @@
 //! Typed item styles, themes, and declarative menus.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{valid_color, Config, Error, Item};
+use crate::{valid_color, Config, Error, Item, Popup};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -218,15 +218,27 @@ pub enum ContentAlign {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub font: Option<FontSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<IconStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foreground: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub padding: Option<Insets>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub margin: Option<Insets>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub corner_radius: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<Border>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub align: Option<TextAlign>,
 }
 
@@ -241,6 +253,7 @@ impl Style {
             && self.corner_radius.is_none()
             && self.border.is_none()
             && self.width.is_none()
+            && self.height.is_none()
             && self.align.is_none()
     }
 
@@ -289,6 +302,9 @@ impl Style {
         if patch.width.is_some() {
             self.width = patch.width;
         }
+        if patch.height.is_some() {
+            self.height = patch.height;
+        }
         if patch.align.is_some() {
             self.align = patch.align;
         }
@@ -313,9 +329,28 @@ pub struct Theme {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct NodeConfig {
+    pub style: Style,
+    pub states: BTreeMap<String, StateConfig>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PopupConfig {
+    pub style: Style,
+    pub states: BTreeMap<String, StateConfig>,
+    pub nodes: BTreeMap<String, NodeConfig>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ItemConfig {
     pub style: Style,
     pub states: BTreeMap<String, StateConfig>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub nodes: BTreeMap<String, NodeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub popup: Option<PopupConfig>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,22 +421,25 @@ pub struct IconSpec {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ContentStyle {
-    pub font: Option<FontSpec>,
-    pub icon: Option<IconStyle>,
-    pub foreground: Option<String>,
-}
-
-impl ContentStyle {
-    pub fn is_empty(&self) -> bool {
-        self.font.is_none() && self.icon.is_none() && self.foreground.is_none()
-    }
+pub struct NodeMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Style::is_empty")]
+    pub style: Style,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub states: BTreeMap<String, Style>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Content {
     Row {
+        #[serde(flatten)]
+        meta: NodeMeta,
         #[serde(default)]
         gap: Option<u32>,
         #[serde(default)]
@@ -410,6 +448,8 @@ pub enum Content {
         children: Vec<Content>,
     },
     Column {
+        #[serde(flatten)]
+        meta: NodeMeta,
         #[serde(default)]
         gap: Option<u32>,
         #[serde(default)]
@@ -418,20 +458,21 @@ pub enum Content {
         children: Vec<Content>,
     },
     Text {
+        #[serde(flatten)]
+        meta: NodeMeta,
         text: String,
-        #[serde(default, skip_serializing_if = "ContentStyle::is_empty")]
-        style: ContentStyle,
     },
     Icon {
+        #[serde(flatten)]
+        meta: NodeMeta,
         icon: Icon,
-        #[serde(default, skip_serializing_if = "ContentStyle::is_empty")]
-        style: ContentStyle,
     },
 }
 
 impl Default for Content {
     fn default() -> Self {
         Self::Row {
+            meta: NodeMeta::default(),
             gap: None,
             align: None,
             children: Vec::new(),
@@ -446,6 +487,15 @@ impl Content {
                 children.iter().map(Self::leaf_count).sum()
             }
             Self::Text { .. } | Self::Icon { .. } => 1,
+        }
+    }
+
+    pub fn meta(&self) -> &NodeMeta {
+        match self {
+            Self::Row { meta, .. }
+            | Self::Column { meta, .. }
+            | Self::Text { meta, .. }
+            | Self::Icon { meta, .. } => meta,
         }
     }
 }
@@ -470,7 +520,27 @@ struct RawContent {
     #[serde(default)]
     icon: Option<Icon>,
     #[serde(default)]
-    style: ContentStyle,
+    id: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    style: Style,
+    #[serde(default)]
+    states: BTreeMap<String, Style>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+impl RawContent {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            id: self.id.clone(),
+            action: self.action.clone(),
+            style: self.style.clone(),
+            states: self.states.clone(),
+            state: self.state.clone(),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Content {
@@ -480,9 +550,10 @@ impl<'de> Deserialize<'de> for Content {
     {
         use serde::de::Error as _;
         let raw = RawContent::deserialize(deserializer)?;
+        let meta = raw.meta();
         match raw.kind.as_str() {
             "row" | "column" => {
-                if raw.text.is_some() || raw.icon.is_some() || !raw.style.is_empty() {
+                if raw.text.is_some() || raw.icon.is_some() {
                     return Err(D::Error::custom(format!(
                         "content `{}` only accepts gap, align and children",
                         raw.kind
@@ -490,12 +561,14 @@ impl<'de> Deserialize<'de> for Content {
                 }
                 if raw.kind == "row" {
                     Ok(Content::Row {
+                        meta,
                         gap: raw.gap,
                         align: raw.align,
                         children: raw.children,
                     })
                 } else {
                     Ok(Content::Column {
+                        meta,
                         gap: raw.gap,
                         align: raw.align,
                         children: raw.children,
@@ -513,8 +586,8 @@ impl<'de> Deserialize<'de> for Content {
                     ));
                 }
                 Ok(Content::Text {
+                    meta,
                     text: raw.text.ok_or_else(|| content_missing("text", "text"))?,
-                    style: raw.style,
                 })
             }
             "icon" => {
@@ -528,8 +601,8 @@ impl<'de> Deserialize<'de> for Content {
                     ));
                 }
                 Ok(Content::Icon {
+                    meta,
                     icon: raw.icon.ok_or_else(|| content_missing("icon", "icon"))?,
-                    style: raw.style,
                 })
             }
             other => Err(D::Error::custom(format!(
@@ -574,6 +647,7 @@ pub struct ResolvedStyle {
     pub border: Option<Border>,
     pub item_spacing: u32,
     pub width: Option<u32>,
+    pub height: Option<u32>,
     pub align: TextAlign,
 }
 
@@ -620,15 +694,8 @@ pub fn resolve_style(
     )
 }
 
-pub fn resolve_style_with(
-    bar: &crate::BarConfig,
-    theme: &Theme,
-    item_configs: &BTreeMap<String, ItemConfig>,
-    qualified_id: &str,
-    item: &Item,
-    active_states: &[&str],
-) -> Result<ResolvedStyle, Error> {
-    let mut resolved = ResolvedStyle {
+fn initial_resolved(bar: &crate::BarConfig) -> ResolvedStyle {
+    ResolvedStyle {
         font: None,
         icon_font: None,
         icon_color: None,
@@ -647,8 +714,20 @@ pub fn resolve_style_with(
         border: None,
         item_spacing: 0,
         width: None,
+        height: None,
         align: TextAlign::Left,
-    };
+    }
+}
+
+pub fn resolve_style_with(
+    bar: &crate::BarConfig,
+    theme: &Theme,
+    item_configs: &BTreeMap<String, ItemConfig>,
+    qualified_id: &str,
+    item: &Item,
+    active_states: &[&str],
+) -> Result<ResolvedStyle, Error> {
+    let mut resolved = initial_resolved(bar);
     if let Some(foreground) = &item.foreground {
         resolved.foreground = foreground.clone();
     }
@@ -680,9 +759,72 @@ pub fn resolve_style_with(
     Ok(resolved)
 }
 
+pub fn resolve_popup_style(
+    config: &Config,
+    qualified_id: &str,
+    item: &Item,
+    active_states: &[&str],
+) -> Result<ResolvedStyle, Error> {
+    resolve_popup_style_with(
+        &config.bar,
+        &config.theme,
+        &config.items,
+        qualified_id,
+        item,
+        active_states,
+    )
+}
+
+pub fn resolve_popup_style_with(
+    bar: &crate::BarConfig,
+    theme: &Theme,
+    item_configs: &BTreeMap<String, ItemConfig>,
+    qualified_id: &str,
+    item: &Item,
+    active_states: &[&str],
+) -> Result<ResolvedStyle, Error> {
+    let mut resolved = initial_resolved(bar);
+    apply_theme(&mut resolved, theme);
+    let user_popup = item_configs
+        .get(qualified_id)
+        .and_then(|config| config.popup.as_ref());
+    if let Some(popup) = &item.popup {
+        validate_style(&popup.style)?;
+        for style in popup.states.values() {
+            validate_style(style)?;
+        }
+        apply_style(&mut resolved, &popup.style);
+        let mut states = active_states.to_vec();
+        if let Some(state) = popup.state.as_deref() {
+            if !states.contains(&state) {
+                states.push(state);
+            }
+        }
+        for state in &states {
+            if let Some(style) = popup.states.get(*state) {
+                apply_style(&mut resolved, style);
+            }
+        }
+        if let Some(config) = user_popup {
+            validate_style(&config.style)?;
+            for state_config in config.states.values() {
+                validate_style(&state_config.style)?;
+            }
+            apply_style(&mut resolved, &config.style);
+            for state in &states {
+                if let Some(state_config) = config.states.get(*state) {
+                    apply_style(&mut resolved, &state_config.style);
+                }
+            }
+        }
+    }
+    validate_resolved(&resolved)?;
+    Ok(resolved)
+}
+
 pub fn resolve_content_style(
     item_style: &ResolvedStyle,
-    style: Option<&ContentStyle>,
+    style: Option<&Style>,
 ) -> Result<ResolvedContentStyle, Error> {
     let mut resolved = ResolvedContentStyle {
         font: item_style.font.clone(),
@@ -692,7 +834,7 @@ pub fn resolve_content_style(
         foreground: item_style.foreground.clone(),
     };
     if let Some(style) = style {
-        validate_content_style(style)?;
+        validate_style(style)?;
         if style.font.is_some() {
             resolved.font = style.font.clone();
         }
@@ -713,6 +855,72 @@ pub fn resolve_content_style(
     }
     validate_resolved_content(&resolved)?;
     Ok(resolved)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedContentNode {
+    pub style: ResolvedStyle,
+    pub children: Vec<ResolvedContentNode>,
+}
+
+pub fn resolve_node_style(
+    parent: &ResolvedStyle,
+    meta: &NodeMeta,
+    config: Option<&NodeConfig>,
+    host_states: &[&str],
+) -> Result<ResolvedStyle, Error> {
+    validate_style(&meta.style)?;
+    for style in meta.states.values() {
+        validate_style(style)?;
+    }
+    if let Some(config) = config {
+        validate_style(&config.style)?;
+        for state_config in config.states.values() {
+            validate_style(&state_config.style)?;
+        }
+    }
+    let mut states = host_states.to_vec();
+    if let Some(state) = meta.state.as_deref() {
+        if !states.contains(&state) {
+            states.push(state);
+        }
+    }
+    let mut resolved = parent.clone();
+    apply_style(&mut resolved, &meta.style);
+    for state in &states {
+        if let Some(style) = meta.states.get(*state) {
+            apply_style(&mut resolved, style);
+        }
+    }
+    if let Some(config) = config {
+        apply_style(&mut resolved, &config.style);
+        for state in &states {
+            if let Some(state_config) = config.states.get(*state) {
+                apply_style(&mut resolved, &state_config.style);
+            }
+        }
+    }
+    validate_resolved(&resolved)?;
+    Ok(resolved)
+}
+
+pub fn resolve_content_styles(
+    parent: &ResolvedStyle,
+    content: &Content,
+    user_nodes: &BTreeMap<String, NodeConfig>,
+    host_states: &[&str],
+) -> Result<ResolvedContentNode, Error> {
+    let meta = content.meta();
+    let config = meta.id.as_deref().and_then(|id| user_nodes.get(id));
+    let style = resolve_node_style(parent, meta, config, host_states)?;
+    let children = match content {
+        Content::Row { children, .. } | Content::Column { children, .. } => children
+            .iter()
+            .map(|child| resolve_content_styles(&style, child, user_nodes, host_states))
+            .collect::<Result<Vec<_>, _>>()?,
+        Content::Text { .. } | Content::Icon { .. } => Vec::new(),
+    };
+    Ok(ResolvedContentNode { style, children })
 }
 
 fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
@@ -760,6 +968,9 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
     }
     if style.width.is_some() {
         resolved.width = style.width;
+    }
+    if style.height.is_some() {
+        resolved.height = style.height;
     }
     if style.align.is_some() {
         resolved.align = style.align.unwrap_or_default();
@@ -816,38 +1027,43 @@ pub const MAX_CONTENT_DEPTH: usize = 8;
 pub const MAX_CONTENT_LEAVES: usize = 64;
 
 pub fn validate_content(content: &Content) -> Result<(), Error> {
-    validate_content_node(content, 1, &mut 0)
+    let mut ids = HashSet::new();
+    validate_content_node(content, 1, &mut 0, &mut ids)
 }
 
-fn validate_content_node(node: &Content, depth: usize, leaves: &mut usize) -> Result<(), Error> {
+fn validate_content_node(
+    node: &Content,
+    depth: usize,
+    leaves: &mut usize,
+    ids: &mut HashSet<String>,
+) -> Result<(), Error> {
     if depth > MAX_CONTENT_DEPTH {
         return Err(Error::Style(format!(
             "content nesting exceeds maximum depth {MAX_CONTENT_DEPTH}"
         )));
     }
+    validate_node_meta(node.meta(), ids)?;
     match node {
         Content::Row { children, .. } | Content::Column { children, .. } => {
             for child in children {
-                validate_content_node(child, depth + 1, leaves)?;
+                validate_content_node(child, depth + 1, leaves, ids)?;
             }
         }
-        Content::Text { style, .. } => {
+        Content::Text { .. } => {
             *leaves += 1;
             if *leaves > MAX_CONTENT_LEAVES {
                 return Err(Error::Style(format!(
                     "content has more than {MAX_CONTENT_LEAVES} leaves"
                 )));
             }
-            validate_content_style(style)?;
         }
-        Content::Icon { icon, style } => {
+        Content::Icon { icon, .. } => {
             *leaves += 1;
             if *leaves > MAX_CONTENT_LEAVES {
                 return Err(Error::Style(format!(
                     "content has more than {MAX_CONTENT_LEAVES} leaves"
                 )));
             }
-            validate_content_style(style)?;
             if let Icon::Structured(spec) = icon {
                 if spec.value.is_empty() {
                     return Err(Error::Style("content icon value is empty".into()));
@@ -856,6 +1072,99 @@ fn validate_content_node(node: &Content, depth: usize, leaves: &mut usize) -> Re
         }
     }
     Ok(())
+}
+
+fn validate_node_meta(meta: &NodeMeta, ids: &mut HashSet<String>) -> Result<(), Error> {
+    if let Some(id) = &meta.id {
+        if id.trim().is_empty() {
+            return Err(Error::Style("node id must not be empty".into()));
+        }
+        if !ids.insert(id.clone()) {
+            return Err(Error::Style(format!("duplicate node id `{id}`")));
+        }
+    }
+    if meta
+        .action
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(Error::Style("node action must not be empty".into()));
+    }
+    if meta
+        .state
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(Error::Style("node state must not be empty".into()));
+    }
+    validate_style(&meta.style)?;
+    for (state, style) in &meta.states {
+        if state.trim().is_empty() {
+            return Err(Error::Style("node state name must not be empty".into()));
+        }
+        validate_style(style)?;
+    }
+    Ok(())
+}
+
+pub fn content_node_ids(content: &Content) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    collect_node_ids(content, &mut ids);
+    ids
+}
+
+fn collect_node_ids(content: &Content, ids: &mut BTreeSet<String>) {
+    if let Some(id) = &content.meta().id {
+        ids.insert(id.clone());
+    }
+    if let Content::Row { children, .. } | Content::Column { children, .. } = content {
+        for child in children {
+            collect_node_ids(child, ids);
+        }
+    }
+}
+
+pub fn validate_node_config(config: &NodeConfig) -> Result<(), Error> {
+    validate_style(&config.style)?;
+    for (state, state_config) in &config.states {
+        if state.trim().is_empty() {
+            return Err(Error::Style("node state name must not be empty".into()));
+        }
+        validate_style(&state_config.style)?;
+    }
+    Ok(())
+}
+
+pub fn validate_popup_config(config: &PopupConfig) -> Result<(), Error> {
+    validate_style(&config.style)?;
+    for (state, state_config) in &config.states {
+        if state.trim().is_empty() {
+            return Err(Error::Style("popup state name must not be empty".into()));
+        }
+        validate_style(&state_config.style)?;
+    }
+    for node in config.nodes.values() {
+        validate_node_config(node)?;
+    }
+    Ok(())
+}
+
+pub fn validate_popup(popup: &Popup) -> Result<(), Error> {
+    validate_style(&popup.style)?;
+    for (state, style) in &popup.states {
+        if state.trim().is_empty() {
+            return Err(Error::Style("popup state name must not be empty".into()));
+        }
+        validate_style(style)?;
+    }
+    if popup
+        .state
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(Error::Style("popup state must not be empty".into()));
+    }
+    validate_content(&popup.content)
 }
 
 pub fn validate_style(style: &Style) -> Result<(), Error> {
@@ -893,30 +1202,8 @@ pub fn validate_style(style: &Style) -> Result<(), Error> {
     if style.width == Some(0) {
         return Err(Error::Style("width must be greater than 0".into()));
     }
-    Ok(())
-}
-
-pub fn validate_content_style(style: &ContentStyle) -> Result<(), Error> {
-    for (name, color) in [
-        ("foreground", style.foreground.as_deref()),
-        (
-            "icon.color",
-            style.icon.as_ref().and_then(|icon| icon.color.as_deref()),
-        ),
-    ] {
-        if let Some(color) = color {
-            if !valid_color(color) {
-                return Err(Error::Style(format!(
-                    "{name} must be a #RRGGBB or #RRGGBBAA color"
-                )));
-            }
-        }
-    }
-    if style.font.as_ref().and_then(FontSpec::size) == Some(0) {
-        return Err(Error::Style("font.size must be greater than 0".into()));
-    }
-    if style.icon.as_ref().and_then(|icon| icon.size) == Some(0) {
-        return Err(Error::Style("icon.size must be greater than 0".into()));
+    if style.height == Some(0) {
+        return Err(Error::Style("height must be greater than 0".into()));
     }
     Ok(())
 }
@@ -969,6 +1256,9 @@ fn validate_resolved(style: &ResolvedStyle) -> Result<(), Error> {
     }
     if style.width == Some(0) {
         return Err(Error::Style("width must be greater than 0".into()));
+    }
+    if style.height == Some(0) {
+        return Err(Error::Style("height must be greater than 0".into()));
     }
     Ok(())
 }
@@ -1056,6 +1346,7 @@ fn place_node(
             gap,
             align,
             children,
+            ..
         } => {
             let gap = f64::from(gap.unwrap_or(0));
             let align = align.unwrap_or(ContentAlign::Center);
@@ -1087,6 +1378,7 @@ fn place_node(
             gap,
             align,
             children,
+            ..
         } => {
             let gap = f64::from(gap.unwrap_or(0));
             let align = align.unwrap_or(ContentAlign::Start);
@@ -1159,7 +1451,7 @@ pub fn layout_content(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Position, Style};
+    use crate::{PopupPlacement, PopupTrigger, Position, Style};
 
     fn item() -> Item {
         Item {
@@ -1177,6 +1469,7 @@ mod tests {
             states: BTreeMap::new(),
             state: None,
             menu: Vec::new(),
+            popup: None,
         }
     }
 
@@ -1493,7 +1786,7 @@ margin={top=7}
         .unwrap();
         let item = item();
         let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        let style = ContentStyle {
+        let style = Style {
             foreground: Some("#ff0000".into()),
             icon: Some(IconStyle {
                 color: Some("#00ff00".into()),
@@ -1519,7 +1812,7 @@ margin={top=7}
         let config: Config = toml::from_str("packages=[]").unwrap();
         let item = item();
         let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        let style = ContentStyle {
+        let style = Style {
             foreground: Some("red".into()),
             ..Default::default()
         };
@@ -1532,20 +1825,21 @@ margin={top=7}
     #[test]
     fn column_layout_centers_stacks_and_supports_child_alignment_and_gap() {
         let content = Content::Column {
+            meta: NodeMeta::default(),
             gap: Some(2),
             align: Some(ContentAlign::Center),
             children: vec![
                 Content::Text {
                     text: "a".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
                 Content::Text {
                     text: "b".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
                 Content::Text {
                     text: "c".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
             ],
         };
@@ -1578,24 +1872,26 @@ margin={top=7}
     #[test]
     fn nested_rows_columns_keep_shared_icon_beside_stacked_text() {
         let content = Content::Row {
+            meta: NodeMeta::default(),
             gap: Some(4),
             align: Some(ContentAlign::Center),
             children: vec![
                 Content::Icon {
                     icon: "I".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
                 Content::Column {
+                    meta: NodeMeta::default(),
                     gap: Some(1),
                     align: Some(ContentAlign::Start),
                     children: vec![
                         Content::Text {
                             text: "up".into(),
-                            style: ContentStyle::default(),
+                            meta: NodeMeta::default(),
                         },
                         Content::Text {
                             text: "down".into(),
-                            style: ContentStyle::default(),
+                            meta: NodeMeta::default(),
                         },
                     ],
                 },
@@ -1636,24 +1932,25 @@ margin={top=7}
     #[test]
     fn content_layout_clips_overflow_at_right_and_bottom() {
         let content = Content::Column {
+            meta: NodeMeta::default(),
             gap: Some(2),
             align: None,
             children: vec![
                 Content::Text {
                     text: "a".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
                 Content::Text {
                     text: "b".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
                 Content::Text {
                     text: "c".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
                 Content::Text {
                     text: "d".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
             ],
         };
@@ -1683,7 +1980,7 @@ margin={top=7}
         let narrow = layout_content(
             &Content::Text {
                 text: "long".into(),
-                style: ContentStyle::default(),
+                meta: NodeMeta::default(),
             },
             &[ContentMetrics {
                 width: 100.0,
@@ -1695,5 +1992,247 @@ margin={top=7}
         );
         assert_eq!(narrow[0].width, 60.0);
         assert_eq!(narrow[0].x, 0.0);
+    }
+
+    #[test]
+    fn styled_node_tree_validates_ids_actions_styles_and_duplicates() {
+        let content = Content::Column {
+            meta: NodeMeta {
+                id: Some("body".into()),
+                style: Style {
+                    background: Some("#111111".into()),
+                    padding: Some(Insets::Uniform(4)),
+                    height: Some(20),
+                    ..Default::default()
+                },
+                states: BTreeMap::from([(
+                    "hover".into(),
+                    Style {
+                        border: Some(Border {
+                            color: "#abcdef".into(),
+                            width: 1,
+                        }),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+            gap: Some(2),
+            align: None,
+            children: vec![Content::Text {
+                meta: NodeMeta {
+                    id: Some("label".into()),
+                    action: Some("open".into()),
+                    style: Style {
+                        foreground: Some("#ffffff".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                text: "hello".into(),
+            }],
+        };
+        validate_content(&content).unwrap();
+        let ids = content_node_ids(&content);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("body") && ids.contains("label"));
+
+        let mut duplicate = content.clone();
+        if let Content::Column { children, .. } = &mut duplicate {
+            children.push(Content::Text {
+                meta: NodeMeta {
+                    id: Some("label".into()),
+                    ..Default::default()
+                },
+                text: "duplicate".into(),
+            });
+        }
+        assert!(matches!(
+            validate_content(&duplicate),
+            Err(Error::Style(message)) if message.contains("duplicate node id")
+        ));
+
+        let bad_style = Content::Text {
+            meta: NodeMeta {
+                style: Style {
+                    height: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            text: "x".into(),
+        };
+        assert!(matches!(validate_content(&bad_style), Err(Error::Style(_))));
+
+        let empty_id = Content::Text {
+            meta: NodeMeta {
+                id: Some("   ".into()),
+                ..Default::default()
+            },
+            text: "x".into(),
+        };
+        assert!(matches!(validate_content(&empty_id), Err(Error::Style(_))));
+    }
+
+    #[test]
+    fn node_and_popup_style_cascades_inherit_parent_and_apply_user_overrides() {
+        let config: Config = toml::from_str(
+            r#"packages=[]
+[items."demo.widget".nodes.label.style]
+foreground='#abcdef'
+[items."demo.widget".nodes.label.states.hover.style]
+background='#111111'
+[items."demo.widget".popup.style]
+background='#202020'
+[items."demo.widget".popup.nodes.title.style]
+foreground='#fedcba'
+"#,
+        )
+        .unwrap();
+        let mut item = item();
+        item.content = Content::Column {
+            meta: NodeMeta {
+                id: Some("body".into()),
+                style: Style {
+                    background: Some("#222222".into()),
+                    padding: Some(Insets::Uniform(3)),
+                    height: Some(30),
+                    ..Default::default()
+                },
+                states: BTreeMap::from([(
+                    "pressed".into(),
+                    Style {
+                        foreground: Some("#999999".into()),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+            gap: Some(1),
+            align: None,
+            children: vec![Content::Text {
+                meta: NodeMeta {
+                    id: Some("label".into()),
+                    action: Some("go".into()),
+                    style: Style {
+                        foreground: Some("#000000".into()),
+                        ..Default::default()
+                    },
+                    states: BTreeMap::from([
+                        (
+                            "hover".into(),
+                            Style {
+                                background: Some("#333333".into()),
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            "error".into(),
+                            Style {
+                                foreground: Some("#ff0000".into()),
+                                ..Default::default()
+                            },
+                        ),
+                    ]),
+                    state: Some("error".into()),
+                },
+                text: "hi".into(),
+            }],
+        };
+        let item_config = config.items.get("demo.widget").unwrap();
+        let base = resolve_style(&config, "demo.widget", &item, &[]).unwrap();
+        let tree =
+            resolve_content_styles(&base, &item.content, &item_config.nodes, &["hover"]).unwrap();
+        assert_eq!(tree.style.background.as_deref(), Some("#222222"));
+        assert_eq!(tree.style.padding_left, 3);
+        assert_eq!(tree.style.height, Some(30));
+        let label = &tree.children[0].style;
+        assert_eq!(label.foreground, "#abcdef");
+        assert_eq!(label.background.as_deref(), Some("#111111"));
+        assert_eq!(label.padding_left, 3);
+
+        item.popup = Some(Popup {
+            trigger: PopupTrigger::Click,
+            placement: PopupPlacement::Above,
+            content: Content::Text {
+                meta: NodeMeta {
+                    id: Some("title".into()),
+                    style: Style {
+                        foreground: Some("#111111".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                text: "Song".into(),
+            },
+            style: Style {
+                background: Some("#303030".into()),
+                padding: Some(Insets::Uniform(6)),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let popup_root = resolve_popup_style(&config, "demo.widget", &item, &[]).unwrap();
+        assert_eq!(popup_root.background.as_deref(), Some("#202020"));
+        assert_eq!(popup_root.padding_left, 6);
+        let popup = item.popup.as_ref().unwrap();
+        let popup_config = item_config.popup.as_ref().unwrap();
+        let popup_tree =
+            resolve_content_styles(&popup_root, &popup.content, &popup_config.nodes, &[]).unwrap();
+        assert_eq!(popup_tree.style.foreground, "#fedcba");
+    }
+
+    #[test]
+    fn popup_validation_rejects_invalid_styles_and_duplicate_node_ids() {
+        let valid = Popup {
+            trigger: PopupTrigger::Hover,
+            placement: PopupPlacement::Below,
+            content: Content::Text {
+                meta: NodeMeta {
+                    id: Some("title".into()),
+                    ..Default::default()
+                },
+                text: "Song".into(),
+            },
+            style: Style {
+                background: Some("#202020".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        validate_popup(&valid).unwrap();
+        let duplicate = Popup {
+            content: Content::Column {
+                meta: NodeMeta::default(),
+                gap: None,
+                align: None,
+                children: vec![
+                    Content::Text {
+                        meta: NodeMeta {
+                            id: Some("same".into()),
+                            ..Default::default()
+                        },
+                        text: "one".into(),
+                    },
+                    Content::Text {
+                        meta: NodeMeta {
+                            id: Some("same".into()),
+                            ..Default::default()
+                        },
+                        text: "two".into(),
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+        assert!(matches!(validate_popup(&duplicate), Err(Error::Style(_))));
+        let bad_style = Popup {
+            style: Style {
+                foreground: Some("red".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(validate_popup(&bad_style), Err(Error::Style(_))));
     }
 }

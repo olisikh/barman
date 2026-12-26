@@ -514,6 +514,11 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
         if let Err(error) = barman_core::validate_content(&item.content) {
             return Err(decl(package, format!("item `{}` {error}", item.id)));
         }
+        if let Some(popup) = &item.popup {
+            if let Err(error) = barman_core::validate_popup(popup) {
+                return Err(decl(package, format!("item `{}` popup {error}", item.id)));
+            }
+        }
         for (state, style) in &item.states {
             if let Err(error) = barman_core::validate_style(style) {
                 return Err(decl(
@@ -561,6 +566,14 @@ fn validate_updates(
         if let Some(content) = &item.content {
             if let Err(error) = barman_core::validate_content(content) {
                 return Err(decl(package, format!("event update `{}` {error}", item.id)));
+            }
+        }
+        if let Some(popup) = &item.popup {
+            if let Err(error) = barman_core::validate_popup(popup) {
+                return Err(decl(
+                    package,
+                    format!("event update `{}` popup {error}", item.id),
+                ));
             }
         }
         for (field, color) in [
@@ -650,6 +663,9 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
             }
             if update.menu.is_some() {
                 existing.menu = update.menu;
+            }
+            if update.popup.is_some() {
+                existing.popup = update.popup;
             }
         } else {
             previous.push(update);
@@ -996,7 +1012,7 @@ mod tests {
     fn text_content(text: &str) -> barman_core::Content {
         barman_core::Content::Text {
             text: text.into(),
-            style: Default::default(),
+            meta: barman_core::NodeMeta::default(),
         }
     }
 
@@ -1186,7 +1202,7 @@ mod tests {
             r.items[0].content,
             barman_core::Content::Text {
                 text: "hello".into(),
-                style: Default::default()
+                meta: Default::default()
             }
         );
         assert_eq!(
@@ -1247,6 +1263,7 @@ mod tests {
                 children,
                 gap,
                 align,
+                ..
             } => {
                 assert_eq!(*gap, Some(1));
                 assert_eq!(*align, Some(barman_core::ContentAlign::Center));
@@ -1256,8 +1273,8 @@ mod tests {
                         assert_eq!(*gap, Some(2));
                         assert!(matches!(
                             &children[1],
-                            barman_core::Content::Text { style, .. }
-                                if style.foreground.as_deref() == Some("#ff0000")
+                            barman_core::Content::Text { meta, .. }
+                                if meta.style.foreground.as_deref() == Some("#ff0000")
                         ));
                     }
                     other => panic!("unexpected first child: {other:?}"),
@@ -1271,6 +1288,129 @@ mod tests {
             other => panic!("unexpected replacement: {other:?}"),
         }
         let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn styled_nodes_and_popups_parse_validate_and_replace() {
+        let p = package(
+            r#"return {
+                items = {{
+                    id = 'widget',
+                    content = {
+                        type = 'column',
+                        id = 'body',
+                        style = { background = '#111111', padding = 4 },
+                        children = {
+                            {
+                                type = 'text',
+                                id = 'label',
+                                action = 'open',
+                                text = 'hello',
+                                style = { foreground = '#ffffff' },
+                                states = { hover = { background = '#222222' } },
+                            },
+                        },
+                    },
+                    popup = {
+                        trigger = 'hover',
+                        placement = 'below',
+                        style = { background = '#333333' },
+                        content = { type = 'text', id = 'title', text = 'Song' },
+                    },
+                }},
+                on_event = function(e)
+                    if e.type == 'replace' then
+                        return { { id = 'widget', popup = {
+                            trigger = 'click',
+                            content = { type = 'text', id = 'new', text = 'Next' },
+                        } } }
+                    end
+                    return {}
+                end,
+            }"#,
+        );
+        let mut runtime = test_load(&p, None).unwrap();
+        let item = &runtime.items[0];
+        assert_eq!(item.content.meta().id.as_deref(), Some("body"));
+        assert_eq!(
+            item.content.meta().style.background.as_deref(),
+            Some("#111111")
+        );
+        let barman_core::Content::Column { children, .. } = &item.content else {
+            panic!("expected column")
+        };
+        let label = children[0].meta();
+        assert_eq!(label.id.as_deref(), Some("label"));
+        assert_eq!(label.action.as_deref(), Some("open"));
+        assert!(label.states.contains_key("hover"));
+        let popup = item.popup.as_ref().unwrap();
+        assert_eq!(popup.trigger, barman_core::PopupTrigger::Hover);
+        assert_eq!(popup.placement, barman_core::PopupPlacement::Below);
+        assert_eq!(popup.style.background.as_deref(), Some("#333333"));
+        assert_eq!(popup.content.meta().id.as_deref(), Some("title"));
+
+        let replacement = runtime.event(&PluginEvent::from("replace")).unwrap();
+        let updated = replacement[0].popup.as_ref().unwrap();
+        assert_eq!(updated.trigger, barman_core::PopupTrigger::Click);
+        assert_eq!(updated.content.meta().id.as_deref(), Some("new"));
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn invalid_node_and_popup_declarations_are_rejected() {
+        for declaration in [
+            "{ id = 'x', content = { type = 'column', children = { { type = 'text', id = 'same', text = 'a' }, { type = 'text', id = 'same', text = 'b' } } } }",
+            "{ id = 'x', content = { type = 'column', id = '', children = {} } }",
+            "{ id = 'x', content = { type = 'text', id = 'ok', text = 'a', action = '' } }",
+            "{ id = 'x', content = { type = 'text', id = 'ok', text = 'a', style = { height = 0 } } }",
+            "{ id = 'x', popup = { trigger = 'manual', content = { type = 'text', text = 'a' } } }",
+            "{ id = 'x', popup = { content = { type = 'text', id = 'dup', text = 'a' }, style = { foreground = 'red' } } }",
+        ] {
+            let p = package(&format!("return {{ items = {{ {declaration} }} }}"));
+            assert!(test_load(&p, None).is_err(), "should reject {declaration}");
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+
+    #[test]
+    fn invalid_popup_update_is_rejected() {
+        let p = package(
+            r#"return {
+                items = { { id = 'x' } },
+                on_event = function()
+                    return { { id = 'x', popup = { content = { type = 'text', id = 'a', text = 'a' }, style = { background = 'red' } } } }
+                end,
+            }"#,
+        );
+        let mut runtime = test_load(&p, None).unwrap();
+        assert!(runtime.event(&PluginEvent::from("replace")).is_err());
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn popup_updates_replace_the_complete_declaration_when_merged() {
+        let first = barman_core::Popup {
+            trigger: barman_core::PopupTrigger::Hover,
+            ..Default::default()
+        };
+        let second = barman_core::Popup {
+            trigger: barman_core::PopupTrigger::Click,
+            ..Default::default()
+        };
+        let merged = merge_updates(
+            vec![ItemUpdate {
+                id: "a".into(),
+                popup: Some(first),
+                ..empty_update("a")
+            }],
+            vec![ItemUpdate {
+                id: "a".into(),
+                popup: Some(second.clone()),
+                ..empty_update("a")
+            }],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].popup, Some(second));
     }
 
     #[test]
@@ -1326,6 +1466,7 @@ mod tests {
             states: None,
             state: None,
             menu: None,
+            popup: None,
         }
     }
 
@@ -1461,7 +1602,7 @@ mod tests {
             runtime.items[0].content,
             barman_core::Content::Text {
                 text: "user".into(),
-                style: Default::default()
+                meta: Default::default()
             }
         );
         let _ = fs::remove_dir_all(p);

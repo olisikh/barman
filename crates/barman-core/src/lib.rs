@@ -299,6 +299,40 @@ pub enum Position {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupTrigger {
+    #[default]
+    Hover,
+    Click,
+    RightClick,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupPlacement {
+    #[default]
+    Below,
+    Above,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Popup {
+    #[serde(default)]
+    pub trigger: PopupTrigger,
+    #[serde(default)]
+    pub placement: PopupPlacement,
+    #[serde(default)]
+    pub content: Content,
+    #[serde(default, skip_serializing_if = "Style::is_empty")]
+    pub style: Style,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub states: BTreeMap<String, Style>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
@@ -323,6 +357,8 @@ pub struct Item {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub menu: Vec<MenuItemSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup: Option<Popup>,
 }
 fn yes() -> bool {
     true
@@ -357,6 +393,8 @@ pub struct ItemUpdate {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu: Option<Vec<MenuItemSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup: Option<Popup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,22 +662,27 @@ mod tests {
             states: BTreeMap::new(),
             state: None,
             menu: Vec::new(),
+            popup: None,
         }
     }
     #[test]
     fn content_validation_rejects_bad_styles_icons_depth_and_leaf_counts() {
         let content = Content::Column {
+            meta: NodeMeta::default(),
             gap: Some(1),
             align: None,
             children: vec![
                 Content::Text {
                     text: "one".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 },
                 Content::Icon {
                     icon: "●".into(),
-                    style: ContentStyle {
-                        foreground: Some("#ff0000".into()),
+                    meta: NodeMeta {
+                        style: Style {
+                            foreground: Some("#ff0000".into()),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 },
@@ -649,8 +692,11 @@ mod tests {
         assert!(matches!(
             validate_content(&Content::Text {
                 text: "bad".into(),
-                style: ContentStyle {
-                    foreground: Some("red".into()),
+                meta: NodeMeta {
+                    style: Style {
+                        foreground: Some("red".into()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             }),
@@ -662,16 +708,17 @@ mod tests {
                     kind: IconKind::Glyph,
                     value: String::new(),
                 }),
-                style: ContentStyle::default(),
+                meta: NodeMeta::default(),
             }),
             Err(Error::Style(_))
         ));
         let mut deep = Content::Text {
             text: "x".into(),
-            style: ContentStyle::default(),
+            meta: NodeMeta::default(),
         };
         for _ in 0..MAX_CONTENT_DEPTH {
             deep = Content::Row {
+                meta: NodeMeta::default(),
                 gap: None,
                 align: None,
                 children: vec![deep],
@@ -679,12 +726,13 @@ mod tests {
         }
         assert!(matches!(validate_content(&deep), Err(Error::Style(_))));
         let leaves = Content::Column {
+            meta: NodeMeta::default(),
             gap: None,
             align: None,
             children: (0..=MAX_CONTENT_LEAVES)
                 .map(|_| Content::Text {
                     text: "x".into(),
-                    style: ContentStyle::default(),
+                    meta: NodeMeta::default(),
                 })
                 .collect(),
         };

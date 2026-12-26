@@ -439,20 +439,21 @@ mod tests {
                 items: vec![barman_core::Item {
                     id: "stats".into(),
                     content: barman_core::Content::Column {
+                        meta: Default::default(),
                         gap: Some(1),
                         align: None,
                         children: vec![
                             barman_core::Content::Text {
                                 text: "one".into(),
-                                style: Default::default(),
+                                meta: Default::default(),
                             },
                             barman_core::Content::Text {
                                 text: "two".into(),
-                                style: Default::default(),
+                                meta: Default::default(),
                             },
                             barman_core::Content::Text {
                                 text: "three".into(),
-                                style: Default::default(),
+                                meta: Default::default(),
                             },
                         ],
                     },

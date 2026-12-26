@@ -2,8 +2,8 @@
 
 use super::daemon::{Command, HostRuntime, Snapshot};
 use barman_core::{
-    BarConfig, Content, ContentMetrics, ContentStyle, FontSpec, Icon, IconKind, Item, ItemConfig,
-    MenuItemSpec, ResolvedContentStyle, ResolvedStyle, Theme,
+    BarConfig, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig, MenuItemSpec,
+    NodeMeta, ResolvedContentStyle, ResolvedStyle, Theme,
 };
 use std::{
     path::PathBuf,
@@ -908,6 +908,9 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
     if let Some(content) = update.content {
         item.content = content;
     }
+    if let Some(popup) = update.popup {
+        item.popup = Some(popup);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -950,14 +953,8 @@ struct ItemView {
 }
 
 enum LeafRef<'a> {
-    Text {
-        text: &'a str,
-        style: &'a ContentStyle,
-    },
-    Icon {
-        icon: &'a Icon,
-        style: &'a ContentStyle,
-    },
+    Text { text: &'a str, meta: &'a NodeMeta },
+    Icon { icon: &'a Icon, meta: &'a NodeMeta },
 }
 
 fn collect_leaves<'a>(content: &'a Content, out: &mut Vec<LeafRef<'a>>) {
@@ -967,8 +964,8 @@ fn collect_leaves<'a>(content: &'a Content, out: &mut Vec<LeafRef<'a>>) {
                 collect_leaves(child, out);
             }
         }
-        Content::Text { text, style } => out.push(LeafRef::Text { text, style }),
-        Content::Icon { icon, style } => out.push(LeafRef::Icon { icon, style }),
+        Content::Text { text, meta } => out.push(LeafRef::Text { text, meta }),
+        Content::Icon { icon, meta } => out.push(LeafRef::Icon { icon, meta }),
     }
 }
 
@@ -1069,7 +1066,7 @@ unsafe fn measure_leaf(
     let resolved = barman_core::resolve_content_style(
         item_style,
         Some(match leaf {
-            LeafRef::Text { style, .. } | LeafRef::Icon { style, .. } => style,
+            LeafRef::Text { meta, .. } | LeafRef::Icon { meta, .. } => &meta.style,
         }),
     )
     .map_err(|error| error.to_string())?;
@@ -1522,7 +1519,7 @@ unsafe fn update_item_view(
     let mut styles = Vec::with_capacity(leaves.len());
     for leaf in &leaves {
         let style = match leaf {
-            LeafRef::Text { style, .. } | LeafRef::Icon { style, .. } => style,
+            LeafRef::Text { meta, .. } | LeafRef::Icon { meta, .. } => &meta.style,
         };
         styles.push(
             barman_core::resolve_content_style(resolved, Some(style))
@@ -1879,7 +1876,7 @@ mod tests {
     fn text_content(text: &str) -> Content {
         Content::Text {
             text: text.into(),
-            style: ContentStyle::default(),
+            meta: NodeMeta::default(),
         }
     }
 
@@ -2179,6 +2176,7 @@ mod tests {
             ..Default::default()
         };
         let replacement = Content::Column {
+            meta: Default::default(),
             gap: None,
             align: None,
             children: vec![

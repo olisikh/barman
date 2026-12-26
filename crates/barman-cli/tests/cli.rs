@@ -932,3 +932,119 @@ fn collection_package_config_check_resolves_selected_local_plugins() {
         String::from_utf8_lossy(&mismatch.stderr)
     );
 }
+
+#[test]
+fn config_check_validates_styled_node_and_popup_overrides_and_view_serializes_them() {
+    let root = TempDir::new();
+    let package = root.path().join("styled");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("plugin.toml"),
+        "id='styled'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("init.lua"),
+        r#"return {
+            items = {{
+                id = 'widget',
+                content = {
+                    type = 'column',
+                    id = 'body',
+                    style = { background = '#111111', padding = 4 },
+                    states = { pressed = { background = '#222222' } },
+                    state = 'pressed',
+                    children = {
+                        {
+                            type = 'text',
+                            id = 'label',
+                            action = 'open',
+                            text = 'hello',
+                            style = { foreground = '#ffffff' },
+                            states = { hover = { background = '#222222' } },
+                        },
+                    },
+                },
+                popup = {
+                    trigger = 'hover',
+                    placement = 'below',
+                    style = { background = '#333333' },
+                    content = { type = 'text', id = 'title', text = 'Song' },
+                },
+            }},
+        }"#,
+    )
+    .unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "packages = [{:?}]\n[layout]\nright = [\"styled.widget\"]\n[items.\"styled.widget\".style]\nforeground = '#abcdef'\n[items.\"styled.widget\".nodes.label.style]\nforeground = '#123456'\n[items.\"styled.widget\".popup.style]\nbackground = '#202020'\n[items.\"styled.widget\".popup.nodes.title.style]\nforeground = '#fedcba'\n",
+            package.display().to_string()
+        ),
+    )
+    .unwrap();
+    let checked = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let viewed = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args([
+            "config",
+            "view",
+            "--effective",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        viewed.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&viewed.stdout),
+        String::from_utf8_lossy(&viewed.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&viewed.stdout).unwrap();
+    let item = &report["packages"][0]["items"][0];
+    assert_eq!(item["content"]["id"], "body");
+    assert_eq!(item["content"]["style"]["background"], "#111111");
+    assert_eq!(
+        item["content"]["states"]["pressed"]["background"],
+        "#222222"
+    );
+    assert_eq!(item["content"]["state"], "pressed");
+    assert_eq!(item["content"]["children"][0]["id"], "label");
+    assert_eq!(item["content"]["children"][0]["action"], "open");
+    assert_eq!(item["popup"]["trigger"], "hover");
+    assert_eq!(item["popup"]["content"]["id"], "title");
+
+    fs::write(
+        &config,
+        format!(
+            "packages = [{:?}]\n[items.\"styled.widget\".nodes.missing.style]\nforeground = '#ffffff'\n[items.\"styled.widget\".popup.nodes.missing.style]\nforeground = '#ffffff'\n",
+            package.display().to_string()
+        ),
+    )
+    .unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("does not match a content node"), "{stderr}");
+    assert!(
+        stderr.contains("does not match a popup content node"),
+        "{stderr}"
+    );
+}

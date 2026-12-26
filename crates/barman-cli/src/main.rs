@@ -698,12 +698,14 @@ fn inspect_config_with_paths(
         }
     }
     for (key, item_config) in &config.items {
+        let matching_item = all_items
+            .iter()
+            .find(|(plugin, item)| item.qualified_id(plugin) == *key)
+            .map(|(_, item)| item);
         if !package_failed
             && manifests_available
             && !config.layered_defaults.items.contains(key)
-            && !all_items
-                .iter()
-                .any(|(plugin, item)| item.qualified_id(plugin) == *key)
+            && matching_item.is_none()
         {
             configuration_errors.push(format!(
                 "item configuration `{key}` does not match a configured item"
@@ -715,6 +717,46 @@ fn inspect_config_with_paths(
         for (state, state_config) in &item_config.states {
             if let Err(error) = barman_core::validate_style(&state_config.style) {
                 configuration_errors.push(format!("item `{key}` state `{state}`: {error}"));
+            }
+        }
+        for (node_id, node_config) in &item_config.nodes {
+            if let Err(error) = barman_core::validate_node_config(node_config) {
+                configuration_errors.push(format!("item `{key}` node `{node_id}`: {error}"));
+            }
+            if let Some(item) = matching_item {
+                if !barman_core::content_node_ids(&item.content).contains(node_id) {
+                    configuration_errors.push(format!(
+                        "item `{key}` node `{node_id}` does not match a content node"
+                    ));
+                }
+            }
+        }
+        if let Some(popup_config) = &item_config.popup {
+            if let Err(error) = barman_core::validate_popup_config(popup_config) {
+                configuration_errors.push(format!("item `{key}` popup: {error}"));
+            }
+            for (node_id, node_config) in &popup_config.nodes {
+                if let Err(error) = barman_core::validate_node_config(node_config) {
+                    configuration_errors
+                        .push(format!("item `{key}` popup node `{node_id}`: {error}"));
+                }
+            }
+            if let Some(item) = matching_item {
+                match &item.popup {
+                    Some(popup) => {
+                        let ids = barman_core::content_node_ids(&popup.content);
+                        for node_id in popup_config.nodes.keys() {
+                            if !ids.contains(node_id) {
+                                configuration_errors.push(format!(
+                                    "item `{key}` popup node `{node_id}` does not match a popup content node"
+                                ));
+                            }
+                        }
+                    }
+                    None => configuration_errors.push(format!(
+                        "item `{key}` popup configuration does not match a configured popup"
+                    )),
+                }
             }
         }
     }
@@ -875,7 +917,7 @@ mod tests {
             position,
             content: barman_core::Content::Text {
                 text: id.into(),
-                style: Default::default(),
+                meta: Default::default(),
             },
             visible: true,
             padding: 0,

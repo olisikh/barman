@@ -109,7 +109,7 @@ Outstanding daily-use and hardening work:
 - Measure startup, idle resource use, and visible update latency with realistic plugins.
 - Exercise live broken-Git-pin recovery, failed-source/invalid-manifest recovery, and reload failure paths; decide whether partial reload is useful.
 - Verify the nix-darwin `services.barman.updatePluginsOnRebuild` activation path with the option enabled; currently only evaluated scripts/ShellCheck are verified.
-- Verify TCC approval survives a real rebuild and the app bundle keeps its identity. The inherited Rust minimum is 1.85 and the locked macOS build is part of CI; test it on Intel when an Intel runner is available.
+- Verify TCC approval survives a real rebuild and the app bundle keeps its identity. The inherited Rust minimum is 1.85; run the locked build on that toolchain and use the repository’s [macOS checks](rust-style.md). Intel verification remains open.
 - Document installation, configuration, plugin creation, troubleshooting, and the trusted-plugin model; select and enforce a minimum macOS version.
 
 **Done when:** the user can disable SketchyBar and use Barman for an agreed basic setup, restart and log back in reliably, and recover from a broken plugin or config without losing the whole bar.

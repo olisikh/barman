@@ -78,6 +78,8 @@ services.barman.defaults = {
 };
 ```
 
+`services.barman.displays` selects which displays receive the bar: `"all"` (default, one bar per connected display) or `"active"` (only the display containing the key window). The module writes it as `bar.displays` into the generated defaults layer when a seed is emitted and it takes precedence over `defaults.bar.displays`.
+
 Set `services.barman.updatePluginsOnRebuild = true;` to update Git plugins during activation. It is disabled by default. After the LaunchAgent is restarted, activation waits for the new host (up to 20 seconds) and runs `barman plugin update --config <configFile>` as the primary user. If the service was not loaded, the update runs offline; if the update fails or the host does not become ready, activation prints a warning and leaves the rebuild successful with existing plugin pins intact.
 
 ## Docs

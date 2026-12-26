@@ -14,11 +14,21 @@ let
   barmanPath = lib.makeBinPath [ cfg.package pkgs.git ];
   appExecutable = "${cfg.package}/Applications/Barman.app/Contents/MacOS/barman";
   tomlFormat = pkgs.formats.toml { };
+  seedDefaults =
+    if cfg.defaults == { } && cfg.displays == "all" then
+      { }
+    else
+      cfg.defaults
+      // {
+        bar = (cfg.defaults.bar or { }) // {
+          displays = cfg.displays;
+        };
+      };
   seed =
-    if cfg.defaults == { } then
+    if seedDefaults == { } then
       null
     else
-      tomlFormat.generate "barman-default.toml" cfg.defaults;
+      tomlFormat.generate "barman-default.toml" seedDefaults;
 in
 {
   options.services.barman = {
@@ -50,6 +60,20 @@ in
         TOML defaults installed as default.toml beside configFile. Barman
         merges its user config.toml over this file; CLI changes continue to
         edit config.toml and are not overwritten by this seed.
+      '';
+    };
+
+    displays = lib.mkOption {
+      type = lib.types.enum [
+        "all"
+        "active"
+      ];
+      default = "all";
+      description = ''
+        Which displays receive the bar: "all" connected displays or only the
+        "active" display containing the key window. Written as bar.displays
+        into the generated defaults layer when a seed is emitted; this option
+        takes precedence over defaults.bar.displays. Defaults to "all".
       '';
     };
 

@@ -30,9 +30,10 @@ height = 30
 padding = 10
 background = "#20242a"
 foreground = "#f0f0f0"
+displays = "all"
 ```
 
-Defaults are 26 points high, 8 points of horizontal padding, `#1e1e1e` background and `#ffffff` foreground. Height must be 1–512 points; padding must be at most 256 points. Colors accept `#RRGGBB` or `#RRGGBBAA`; the alpha byte is composited by AppKit and makes the window non-opaque when the bar background is translucent. Item `foreground`, `background` and nonzero `padding` override these defaults.
+Defaults are 26 points high, 8 points of horizontal padding, `#1e1e1e` background, `#ffffff` foreground and `displays = "all"`. `displays` accepts `"all"` (one bar on every connected display; default) or `"active"` (one bar only on the active display containing the key window, using public `NSScreen.mainScreen`, with fallback to the primary display). Unknown values are rejected. In `"active"` mode, switching the active display moves the bar, closes open popups, clears hover/press state, and keeps per-display item scoping such as `spaceman-workspaces` aligned with the new display. Height must be 1–512 points; padding must be at most 256 points. Colors accept `#RRGGBB` or `#RRGGBBAA`; the alpha byte is composited by AppKit and makes the window non-opaque when the bar background is translucent. Item `foreground`, `background` and nonzero `padding` override these defaults.
 
 The host keeps the usual left/center/right edge and center anchors when measured group widths fit without overlap. If groups overlap or exceed usable width after horizontal padding, it assigns equal contiguous bands to non-empty groups in left/center/right order. Content is clipped to its band: an oversized item is clipped to remaining width and later items in that group are omitted. Normal placement is unchanged when groups fit. Item and row widths/heights are measured with AppKit fonts/icons. The host emits timer events and applies partial item updates live. In an explicit layout, membership and order come only from the arrays; visibility updates still hide listed items.
 

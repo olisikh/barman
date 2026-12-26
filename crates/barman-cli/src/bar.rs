@@ -7,8 +7,8 @@ use crate::images::{
 };
 use crate::popup::{compute_popup_frame, Rect, POPUP_GAP};
 use barman_core::{
-    BarConfig, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig, MenuItemSpec,
-    NodeLayout, PopupTrigger, ResolvedContentNode, ResolvedStyle, Theme,
+    BarConfig, BarDisplays, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig,
+    MenuItemSpec, NodeLayout, PopupTrigger, ResolvedContentNode, ResolvedStyle, Theme,
 };
 use std::{
     path::PathBuf,
@@ -331,7 +331,7 @@ pub fn run_host(
             })
             .collect();
         let mut images = ImageService::new();
-        let screens = current_screens(mtm);
+        let screens = current_screens(mtm, bar.displays);
         if screens.is_empty() {
             return Err("AppKit did not report any screens".into());
         }
@@ -378,7 +378,7 @@ pub fn run_host(
             if std::time::Instant::now() >= next_screen_check {
                 next_screen_check =
                     std::time::Instant::now() + std::time::Duration::from_millis(250);
-                let screens = current_screens(mtm);
+                let screens = current_screens(mtm, bar.displays);
                 if screen_configuration_changed(&surfaces, &screens) {
                     close_popup(
                         &mut open_popup,
@@ -544,6 +544,7 @@ pub fn run_host(
                     &snapshot,
                     &config_path,
                 );
+                next_screen_check = std::time::Instant::now();
                 let _ = reply.send(Ok(()));
             }
             if publication_finished && (stop_after_publication || !deferred_stops.is_empty()) {
@@ -1069,7 +1070,21 @@ fn rect_equal(left: NSRect, right: NSRect) -> bool {
         && left.size.height == right.size.height
 }
 
-fn current_screens(mtm: MainThreadMarker) -> Vec<BarScreen> {
+fn select_screens(
+    all: Vec<BarScreen>,
+    active: Option<BarScreen>,
+    displays: BarDisplays,
+) -> Vec<BarScreen> {
+    match displays {
+        BarDisplays::All => all,
+        BarDisplays::Active => active
+            .or_else(|| all.first().cloned())
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn current_screens(mtm: MainThreadMarker, displays: BarDisplays) -> Vec<BarScreen> {
     let mut screens: Vec<BarScreen> = NSScreen::screens(mtm)
         .iter()
         .map(|screen| BarScreen {
@@ -1087,7 +1102,11 @@ fn current_screens(mtm: MainThreadMarker) -> Vec<BarScreen> {
             .then(left.frame.size.height.total_cmp(&right.frame.size.height))
             .then(left.display_name.cmp(&right.display_name))
     });
-    screens
+    let active = NSScreen::mainScreen(mtm).map(|screen| BarScreen {
+        frame: screen.frame(),
+        display_name: screen.localizedName().to_string(),
+    });
+    select_screens(screens, active, displays)
 }
 
 fn screen_configuration_changed(surfaces: &[BarSurface], screens: &[BarScreen]) -> bool {
@@ -3479,6 +3498,30 @@ mod tests {
         assert_eq!(main_hit.surface, 1);
         assert_eq!(main_hit.selection.item, "p.a");
         assert!(locate_bar_pointer(&geometries, &items, 30.0, NSPoint::new(20.0, 500.0)).is_none());
+    }
+
+    #[test]
+    fn select_screens_respects_all_and_active_modes() {
+        let main = BarScreen {
+            frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(2560.0, 1440.0)),
+            display_name: "Main".into(),
+        };
+        let secondary = BarScreen {
+            frame: NSRect::new(NSPoint::new(-1920.0, 0.0), NSSize::new(1920.0, 1080.0)),
+            display_name: "Secondary".into(),
+        };
+        let all = vec![secondary.clone(), main.clone()];
+        let all_selected = select_screens(all.clone(), Some(secondary.clone()), BarDisplays::All);
+        assert_eq!(all_selected.len(), 2);
+        assert_eq!(all_selected[0].display_name, "Secondary");
+        assert_eq!(all_selected[1].display_name, "Main");
+        let active_selected =
+            select_screens(all.clone(), Some(secondary.clone()), BarDisplays::Active);
+        assert_eq!(active_selected.len(), 1);
+        assert_eq!(active_selected[0].display_name, "Secondary");
+        let fallback = select_screens(all, None, BarDisplays::Active);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].display_name, "Secondary");
     }
 
     #[test]

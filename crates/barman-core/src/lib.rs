@@ -381,6 +381,41 @@ impl Item {
     }
 }
 
+/// A display update either sets a selector or clears the existing scope.
+/// An omitted update field remains distinct from an explicit `false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayUpdate {
+    Set(String),
+    Clear,
+}
+
+impl Serialize for DisplayUpdate {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Set(selector) => serializer.serialize_str(selector),
+            Self::Clear => serializer.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DisplayUpdate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Selector(String),
+            Clear(bool),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Selector(selector) => Ok(Self::Set(selector)),
+            Wire::Clear(false) => Ok(Self::Clear),
+            Wire::Clear(true) => Err(serde::de::Error::custom(
+                "display must be a selector or false",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemUpdate {
@@ -398,7 +433,7 @@ pub struct ItemUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<String>,
+    pub display: Option<DisplayUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<Style>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

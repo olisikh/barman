@@ -297,6 +297,11 @@ pub fn load_with_cache_root(
         lua_context
             .set("cache_dir", context.cache_dir.to_string_lossy().as_ref())
             .map_err(|e| decl(&manifest.id, e))?;
+        // A plugin can keep using name selectors when the host lacks stable IDs
+        // and the explicit display-scope clearing operation.
+        lua_context
+            .set("display_scope_version", 2)
+            .map_err(|e| decl(&manifest.id, e))?;
         let run_command = lua
             .create_function(|_, command: String| {
                 let output = std::process::Command::new("/bin/sh")
@@ -573,10 +578,7 @@ fn validate_updates(
                 format!("invalid or repeated event update item ID `{}`", item.id),
             ));
         }
-        if item
-            .display
-            .as_deref()
-            .is_some_and(|display| display.trim().is_empty())
+        if matches!(&item.display, Some(barman_core::DisplayUpdate::Set(display)) if display.trim().is_empty())
         {
             return Err(decl(
                 package,
@@ -1639,21 +1641,60 @@ mod tests {
         let mut runtime = test_load(&p, None).unwrap();
         assert_eq!(runtime.items[0].display.as_deref(), Some("Main Display"));
         let updates = runtime.event(&PluginEvent::from("replace")).unwrap();
-        assert_eq!(updates[0].display.as_deref(), Some("Secondary Display"));
+        assert_eq!(
+            updates[0].display,
+            Some(barman_core::DisplayUpdate::Set("Secondary Display".into()))
+        );
         let merged = merge_updates(
             vec![ItemUpdate {
                 id: "x".into(),
-                display: Some("Main Display".into()),
+                display: Some(barman_core::DisplayUpdate::Set("Main Display".into())),
                 ..empty_update("x")
             }],
             vec![ItemUpdate {
                 id: "x".into(),
-                display: Some("Secondary Display".into()),
+                display: Some(barman_core::DisplayUpdate::Set("Secondary Display".into())),
                 ..empty_update("x")
             }],
         );
-        assert_eq!(merged[0].display.as_deref(), Some("Secondary Display"));
+        assert_eq!(
+            merged[0].display,
+            Some(barman_core::DisplayUpdate::Set("Secondary Display".into()))
+        );
         let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn display_scope_can_clear_and_survives_coalescing() {
+        use barman_core::DisplayUpdate::{Clear, Set};
+        let path = package(
+            r#"
+            return {
+                init = function(_, context) assert(context.display_scope_version == 2) end,
+                items = {{ id = 'x', content = { type = 'row' }, display = 'id:77' }},
+                on_event = function(event)
+                    if event.type == 'clear' then return {{id = 'x', display = false}} end
+                    if event.type == 'invalid' then return {{id = 'x', display = true}} end
+                    return {{id = 'x', display = 'id:99'}}
+                end,
+            }
+        "#,
+        );
+        let mut runtime = test_load(&path, None).unwrap();
+        assert_eq!(runtime.items[0].display.as_deref(), Some("id:77"));
+        let set = runtime.event(&"set".into()).unwrap();
+        let clear = runtime.event(&"clear".into()).unwrap();
+        assert_eq!(clear[0].display, Some(Clear));
+        assert_eq!(
+            merge_updates(set.clone(), clear.clone())[0].display,
+            Some(Clear)
+        );
+        assert_eq!(
+            merge_updates(clear, set)[0].display,
+            Some(Set("id:99".into()))
+        );
+        assert!(runtime.event(&"invalid".into()).is_err());
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

@@ -177,13 +177,14 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSAttributedStringNSExtendedStringDrawing,
-    NSBackingStoreType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSImage, NSImageAlignment, NSImageFrameStyle, NSImageScaling,
-    NSImageView, NSLigatureAttributeName, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel,
-    NSScreen, NSStringDrawing, NSStringDrawingOptions, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
+    NSAttributedStringNSExtendedStringDrawing, NSBackingStoreType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageAlignment,
+    NSImageFrameStyle, NSImageScaling, NSImageView, NSLigatureAttributeName, NSMainMenuWindowLevel,
+    NSMenu, NSMenuItem, NSPanel, NSScreen, NSStringDrawing, NSStringDrawingOptions, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowLevel,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedString, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber,
@@ -339,6 +340,7 @@ pub fn run_host(
             &screens,
             mtm,
             height,
+            bar_window_level(&app),
             &bar,
             &theme,
             &item_configs,
@@ -378,6 +380,12 @@ pub fn run_host(
             if std::time::Instant::now() >= next_screen_check {
                 next_screen_check =
                     std::time::Instant::now() + std::time::Duration::from_millis(250);
+                let window_level = bar_window_level(&app);
+                for surface in &surfaces {
+                    if surface.window.level() != window_level {
+                        surface.window.setLevel(window_level);
+                    }
+                }
                 let screens = current_screens(mtm, bar.displays);
                 if screen_configuration_changed(&surfaces, &screens) {
                     close_popup(
@@ -394,6 +402,7 @@ pub fn run_host(
                         &screens,
                         mtm,
                         height,
+                        window_level,
                         &bar,
                         &theme,
                         &item_configs,
@@ -1063,6 +1072,20 @@ fn bar_window_frame(screen_frame: NSRect, height: f64) -> NSRect {
     )
 }
 
+fn bar_window_level_from_options(options: NSApplicationPresentationOptions) -> NSWindowLevel {
+    if options.contains(NSApplicationPresentationOptions::AutoHideMenuBar)
+        || options.contains(NSApplicationPresentationOptions::HideMenuBar)
+    {
+        NSMainMenuWindowLevel - 2
+    } else {
+        NSMainMenuWindowLevel + 1
+    }
+}
+
+fn bar_window_level(app: &NSApplication) -> NSWindowLevel {
+    bar_window_level_from_options(app.currentSystemPresentationOptions())
+}
+
 fn rect_equal(left: NSRect, right: NSRect) -> bool {
     left.origin.x == right.origin.x
         && left.origin.y == right.origin.y
@@ -1124,6 +1147,7 @@ unsafe fn create_bar_surface(
     mtm: MainThreadMarker,
     screen: &BarScreen,
     height: f64,
+    window_level: NSWindowLevel,
     bar: &BarConfig,
     theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
@@ -1140,9 +1164,10 @@ unsafe fn create_bar_surface(
             NSBackingStoreType::Buffered,
             false,
         );
-        // Keep every bar above normal/floating windows but below the macOS menu
-        // bar (and status items), so an auto-hidden menu bar can appear over it.
-        window.setLevel(NSMainMenuWindowLevel - 2);
+        // Stay below an auto-hidden menu bar so it can appear over the bar.
+        // When the macOS menu bar is always visible, sit above it so Barman
+        // remains visible in the top strip instead of being covered by it.
+        window.setLevel(window_level);
         window.setOpaque(color_alpha(&bar.background) == 255);
         window.setHasShadow(false);
         window.setBackgroundColor(Some(&color(&bar.background)));
@@ -1208,6 +1233,7 @@ unsafe fn create_bar_surfaces(
     screens: &[BarScreen],
     mtm: MainThreadMarker,
     height: f64,
+    window_level: NSWindowLevel,
     bar: &BarConfig,
     theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
@@ -1222,6 +1248,7 @@ unsafe fn create_bar_surfaces(
                 mtm,
                 screen,
                 height,
+                window_level,
                 bar,
                 theme,
                 item_configs,
@@ -3498,6 +3525,22 @@ mod tests {
         assert_eq!(main_hit.surface, 1);
         assert_eq!(main_hit.selection.item, "p.a");
         assert!(locate_bar_pointer(&geometries, &items, 30.0, NSPoint::new(20.0, 500.0)).is_none());
+    }
+
+    #[test]
+    fn bar_window_level_tracks_menu_bar_visibility() {
+        assert_eq!(
+            bar_window_level_from_options(NSApplicationPresentationOptions::Default),
+            NSMainMenuWindowLevel + 1
+        );
+        assert_eq!(
+            bar_window_level_from_options(NSApplicationPresentationOptions::AutoHideMenuBar),
+            NSMainMenuWindowLevel - 2
+        );
+        assert_eq!(
+            bar_window_level_from_options(NSApplicationPresentationOptions::HideMenuBar),
+            NSMainMenuWindowLevel - 2
+        );
     }
 
     #[test]

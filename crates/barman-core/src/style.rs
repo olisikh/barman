@@ -1150,16 +1150,18 @@ fn apply_theme(resolved: &mut ResolvedStyle, theme: &Theme) {
 
 pub const MAX_CONTENT_DEPTH: usize = 8;
 pub const MAX_CONTENT_LEAVES: usize = 64;
+pub const MAX_CONTENT_NODES: usize = 256;
 
 pub fn validate_content(content: &Content) -> Result<(), Error> {
     let mut ids = HashSet::new();
-    validate_content_node(content, 1, &mut 0, &mut ids)
+    validate_content_node(content, 1, &mut 0, &mut 0, &mut ids)
 }
 
 fn validate_content_node(
     node: &Content,
     depth: usize,
     leaves: &mut usize,
+    nodes: &mut usize,
     ids: &mut HashSet<String>,
 ) -> Result<(), Error> {
     if depth > MAX_CONTENT_DEPTH {
@@ -1167,11 +1169,17 @@ fn validate_content_node(
             "content nesting exceeds maximum depth {MAX_CONTENT_DEPTH}"
         )));
     }
+    *nodes += 1;
+    if *nodes > MAX_CONTENT_NODES {
+        return Err(Error::Style(format!(
+            "content has more than {MAX_CONTENT_NODES} nodes"
+        )));
+    }
     validate_node_meta(node.meta(), ids)?;
     match node {
         Content::Row { children, .. } | Content::Column { children, .. } => {
             for child in children {
-                validate_content_node(child, depth + 1, leaves, ids)?;
+                validate_content_node(child, depth + 1, leaves, nodes, ids)?;
             }
         }
         Content::Text { .. } => {
@@ -2536,6 +2544,31 @@ margin={top=7}
         );
         assert_eq!(narrow[0].width, 60.0);
         assert_eq!(narrow[0].x, 0.0);
+    }
+
+    #[test]
+    fn content_node_budget_counts_empty_containers() {
+        let row = |count| Content::Row {
+            meta: NodeMeta::default(),
+            gap: None,
+            align: None,
+            children: vec![Content::default(); count],
+        };
+        assert!(validate_content(&row(MAX_CONTENT_NODES - 1)).is_ok());
+        assert!(validate_content(&row(MAX_CONTENT_NODES)).is_err());
+        let nested = format!(
+            "{}{{type='row'}}{}",
+            "{type='row',children=[".repeat(32),
+            "]}".repeat(32)
+        );
+        #[derive(serde::Deserialize)]
+        struct Wrapper {
+            content: Content,
+        }
+        let input = format!("content = {nested}");
+        let decoded = toml::from_str::<Wrapper>(&input)
+            .expect("moderately deep content must decode before validation");
+        assert!(validate_content(&decoded.content).is_err());
     }
 
     #[test]

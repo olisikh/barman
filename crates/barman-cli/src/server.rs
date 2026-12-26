@@ -22,7 +22,15 @@ pub struct ServerStatus {
     pub host_state: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub diagnostics_omitted: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub plugins_omitted: u64,
     pub detail: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug)]
@@ -227,7 +235,15 @@ fn server_status(plist: &Path, runner: &Runner<'_>) -> Result<ServerStatus, Stri
         (true, true, _, false) => "LaunchAgent loaded but Barman host is not responding",
     }
     .to_string();
-    if host_running && !diagnostics.is_empty() {
+    if host_running
+        && (!diagnostics.is_empty()
+            || host
+                .as_ref()
+                .and_then(|v| v.get("diagnostics_omitted"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0)
+    {
         detail.push_str("; host is running with errors");
     }
     Ok(ServerStatus {
@@ -237,18 +253,37 @@ fn server_status(plist: &Path, runner: &Runner<'_>) -> Result<ServerStatus, Stri
         host_running,
         host_state,
         diagnostics,
+        diagnostics_omitted: host
+            .as_ref()
+            .and_then(|v| v.get("diagnostics_omitted"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        plugins_omitted: host
+            .as_ref()
+            .and_then(|v| v.get("plugins_omitted"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
         detail,
     })
 }
 
 fn start_server(options: &Options, runner: &Runner<'_>) -> Result<String, String> {
-    start_server_with_host(
-        options,
-        runner,
-        host_status()?.is_some(),
-        start_direct,
-        || wait_for_launch_agent_ready(&options.plist, runner),
-    )
+    let host = crate::daemon::status_with_timeout(Duration::from_secs(10))?;
+    if let Some(host) = host.as_ref() {
+        let (_, target) = domain_and_target();
+        let launch = launch_agent_status(&options.plist, &target, runner)?;
+        if !launch.installed && !launch.loaded {
+            let pid = host
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("host status has invalid PID")?;
+            wait_for_direct_ready(pid, Duration::from_secs(10), |_| Ok(false))?;
+        }
+    }
+    start_server_with_host(options, runner, host.is_some(), start_direct, || {
+        wait_for_launch_agent_ready(&options.plist, runner)
+    })
 }
 
 fn start_server_with_host(
@@ -395,16 +430,14 @@ fn restart_server_with_host(
 
 fn wait_for_matching_host(
     timeout: Duration,
-    mut inspect: impl FnMut() -> Result<(LaunchAgentStatus, Option<serde_json::Value>), String>,
+    mut inspect: impl FnMut(Duration) -> Result<(LaunchAgentStatus, Option<serde_json::Value>), String>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
-        let (launch, host) = inspect()?;
+        let (launch, host) = inspect(deadline.saturating_duration_since(Instant::now()))?;
         if launch.running {
             if let (Some(expected_pid), Some(host)) = (launch.pid, host.as_ref()) {
-                if host.get("pid").and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(expected_pid))
-                {
+                if host_is_ready(host, expected_pid) && Instant::now() <= deadline {
                     return Ok(());
                 }
             }
@@ -415,14 +448,32 @@ fn wait_for_matching_host(
                 timeout.as_secs()
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
+}
+
+fn host_is_ready(host: &serde_json::Value, pid: u32) -> bool {
+    host.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(pid))
+        && matches!(
+            host.get("state").and_then(|v| v.as_str()),
+            Some("running" | "degraded")
+        )
 }
 
 fn wait_for_launch_agent_ready(plist: &Path, runner: &Runner<'_>) -> Result<(), String> {
     let (_, target) = domain_and_target();
-    wait_for_matching_host(Duration::from_secs(10), || {
-        Ok((launch_agent_status(plist, &target, runner)?, host_status()?))
+    wait_for_matching_host(Duration::from_secs(10), |remaining| {
+        let started = Instant::now();
+        let launch = launch_agent_status(plist, &target, runner)?;
+        let remaining = remaining.saturating_sub(started.elapsed());
+        let host = if remaining.is_zero() {
+            None
+        } else {
+            crate::daemon::status_with_timeout(remaining).ok().flatten()
+        };
+        Ok((launch, host))
     })
 }
 
@@ -533,11 +584,7 @@ fn host_lock_is_released() -> Result<bool, String> {
 }
 
 fn host_status() -> Result<Option<serde_json::Value>, String> {
-    match crate::daemon::request("status") {
-        Ok(status) => Ok(Some(status)),
-        Err(error) if error.starts_with("cannot connect to Barman:") => Ok(None),
-        Err(error) => Err(error),
-    }
+    crate::daemon::status_with_timeout(Duration::from_secs(3))
 }
 
 fn start_direct(config: Option<&Path>) -> Result<String, String> {
@@ -579,24 +626,49 @@ fn start_direct(config: Option<&Path>) -> Result<String, String> {
         .process_group(0)
         .spawn()
         .map_err(|error| format!("start Barman server process: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if host_status()?.is_some() {
-            let pid = child.id();
-            drop(child);
-            return Ok(format!("Barman server started directly (pid {pid})"));
-        }
-        if let Some(exit) = child
+    let pid = child.id();
+    let result = wait_for_direct_ready(pid, Duration::from_secs(10), |_| {
+        child
             .try_wait()
-            .map_err(|error| format!("check Barman server startup: {error}"))?
-        {
-            return Err(format!("Barman server exited during startup: {exit}"));
+            .map(|exit| exit.is_some())
+            .map_err(|error| format!("check Barman server startup: {error}"))
+    });
+    match result {
+        Ok(()) => Ok(format!("Barman server started directly (pid {pid})")),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err("Barman server did not become ready within 10 seconds".into())
+}
+
+fn wait_for_direct_ready(
+    pid: u32,
+    timeout: Duration,
+    mut exited: impl FnMut(u32) -> Result<bool, String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if exited(pid)? {
+            return Err("Barman server exited during startup".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Barman server did not become ready within {} seconds",
+                timeout.as_secs()
+            ));
+        }
+        if let Ok(Some(host)) = crate::daemon::status_with_timeout(remaining) {
+            if host_is_ready(&host, pid) && Instant::now() <= deadline {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
 }
 
 fn execute_checked(runner: &Runner<'_>, arguments: Vec<String>) -> Result<(), String> {
@@ -669,6 +741,34 @@ mod tests {
             stdout: String::new(),
             stderr: text.into(),
         }
+    }
+
+    #[test]
+    fn readiness_requires_ready_state_and_expected_pid() {
+        for state in ["starting", "", "unknown"] {
+            assert!(!host_is_ready(
+                &serde_json::json!({"pid": 42, "state": state}),
+                42
+            ));
+        }
+        assert!(!host_is_ready(
+            &serde_json::json!({"pid": 43, "state": "running"}),
+            42
+        ));
+        assert!(!host_is_ready(&serde_json::json!({"pid": 42}), 42));
+        for state in ["running", "degraded"] {
+            assert!(host_is_ready(
+                &serde_json::json!({"pid": 42, "state": state}),
+                42
+            ));
+        }
+        let calls = std::cell::Cell::new(0);
+        wait_for_matching_host(Duration::from_secs(1), |_| {
+            let n = calls.get(); calls.set(n + 1);
+            Ok((LaunchAgentStatus { installed: true, loaded: true, running: true, pid: Some(42) },
+                Some(serde_json::json!({"pid": 42, "state": if n == 0 { "starting" } else { "degraded" }}))))
+        }).unwrap();
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -774,7 +874,7 @@ mod tests {
 
     #[test]
     fn launch_agent_start_requires_matching_ipc_pid_and_reports_readiness_failure() {
-        let wrong_pid = wait_for_matching_host(Duration::ZERO, || {
+        let wrong_pid = wait_for_matching_host(Duration::ZERO, |_| {
             Ok((
                 LaunchAgentStatus {
                     installed: true,

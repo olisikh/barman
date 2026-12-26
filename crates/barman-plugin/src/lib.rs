@@ -699,6 +699,10 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
 
 enum Command {
     Event(PluginEvent),
+    SyncEvent(
+        PluginEvent,
+        std::sync::mpsc::Sender<Result<Vec<ItemUpdate>, String>>,
+    ),
     Shutdown(Option<std::sync::mpsc::Sender<Result<(), String>>>),
 }
 
@@ -755,6 +759,7 @@ pub struct PluginHandle {
     commands: std::sync::mpsc::SyncSender<Command>,
     animation_queued: std::sync::Arc<std::sync::atomic::AtomicBool>,
     event_result: EventResult,
+    discard_on_disconnect: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl PluginHandle {
@@ -776,20 +781,44 @@ impl PluginHandle {
 
     /// Synchronous convenience for headless callers/tests; never use on the UI thread.
     pub fn event(&self, event: impl Into<PluginEvent>) -> Result<Vec<ItemUpdate>, String> {
-        if !self.try_event(event)? {
-            return Err(format!("plugin `{}` event queue is full", self.manifest.id));
+        self.event_with_timeout(event.into(), std::time::Duration::from_secs(30))
+    }
+
+    fn event_with_timeout(
+        &self,
+        event: PluginEvent,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<ItemUpdate>, String> {
+        let (reply, result) = std::sync::mpsc::channel();
+        match self.commands.try_send(Command::SyncEvent(event, reply)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                return Err(format!("plugin `{}` event queue is full", self.manifest.id))
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err(format!("plugin `{}` worker stopped", self.manifest.id))
+            }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if let Some(result) = self.take_event_result() {
-                return result;
+        match result.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(format!("plugin `{}` event timed out", self.manifest.id))
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(format!("plugin `{}` event timed out", self.manifest.id));
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(format!("plugin `{}` worker stopped", self.manifest.id))
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+
+    /// Discard an unpublished, idle candidate without invoking its shutdown hook.
+    /// Never use this for an active handle; queued callbacks are not cancelled.
+    /// The worker is detached and exits after the command channel closes.
+    pub fn discard_unpublished(mut self) {
+        self.discard_on_disconnect
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.worker.take();
+    }
+
     pub fn shutdown(&mut self) -> Result<(), String> {
         if self.worker.is_none() {
             return Ok(());
@@ -836,92 +865,111 @@ pub fn load_parallel_with_cache_root(
     workers: usize,
     cache_root: &Path,
 ) -> Vec<Result<PluginHandle, PluginError>> {
-    let workers = workers.max(1);
+    let workers = workers.clamp(1, MAX_OUTSTANDING_STARTUPS);
     let cache_root = cache_root.to_path_buf();
     let mut output = Vec::with_capacity(inputs.len());
     let startup_gate = process_startup_gate();
-    for batch in inputs.chunks(workers) {
-        let started: Vec<_> = batch
-            .iter()
-            .map(|(path, settings)| {
-                let Some(permit) = acquire_startup_permit(&startup_gate) else {
-                    return Err(PluginError::Declaration {
-                        package: "<startup>".into(),
-                        message: format!(
-                            "refusing startup: {MAX_OUTSTANDING_STARTUPS} previous plugin startup workers remain blocked"
-                        ),
-                    });
-                };
-                let path = path.clone();
-                let settings = settings.clone();
-                let cache_root = cache_root.clone();
-                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-                let (command_tx, command_rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
-                let animation_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let worker_animation_queued = animation_queued.clone();
-                let event_result: EventResult = std::sync::Arc::default();
-                let worker_result = event_result.clone();
-                let worker = std::thread::spawn(move || {
-                    let loaded = load_with_cache_root(&path, settings.as_ref(), &cache_root);
-                    // The gate bounds abandoned startup calls, not healthy plugin
-                    // workers which have completed initialization.
-                    drop(permit);
-                    match loaded {
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(error));
+    let mut inputs = inputs.into_iter().peekable();
+    while inputs.peek().is_some() {
+        let mut started = Vec::new();
+        while started.len() < workers && inputs.peek().is_some() {
+            let Some(permit) = acquire_startup_permit(&startup_gate) else {
+                break;
+            };
+            let Some((path, settings)) = inputs.next() else {
+                break;
+            };
+            let cache_root = cache_root.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (command_tx, command_rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+            let animation_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker_animation_queued = animation_queued.clone();
+            let event_result: EventResult = std::sync::Arc::default();
+            let worker_result = event_result.clone();
+            let discard_on_disconnect =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker_discard = std::sync::Arc::clone(&discard_on_disconnect);
+            let worker = std::thread::spawn(move || {
+                let loaded = load_with_cache_root(&path, settings.as_ref(), &cache_root);
+                // The gate bounds abandoned startup calls, not healthy plugin
+                // workers which have completed initialization.
+                drop(permit);
+                match loaded {
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                    Ok(mut runtime) => {
+                        if ready_tx
+                            .send(Ok((runtime.manifest.clone(), runtime.items.clone())))
+                            .is_err()
+                        {
+                            return;
                         }
-                        Ok(mut runtime) => {
-                            if ready_tx
-                                .send(Ok((runtime.manifest.clone(), runtime.items.clone())))
-                                .is_err()
-                            {
-                                return;
-                            }
-                            while let Ok(command) = command_rx.recv() {
-                                match command {
-                                    Command::Event(event) => {
-                                        mark_event_dequeued(&event, &worker_animation_queued);
-                                        let result = runtime.event(&event).map_err(|e| e.to_string());
-                                        let failed = result.is_err();
-                                        if let Ok(mut slot) = worker_result.lock() {
-                                            let previous = slot.take();
-                                            *slot = Some(match (previous, result) {
-                                                (Some(Ok(previous)), Ok(next)) => {
-                                                    Ok(merge_updates(previous, next))
-                                                }
-                                                (Some(Err(error)), _) => Err(error),
-                                                (_, Err(error)) => Err(error),
-                                                (None, Ok(updates)) => Ok(updates),
-                                            });
-                                        }
-                                        if failed {
-                                            break;
-                                        }
+                        while let Ok(command) = command_rx.recv() {
+                            match command {
+                                Command::Event(event) => {
+                                    mark_event_dequeued(&event, &worker_animation_queued);
+                                    let result = runtime.event(&event).map_err(|e| e.to_string());
+                                    let failed = result.is_err();
+                                    if let Ok(mut slot) = worker_result.lock() {
+                                        let previous = slot.take();
+                                        *slot = Some(match (previous, result) {
+                                            (Some(Ok(previous)), Ok(next)) => {
+                                                Ok(merge_updates(previous, next))
+                                            }
+                                            (Some(Err(error)), _) => Err(error),
+                                            (_, Err(error)) => Err(error),
+                                            (None, Ok(updates)) => Ok(updates),
+                                        });
                                     }
-                                    Command::Shutdown(reply) => {
-                                        let result = runtime.shutdown().map_err(|e| e.to_string());
-                                        if let Some(reply) = reply {
-                                            let _ = reply.send(result);
-                                        }
+                                    if failed {
                                         break;
                                     }
                                 }
+                                Command::SyncEvent(event, reply) => {
+                                    let result = runtime.event(&event).map_err(|e| e.to_string());
+                                    let failed = result.is_err();
+                                    let _ = reply.send(result);
+                                    if failed {
+                                        break;
+                                    }
+                                }
+                                Command::Shutdown(reply) => {
+                                    let result = runtime.shutdown().map_err(|e| e.to_string());
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(result);
+                                    }
+                                    break;
+                                }
                             }
                         }
+                        if worker_discard.load(std::sync::atomic::Ordering::Acquire) {
+                            runtime.on_shutdown.take();
+                        }
                     }
-                });
-                Ok((ready_rx, command_tx, animation_queued, event_result, worker))
-            })
-            .collect();
+                }
+            });
+            started.push((
+                ready_rx,
+                command_tx,
+                animation_queued,
+                event_result,
+                discard_on_disconnect,
+                worker,
+            ));
+        }
+        if started.is_empty() {
+            inputs.next();
+            output.push(Err(PluginError::Declaration {
+                package: "<startup>".into(),
+                message: format!("refusing startup: {MAX_OUTSTANDING_STARTUPS} previous plugin startup workers remain blocked"),
+            }));
+            continue;
+        }
         let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for started in started {
-            let (ready, commands, animation_queued, event_result, worker) = match started {
-                Ok(started) => started,
-                Err(error) => {
-                    output.push(Err(error));
-                    continue;
-                }
-            };
+            let (ready, commands, animation_queued, event_result, discard_on_disconnect, worker) =
+                started;
             match ready
                 .recv_timeout(startup_deadline.saturating_duration_since(std::time::Instant::now()))
             {
@@ -931,6 +979,7 @@ pub fn load_parallel_with_cache_root(
                     commands,
                     animation_queued,
                     event_result,
+                    discard_on_disconnect,
                     worker: Some(worker),
                 })),
                 Ok(Err(error)) => {
@@ -1082,6 +1131,95 @@ mod tests {
     }
 
     #[test]
+    fn startup_over_capacity_keeps_input_order() {
+        let paths: Vec<_> = (0..20)
+            .map(|i| {
+                let path =
+                    package("return {init=function(_,ctx) ctx.run('sleep 0.1') end, items={}} ");
+                fs::write(
+                    path.join("plugin.toml"),
+                    format!("id='test-{i}'\nversion='1'\napi_version=1\n"),
+                )
+                .unwrap();
+                path
+            })
+            .collect();
+        let handles = test_load_parallel(paths.iter().cloned().map(|p| (p, None)).collect(), 32);
+        for (i, result) in handles.into_iter().enumerate() {
+            assert_eq!(result.unwrap().manifest.id, format!("test-{i}"));
+        }
+        for path in paths {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+
+    #[test]
+    fn synchronous_events_are_correlated_and_leave_async_results_untouched() {
+        let p = package("return {items={{id='x',content={type='row'}}}, on_event=function(e) return {{id='x',content={type='text',text=e.type}}} end}");
+        let handle = test_load_parallel(vec![(p.clone(), None)], 1)
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert!(handle.try_event("old").unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while handle.event_result.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| handle.event("first").unwrap());
+            let b = scope.spawn(|| handle.event("second").unwrap());
+            assert_eq!(content_text(&a.join().unwrap()[0]), Some("first"));
+            assert_eq!(content_text(&b.join().unwrap()[0]), Some("second"));
+        });
+        assert_eq!(
+            content_text(&handle.take_event_result().unwrap().unwrap()[0]),
+            Some("old")
+        );
+        drop(handle);
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn timed_out_event_cannot_reply_to_later_call_and_disconnect_is_reported() {
+        let p = package("return {items={{id='x',content={type='row'}}}, init=function(_,c) ctx=c end, on_event=function(e) if e.type=='slow' then ctx.run('sleep 0.1') end; return {{id='x',content={type='text',text=e.type}}} end}");
+        let mut handle = test_load_parallel(vec![(p.clone(), None)], 1)
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert!(handle
+            .event_with_timeout("slow".into(), std::time::Duration::from_millis(10))
+            .unwrap_err()
+            .contains("timed out"));
+        assert_eq!(
+            content_text(&handle.event("next").unwrap()[0]),
+            Some("next")
+        );
+        assert!(handle.take_event_result().is_none());
+        handle.shutdown().unwrap();
+        assert!(handle
+            .event("after")
+            .unwrap_err()
+            .contains("worker stopped"));
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
+    fn discard_unpublished_skips_shutdown_hook() {
+        let p = package("return {items={}, shutdown=function() local f=io.open('shutdown-ran','w'); f:close() end}");
+        let marker = p.join("marker");
+        fs::write(p.join("init.lua"), format!("return {{items={{}}, shutdown=function() local f=io.open({:?},'w'); f:close() end}}", marker.to_str().unwrap())).unwrap();
+        let handle = test_load_parallel(vec![(p.clone(), None)], 1)
+            .pop()
+            .unwrap()
+            .unwrap();
+        handle.discard_unpublished();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
     fn invalid_animation_interval_rejects_plugin_before_lua_execution() {
         let path = package("return { items = {} }");
         fs::write(
@@ -1132,7 +1270,7 @@ mod tests {
                     assert(config.table_to_scalar == 'override')
                     assert(config.scalar_to_table.value == 'override')
                 end,
-                items = {{id = 'x'}}
+                items = {{id = 'x', content={type='row'}}}
             }"#,
         );
         fs::write(
@@ -1175,7 +1313,7 @@ mod tests {
 
     #[test]
     fn settings_merge_keeps_defaults_and_supports_empty_overrides() {
-        let path = package("return {items={{id='x'}}}");
+        let path = package("return {items={{id='x', content={type='row'}}}}");
         fs::write(
             path.join("plugin.toml"),
             "id='test'\nversion='1.0'\napi_version=1\n[defaults]\ntags=['one']\n[defaults.nested]\nkeep=true\n",
@@ -1195,7 +1333,7 @@ mod tests {
 
     #[test]
     fn settings_merge_accepts_packages_without_defaults() {
-        let path = package("return {items={{id='x'}}}");
+        let path = package("return {items={{id='x', content={type='row'}}}}");
         fs::write(
             path.join("plugin.toml"),
             "id='test'\nversion='1.0'\napi_version=1\n",
@@ -1399,7 +1537,7 @@ mod tests {
     fn invalid_popup_update_is_rejected() {
         let p = package(
             r#"return {
-                items = { { id = 'x' } },
+                items = { { id = 'x', content={type='row'} } },
                 on_event = function()
                     return { { id = 'x', popup = { content = { type = 'text', id = 'a', text = 'a' }, style = { background = 'red' } } } }
                 end,
@@ -1647,10 +1785,10 @@ mod tests {
     #[test]
     fn failing_event_does_not_block_healthy_plugin_worker() {
         let bad_path =
-            package("return {items={{id='x'}}, on_event=function() error('event broke') end}");
+            package("return {items={{id='x', content={type='row'}}}, on_event=function() error('event broke') end}");
         let good_path = package(
             r#"return {
-                items = { { id = 'y' } },
+                items = { { id = 'y', content={type='row'} } },
                 on_event = function()
                     return { { id = 'y', content = { type = 'text', text = 'alive' } } }
                 end,
@@ -1709,7 +1847,7 @@ mod tests {
     #[test]
     fn user_settings_override_manifest_defaults() {
         let p = package(
-            "local item={id='x'}; return {init=function(s) item.content={type='text', text=s.format} end, items={item}}",
+            "local item={id='x', content={type='row'}}; return {init=function(s) item.content={type='text', text=s.format} end, items={item}}",
         );
         let settings: toml::Value = toml::from_str("format='user'").unwrap();
         let runtime = test_load(&p, Some(&settings)).unwrap();
@@ -1748,6 +1886,7 @@ mod tests {
             commands: commands_tx,
             animation_queued: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             event_result: std::sync::Arc::default(),
+            discard_on_disconnect: std::sync::Arc::default(),
             worker: Some(worker),
         };
         let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
@@ -1767,7 +1906,7 @@ mod tests {
 
     #[test]
     fn declaration_decode_uses_raw_tables_not_metatables() {
-        let p = package("local mt={__index=function() while true do end end}; local item=setmetatable({id='x'}, mt); local items=setmetatable({item}, mt); return setmetatable({items=items}, mt)");
+        let p = package("local mt={__index=function() while true do end end}; local item=setmetatable({id='x', content={type='row'}}, mt); local items=setmetatable({item}, mt); return setmetatable({items=items}, mt)");
         let runtime = test_load(&p, None).unwrap();
         assert_eq!(runtime.items.len(), 1);
         drop(runtime);
@@ -1784,7 +1923,7 @@ mod tests {
     fn worker_owns_runtime_and_dispatches_event() {
         let p = package(
             r#"return {
-                items = { { id = 'x' } },
+                items = { { id = 'x', content={type='row'} } },
                 on_event = function(e)
                     return { { id = 'x', content = { type = 'text', text = e.type } } }
                 end,
@@ -1904,7 +2043,7 @@ mod tests {
                     assert(ok and out == 'barman-ctx')
                     copy(context.package_dir .. '/assets/info.txt', context.cache_dir .. '/info-copy.txt')
                 end,
-                items = {{ id = 'x' }},
+                items = {{ id = 'x', content={type='row'} }},
                 on_event = function(event)
                     return {{ id = 'x', content = { type = 'text', text = ctx.package_dir .. '|' .. ctx.cache_dir .. '|' .. ctx.plugin_id } }}
                 end,
@@ -1999,7 +2138,7 @@ mod tests {
                     write_file(script, '#!/bin/sh\nsleep 0.2\nprintf done > ' .. context.cache_dir .. '/played.marker\n')
                     os.execute('nohup /bin/sh "' .. script .. '" >/dev/null 2>&1 &')
                 end,
-                items = {{ id = 'status' }},
+                items = {{ id = 'status', content={type='row'} }},
                 on_event = function(event)
                     return {{ id = 'status', content = { type = 'text', text = read_file(ctx.cache_dir .. '/asset.txt') } }}
                 end,
@@ -2084,7 +2223,8 @@ mod tests {
 
     #[test]
     fn invalid_item_color_is_rejected_before_rendering() {
-        let p = package("return {items={{id='x', foreground='not-a-color'}}}");
+        let p =
+            package("return {items={{id='x', content={type='row'}, foreground='not-a-color'}}}");
         let error = test_load(&p, None).unwrap_err().to_string();
         assert!(error.contains("foreground must be a #RRGGBB"), "{error}");
         let _ = fs::remove_dir_all(p);
@@ -2092,7 +2232,9 @@ mod tests {
 
     #[test]
     fn duplicate_item_declarations_are_rejected() {
-        let p = package("return {items={{id='x'}, {id='x'}}}");
+        let p = package(
+            "return {items={{id='x', content={type='row'}}, {id='x', content={type='row'}}}}",
+        );
         assert!(test_load(&p, None)
             .unwrap_err()
             .to_string()

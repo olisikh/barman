@@ -15,6 +15,7 @@
 - [Roadmap to MVP](roadmap.md): milestone status, scope and completion criteria.
 - [Implementation learnings](learnings.md): evidence-backed discoveries and unresolved issues from milestone work.
 - [Rust quality audit](rust-quality-audit.md): verified findings, repair backlog, and proposed Rust style and lint rules.
+- [Rust style and quality gate](rust-style.md): checks and conventions for contributors and agents.
 - [Architecture and decisions](architecture.md): trust model, API boundaries, current choices and deferred choices.
 - [ADR 0001: Widget styling and interaction](adr/0001-widget-styling-and-interaction.md): user themes, item style contract, fonts/icons, structured events/handlers, and menus.
 - [ADR 0002: Interactive surfaces, popups, and images](adr/0002-interactive-surfaces-popups-and-images.md): styled interactive node model, surfaces, popup lifecycle, pointer semantics, and async images.

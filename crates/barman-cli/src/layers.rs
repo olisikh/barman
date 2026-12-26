@@ -83,11 +83,7 @@ pub fn merge(
             let user_items = table_keys(&user, "items");
             let default_only_plugins = default_plugins.difference(&user_plugins).cloned().collect();
             let default_only_items = default_items.difference(&user_items).cloned().collect();
-            let mut merged = defaults.clone();
-            merge_tables(&mut merged, user.clone());
-            // Return the merged table; defaults itself is only used to keep the
-            // borrow simple before moving it into `merged`.
-            defaults = merged;
+            merge_tables(&mut defaults, user);
             (defaults, default_only_plugins, default_only_items)
         }
         None => (user, HashSet::new(), HashSet::new()),

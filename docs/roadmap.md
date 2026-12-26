@@ -101,12 +101,15 @@ Delivered hardening (details and validation evidence in [learnings](learnings.md
 
 Outstanding daily-use and hardening work:
 
-- **Rust quality audit complete; fixes and lint rollout pending.** Start with host readiness and diagnostic IPC, then plugin isolation, bounded work, and shared Git update validation. The [repair backlog](rust-quality-audit.md) records priorities, reproductions, acceptance tests, and proposed agent rules. No application behavior changed in the audit.
-- Test display changes, sleep/wake, full-screen applications and spaces; verify one bar per screen on a physical multi-display setup.
+- **Rust quality hardening — in progress.** The [repair backlog](rust-quality-audit.md) records priorities, reproductions, acceptance tests, and proposed agent rules. This pass does not change window placement or stacking policy, or introduce partial package publication.
+- Test display changes, sleep/wake, full-screen applications and Spaces; verify one bar per screen on a physical multi-display setup.
+- **Wake geometry — reported; deferred.** After waking, a bar can render in the middle of the screen. Each bar must re-anchor to the top edge of its own display after sleep/wake and display reconfiguration. Verify on physical hardware with unchanged and changed screen arrangements.
+- **Notification overlap — reported; deferred.** Native macOS notifications can appear behind the bar, hiding the collapse control. Ensure notification controls remain visible and clickable without breaking bar or popup interactions. Verify with a real notification on physical macOS.
+- **Partial plugin update — requested; deferred.** A bad plugin configuration can block the whole update. Define an update mode that advances and reloads healthy plugins while suppressing broken widgets and reporting their errors. Specify the publication unit for a shared Git repository and preserve strict manual reload unless that contract is changed separately. Test mixed healthy/broken sources and recovery after correcting the bad configuration.
 - Measure startup, idle resource use, and visible update latency with realistic plugins.
 - Exercise live broken-Git-pin recovery, failed-source/invalid-manifest recovery, and reload failure paths; decide whether partial reload is useful.
 - Verify the nix-darwin `services.barman.updatePluginsOnRebuild` activation path with the option enabled; currently only evaluated scripts/ShellCheck are verified.
-- Verify TCC approval survives a real rebuild and the app bundle keeps its identity. Select and verify a Rust minimum supported by the locked dependencies ([audit R17](rust-quality-audit.md#r17-the-declared-rust-floor-is-unsupported)); the declared Rust 1.75 floor is not inherited and is incompatible with the lockfile/dependency metadata.
+- Verify TCC approval survives a real rebuild and the app bundle keeps its identity. The inherited Rust minimum is 1.85 and the locked macOS build is part of CI; test it on Intel when an Intel runner is available.
 - Document installation, configuration, plugin creation, troubleshooting, and the trusted-plugin model; select and enforce a minimum macOS version.
 
 **Done when:** the user can disable SketchyBar and use Barman for an agreed basic setup, restart and log back in reliably, and recover from a broken plugin or config without losing the whole bar.
@@ -141,7 +144,7 @@ This milestone turns the composable content tree into a reusable styled interact
 **Open follow-ups:**
 
 - Live broken-Git-pin recovery; pre-inspection source/fetch failures still reject startup; `plugin update <id>` cannot identify a direct package with an unreadable old manifest; partial reload and partial management operations remain undecided.
-- Verify nix-darwin activation with `services.barman.updatePluginsOnRebuild` enabled and TCC approval across a real rebuild; select and verify the Rust toolchain floor as described in milestone 10.
+- Verify nix-darwin activation with `services.barman.updatePluginsOnRebuild` enabled and TCC approval across a real rebuild.
 - Finish live-bar visual/interaction verification for ported plugins and latest styling changes; CodexBar live reset countdown labels and richer native error history/popups remain unimplemented.
 - Popup surfaces are implemented in 11.6 for one active popup at a time; multi-popup coexistence, manual triggers, scrolling/large-content virtualization, and popup keyboard accessibility remain deferred. Pomodoro hover popup can now use milestone 11 popup primitives. Background automatic update checks and optional bar error item remain future possibilities.
 

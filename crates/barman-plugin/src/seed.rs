@@ -220,7 +220,7 @@ mod tests {
         show_names = true
     "#;
     fn item(id: &str) -> Item {
-        toml::from_str(&format!("id = '{id}'")).unwrap()
+        toml::from_str(&format!("id = '{id}'\n[content]\ntype = 'row'")).unwrap()
     }
 
     #[test]
@@ -250,7 +250,7 @@ mod tests {
                 assert(config.workspaces.color == 'red')
                 assert(#config.items == 1 and config.items[1] == 'user')
             end,
-            items = {{id = 'workspaces'}, {id = 'status'}}
+            items = {{id = 'workspaces', content={type='row'}}, {id = 'status', content={type='row'}}}
         }"#,
         );
         fixture.write("user-config.toml", "# user's config remains unchanged\n");

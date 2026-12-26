@@ -368,21 +368,14 @@ fn layout_move(args: &[String]) -> Result<String, String> {
         index += 1;
     }
     let item = item.ok_or("layout move requires an item ID")?;
-    let target_count = usize::from(section.is_some())
-        + usize::from(before.is_some())
-        + usize::from(after.is_some());
-    if target_count != 1 {
-        return Err(
-            "specify exactly one of a section (left|center|right), --before, or --after".into(),
-        );
-    }
-    let target = if let Some(section) = section {
-        LayoutMoveTarget::Section { section }
-    } else if let Some(anchor) = before {
-        LayoutMoveTarget::Before { anchor }
-    } else {
-        LayoutMoveTarget::After {
-            anchor: after.expect("after checked"),
+    let target = match (section, before, after) {
+        (Some(section), None, None) => LayoutMoveTarget::Section { section },
+        (None, Some(anchor), None) => LayoutMoveTarget::Before { anchor },
+        (None, None, Some(anchor)) => LayoutMoveTarget::After { anchor },
+        _ => {
+            return Err(
+                "specify exactly one of a section (left|center|right), --before, or --after".into(),
+            )
         }
     };
     management::apply_operation(

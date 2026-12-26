@@ -408,7 +408,21 @@ pub enum IconKind {
     #[default]
     Glyph,
     SfSymbol,
-    Image,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFit {
+    #[default]
+    Contain,
+    Cover,
+    Fill,
+    None,
+    ScaleDown,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +481,17 @@ pub enum Content {
         meta: NodeMeta,
         icon: Icon,
     },
+    Image {
+        #[serde(flatten)]
+        meta: NodeMeta,
+        source: String,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        fit: ImageFit,
+        #[serde(default, skip_serializing_if = "is_false")]
+        template: bool,
+    },
 }
 
 impl Default for Content {
@@ -486,7 +511,7 @@ impl Content {
             Self::Row { children, .. } | Self::Column { children, .. } => {
                 children.iter().map(Self::leaf_count).sum()
             }
-            Self::Text { .. } | Self::Icon { .. } => 1,
+            Self::Text { .. } | Self::Icon { .. } | Self::Image { .. } => 1,
         }
     }
 
@@ -495,7 +520,8 @@ impl Content {
             Self::Row { meta, .. }
             | Self::Column { meta, .. }
             | Self::Text { meta, .. }
-            | Self::Icon { meta, .. } => meta,
+            | Self::Icon { meta, .. }
+            | Self::Image { meta, .. } => meta,
         }
     }
 }
@@ -519,6 +545,16 @@ struct RawContent {
     text: Option<String>,
     #[serde(default)]
     icon: Option<Icon>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fit: Option<ImageFit>,
+    #[serde(default)]
+    template: Option<bool>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -551,9 +587,14 @@ impl<'de> Deserialize<'de> for Content {
         use serde::de::Error as _;
         let raw = RawContent::deserialize(deserializer)?;
         let meta = raw.meta();
+        let has_image_fields = raw.source.is_some()
+            || raw.width.is_some()
+            || raw.height.is_some()
+            || raw.fit.is_some()
+            || raw.template.is_some();
         match raw.kind.as_str() {
             "row" | "column" => {
-                if raw.text.is_some() || raw.icon.is_some() {
+                if raw.text.is_some() || raw.icon.is_some() || has_image_fields {
                     return Err(D::Error::custom(format!(
                         "content `{}` only accepts gap, align and children",
                         raw.kind
@@ -580,6 +621,7 @@ impl<'de> Deserialize<'de> for Content {
                     || raw.align.is_some()
                     || !raw.children.is_empty()
                     || raw.icon.is_some()
+                    || has_image_fields
                 {
                     return Err(D::Error::custom(
                         "content `text` only accepts text and style",
@@ -595,6 +637,7 @@ impl<'de> Deserialize<'de> for Content {
                     || raw.align.is_some()
                     || !raw.children.is_empty()
                     || raw.text.is_some()
+                    || has_image_fields
                 {
                     return Err(D::Error::custom(
                         "content `icon` only accepts icon and style",
@@ -605,8 +648,32 @@ impl<'de> Deserialize<'de> for Content {
                     icon: raw.icon.ok_or_else(|| content_missing("icon", "icon"))?,
                 })
             }
+            "image" => {
+                if raw.gap.is_some()
+                    || raw.align.is_some()
+                    || !raw.children.is_empty()
+                    || raw.text.is_some()
+                    || raw.icon.is_some()
+                {
+                    return Err(D::Error::custom(
+                        "content `image` only accepts source, width, height, fit, template and style",
+                    ));
+                }
+                Ok(Content::Image {
+                    meta,
+                    source: raw
+                        .source
+                        .ok_or_else(|| content_missing("image", "source"))?,
+                    width: raw.width.ok_or_else(|| content_missing("image", "width"))?,
+                    height: raw
+                        .height
+                        .ok_or_else(|| content_missing("image", "height"))?,
+                    fit: raw.fit.unwrap_or_default(),
+                    template: raw.template.unwrap_or(false),
+                })
+            }
             other => Err(D::Error::custom(format!(
-                "unknown content type `{other}`; expected row, column, text or icon"
+                "unknown content type `{other}`; expected row, column, text, icon or image"
             ))),
         }
     }
@@ -972,7 +1039,7 @@ where
                 }
                 resolved_children
             }
-            Content::Text { .. } | Content::Icon { .. } => Vec::new(),
+            Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => Vec::new(),
         };
         Ok(ResolvedContentNode { style, children })
     }
@@ -1126,6 +1193,37 @@ fn validate_content_node(
                 if spec.value.is_empty() {
                     return Err(Error::Style("content icon value is empty".into()));
                 }
+            }
+        }
+        Content::Image {
+            source,
+            width,
+            height,
+            ..
+        } => {
+            *leaves += 1;
+            if *leaves > MAX_CONTENT_LEAVES {
+                return Err(Error::Style(format!(
+                    "content has more than {MAX_CONTENT_LEAVES} leaves"
+                )));
+            }
+            if source.trim().is_empty() {
+                return Err(Error::Style("content image source is empty".into()));
+            }
+            if source.contains("://") {
+                return Err(Error::Style(
+                    "content image source must be a local file path".into(),
+                ));
+            }
+            if *width == 0 {
+                return Err(Error::Style(
+                    "content image width must be greater than 0".into(),
+                ));
+            }
+            if *height == 0 {
+                return Err(Error::Style(
+                    "content image height must be greater than 0".into(),
+                ));
             }
         }
     }
@@ -1323,7 +1421,7 @@ fn validate_resolved(style: &ResolvedStyle) -> Result<(), Error> {
 
 fn measure_node(content: &Content, leaves: &[ContentMetrics], leaf: &mut usize) -> ContentMetrics {
     match content {
-        Content::Text { .. } | Content::Icon { .. } => {
+        Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => {
             let metrics = leaves.get(*leaf).copied().unwrap_or(ContentMetrics {
                 width: 0.0,
                 height: 0.0,
@@ -1385,7 +1483,7 @@ fn place_node(
     let start = *leaf_cursor;
     let size = measure_node(content, leaves, leaf_cursor);
     match content {
-        Content::Text { .. } | Content::Icon { .. } => {
+        Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => {
             if top < inner_height && x < inner_width {
                 let width = size.width.min((inner_width - x).max(0.0));
                 let height = size.height.min((inner_height - top).max(0.0));
@@ -1622,7 +1720,7 @@ fn layout_plan<'a>(
     let extra_height =
         f64::from(style.padding_top) + f64::from(style.padding_bottom) + border * 2.0;
     match content {
-        Content::Text { .. } | Content::Icon { .. } => {
+        Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => {
             let index = *leaf_cursor;
             *leaf_cursor += 1;
             let metrics = leaves.get(index).copied().unwrap_or(ContentMetrics {
@@ -1776,7 +1874,7 @@ fn place_layout_plan(
             }
             positioned
         }
-        Content::Text { .. } | Content::Icon { .. } => Vec::new(),
+        Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => Vec::new(),
     };
     NodeLayout {
         style,
@@ -2915,5 +3013,137 @@ foreground='#fedcba'
         assert_eq!(chain[1].0, vec![1]);
         assert_eq!(chain[1].1.meta().id.as_deref(), Some("second"));
         assert_eq!(chain[1].1.meta().action.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn image_content_parses_validates_fit_modes_and_layout() {
+        let content: Content = toml::from_str(
+            "type='image'
+source='/tmp/art.png'
+width=64
+height=48
+fit='cover'
+template=true
+",
+        )
+        .unwrap();
+        assert_eq!(content.leaf_count(), 1);
+        assert!(matches!(
+            content,
+            Content::Image {
+                ref source,
+                width: 64,
+                height: 48,
+                fit: ImageFit::Cover,
+                template: true,
+                ..
+            } if source == "/tmp/art.png"
+        ));
+        validate_content(&content).unwrap();
+        let serialized = toml::to_string(&content).unwrap();
+        assert!(serialized.contains("type = \"image\""));
+        assert!(serialized.contains("fit = \"cover\""));
+        let roundtrip: Content = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, content);
+        let default_fit: Content = toml::from_str(
+            "type='image'
+source='art.png'
+width=8
+height=8
+",
+        )
+        .unwrap();
+        assert!(matches!(
+            default_fit,
+            Content::Image {
+                fit: ImageFit::Contain,
+                template: false,
+                ..
+            }
+        ));
+        for value in ["contain", "cover", "fill", "none", "scale_down"] {
+            let parsed: Content = toml::from_str(&format!(
+                "type='image'
+source='art.png'
+width=8
+height=8
+fit='{value}'
+"
+            ))
+            .unwrap();
+            assert!(matches!(parsed, Content::Image { .. }));
+        }
+        for bad in [
+            "type='image'
+source=''
+width=8
+height=8
+",
+            "type='image'
+source='https://example.com/a.png'
+width=8
+height=8
+",
+            "type='image'
+source='art.png'
+width=0
+height=8
+",
+            "type='image'
+source='art.png'
+width=8
+height=0
+",
+            "type='image'
+width=8
+height=8
+",
+            "type='image'
+source='art.png'
+width=8
+",
+        ] {
+            if let Ok(content) = toml::from_str::<Content>(bad) {
+                assert!(validate_content(&content).is_err(), "should reject {bad}");
+            }
+        }
+        let icon: Result<Icon, _> = toml::from_str(
+            "kind='image'
+value='art.png'",
+        );
+        assert!(icon.is_err(), "icon.kind=image must be rejected");
+
+        let item_style = resolve_style(
+            &toml::from_str("packages=[]").unwrap(),
+            "demo.widget",
+            &item(),
+            &[],
+        )
+        .unwrap();
+        let row: Content = toml::from_str(
+            "type='row'
+gap=4
+children=[{type='image',id='art',source='art.png',width=64,height=48,fit='fill',style={corner_radius=6}},{type='text',text='title'}]
+",
+        )
+        .unwrap();
+        validate_content(&row).unwrap();
+        let resolved = resolve_content_styles(&item_style, &row, &BTreeMap::new(), &[]).unwrap();
+        let leaves = [
+            ContentMetrics {
+                width: 64.0,
+                height: 48.0,
+            },
+            ContentMetrics {
+                width: 30.0,
+                height: 16.0,
+            },
+        ];
+        let layout = layout_styled_content(&row, &resolved, &leaves, 200.0, 100.0, TextAlign::Left);
+        let art = &layout.children[0];
+        assert_eq!((art.width, art.height), (64.0, 48.0));
+        assert_eq!(art.style.corner_radius, 6);
+        let hit = hit_test_content(&row, &layout, art.x + 1.0, art.y + 1.0).unwrap();
+        assert_eq!(hit.0.meta().id.as_deref(), Some("art"));
     }
 }

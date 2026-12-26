@@ -1,6 +1,9 @@
 #![allow(deprecated, unexpected_cfgs)] // objc2 bindings trigger unexpected_cfgs; deprecated activation API is used for parity.
 
 use super::daemon::{Command, HostRuntime, Snapshot};
+use crate::images::{
+    image_display_action, ImageDisplayAction, ImageKey, ImageLookup, ImageRequest, ImageService,
+};
 use barman_core::{
     BarConfig, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig, MenuItemSpec,
     NodeLayout, ResolvedContentNode, ResolvedStyle, Theme,
@@ -368,6 +371,9 @@ pub fn run_host(
         content_view.addTrackingArea(&tracking_area);
         let mut views: std::collections::BTreeMap<String, ItemView> =
             std::collections::BTreeMap::new();
+        let mut images = ImageService::new();
+        let backing_scale_milli =
+            ((window.backingScaleFactor() * 1000.0).round().max(1000.0) as u32).max(1);
         let mut placed: Vec<PlacedItem> = render_items(
             &content_view,
             screen_frame.size.width,
@@ -380,7 +386,12 @@ pub fn run_host(
             &mut views,
             None,
             None,
+            backing_scale_milli,
+            &mut images,
         )?;
+        for diagnostic in images.take_diagnostics() {
+            eprintln!("barman: {diagnostic}");
+        }
         let mut hovered: Option<PointerSelection> = None;
         let mut pressed: Option<PointerSelection> = None;
         window.setAcceptsMouseMovedEvents(true);
@@ -479,6 +490,7 @@ pub fn run_host(
                                             &mut placed,
                                             hovered.as_ref(),
                                             pressed.as_ref(),
+                                            &mut images,
                                             &mut font_files,
                                             &mut registered_fonts,
                                             &snapshot,
@@ -533,6 +545,7 @@ pub fn run_host(
                                     &mut placed,
                                     hovered.as_ref(),
                                     pressed.as_ref(),
+                                    &mut images,
                                     &mut font_files,
                                     &mut registered_fonts,
                                     &snapshot,
@@ -679,7 +692,11 @@ pub fn run_host(
                 next_tick = now + std::time::Duration::from_secs(1);
             }
             dispatch_animation_events(&plugins, &failed, now, &mut next_animation);
-            let mut changed = interaction_changed;
+            let image_changed = images.poll_results();
+            for diagnostic in images.take_diagnostics() {
+                eprintln!("barman: {diagnostic}");
+            }
+            let mut changed = interaction_changed || image_changed;
             for plugin in &plugins {
                 if failed.contains(&plugin.manifest.id) {
                     continue;
@@ -741,6 +758,8 @@ pub fn run_host(
                     &mut views,
                     hovered.as_ref(),
                     pressed.as_ref(),
+                    backing_scale_milli,
+                    &mut images,
                 ) {
                     Ok(next) => placed = next,
                     Err(error) => eprintln!("barman: render error: {error}"),
@@ -774,6 +793,7 @@ unsafe fn apply_session(
     placed: &mut Vec<PlacedItem>,
     hovered: Option<&PointerSelection>,
     pressed: Option<&PointerSelection>,
+    images: &mut ImageService,
     font_files: &mut Vec<PathBuf>,
     registered_fonts: &mut std::collections::HashSet<PathBuf>,
     snapshot: &Arc<RwLock<Snapshot>>,
@@ -823,6 +843,8 @@ unsafe fn apply_session(
                 views,
                 hovered,
                 pressed,
+                ((window.backingScaleFactor() * 1000.0).round().max(1000.0) as u32).max(1),
+                images,
             ) {
                 Ok(next) => *placed = next,
                 Err(error) => eprintln!("barman: render error: {error}"),
@@ -959,6 +981,9 @@ struct NodeView {
     icon_label: Retained<LeafTextView>,
     icon_image: Retained<NSImageView>,
     text_label: Retained<LeafTextView>,
+    image_view: Retained<NSImageView>,
+    image_key: Option<ImageKey>,
+    image: Option<Retained<NSImage>>,
     children: Vec<NodeView>,
 }
 
@@ -972,7 +997,6 @@ enum IconContent {
     None,
     Glyph(String),
     SfSymbol(String),
-    Image(String),
 }
 
 fn icon_content(icon: &Icon) -> IconContent {
@@ -987,7 +1011,6 @@ fn icon_content(icon: &Icon) -> IconContent {
         Icon::Structured(spec) => match spec.kind {
             IconKind::Glyph => IconContent::Glyph(spec.value.clone()),
             IconKind::SfSymbol => IconContent::SfSymbol(spec.value.clone()),
-            IconKind::Image => IconContent::Image(spec.value.clone()),
         },
     }
 }
@@ -1092,7 +1115,7 @@ unsafe fn measure_icon_leaf(icon: &Icon, style: &ResolvedStyle) -> ContentMetric
                 height,
             }
         }
-        IconContent::SfSymbol(_) | IconContent::Image(_) => ContentMetrics {
+        IconContent::SfSymbol(_) => ContentMetrics {
             width: icon_size,
             height: icon_size,
         },
@@ -1118,6 +1141,12 @@ unsafe fn collect_leaf_metrics(
         }
         Content::Icon { icon, .. } => {
             leaves.push(measure_icon_leaf(icon, &resolved.style));
+        }
+        Content::Image { width, height, .. } => {
+            leaves.push(ContentMetrics {
+                width: f64::from(*width),
+                height: f64::from(*height),
+            });
         }
     }
 }
@@ -1464,9 +1493,15 @@ unsafe fn create_node_view(parent_content: &NSView, mtm: MainThreadMarker) -> No
     icon_image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     icon_image.setImageFrameStyle(NSImageFrameStyle::None);
     let text_label = LeafTextView::new(mtm, frame);
+    let image_view = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
+    image_view.setImageAlignment(NSImageAlignment::AlignCenter);
+    image_view.setImageScaling(NSImageScaling::ScaleNone);
+    image_view.setImageFrameStyle(NSImageFrameStyle::None);
+    image_view.setHidden(true);
     content_clip.addSubview(&icon_label);
     content_clip.addSubview(&icon_image);
     content_clip.addSubview(&text_label);
+    content_clip.addSubview(&image_view);
     container.addSubview(&content_clip);
     parent_content.addSubview(&container);
     NodeView {
@@ -1476,6 +1511,9 @@ unsafe fn create_node_view(parent_content: &NSView, mtm: MainThreadMarker) -> No
         icon_label,
         icon_image,
         text_label,
+        image_view,
+        image_key: None,
+        image: None,
         children: Vec::new(),
     }
 }
@@ -1509,57 +1547,113 @@ unsafe fn set_label(label: &LeafTextView, text: &str, font: &NSFont, text_color:
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool with valid live node views
 /// and finite content geometry.
+#[allow(clippy::too_many_arguments)]
 unsafe fn update_node_leaf(
-    view: &NodeView,
+    view: &mut NodeView,
     content: &Content,
     style: &ResolvedStyle,
     width: f64,
     height: f64,
+    backing_scale_milli: u32,
+    images: &mut ImageService,
 ) {
-    view.icon_label.setHidden(true);
-    view.icon_image.setHidden(true);
-    view.text_label.setHidden(true);
-    let content_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
-    let text_color = color(&style.foreground);
-    let icon_color = color(style.icon_color.as_ref().unwrap_or(&style.foreground));
-    match content {
-        Content::Text { text, .. } => {
-            let (text_font, _) = make_font(style.font.as_ref(), 13);
-            view.text_label.setFrame(content_frame);
-            set_label(&view.text_label, text, &text_font, &text_color);
+    unsafe {
+        view.icon_label.setHidden(true);
+        view.icon_image.setHidden(true);
+        view.text_label.setHidden(true);
+        view.image_view.setHidden(true);
+        if !matches!(content, Content::Image { .. }) {
+            view.image_view.setImage(None);
+            view.image_key = None;
+            view.image = None;
         }
-        Content::Icon { icon, .. } => {
-            let (icon_font, _) = make_font(style.icon_font.as_ref().or(style.font.as_ref()), 13);
-            view.icon_label.setFrame(content_frame);
-            view.icon_image.setFrame(content_frame);
-            match icon_content(icon) {
-                IconContent::None => {}
-                IconContent::Glyph(glyph) => {
-                    set_label(&view.icon_label, &glyph, &icon_font, &icon_color);
-                }
-                IconContent::SfSymbol(symbol) => {
-                    let name = NSString::from_str(&symbol);
-                    if let Some(image) =
-                        NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None)
-                    {
-                        view.icon_image.setImage(Some(&image));
-                        view.icon_image.setContentTintColor(Some(&icon_color));
-                        view.icon_image.setHidden(false);
-                    } else {
-                        set_label(&view.icon_label, &symbol, &icon_font, &icon_color);
+        let content_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
+        let text_color = color(&style.foreground);
+        let icon_color = color(style.icon_color.as_ref().unwrap_or(&style.foreground));
+        match content {
+            Content::Text { text, .. } => {
+                let (text_font, _) = make_font(style.font.as_ref(), 13);
+                view.text_label.setFrame(content_frame);
+                set_label(&view.text_label, text, &text_font, &text_color);
+            }
+            Content::Icon { icon, .. } => {
+                let (icon_font, _) =
+                    make_font(style.icon_font.as_ref().or(style.font.as_ref()), 13);
+                view.icon_label.setFrame(content_frame);
+                view.icon_image.setFrame(content_frame);
+                match icon_content(icon) {
+                    IconContent::None => {}
+                    IconContent::Glyph(glyph) => {
+                        set_label(&view.icon_label, &glyph, &icon_font, &icon_color);
                     }
-                }
-                IconContent::Image(path) => {
-                    let value = NSString::from_str(&path);
-                    if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &value) {
-                        view.icon_image.setImage(Some(&image));
-                        view.icon_image.setContentTintColor(Some(&icon_color));
-                        view.icon_image.setHidden(false);
+                    IconContent::SfSymbol(symbol) => {
+                        let name = NSString::from_str(&symbol);
+                        if let Some(image) =
+                            NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None)
+                        {
+                            view.icon_image.setImage(Some(&image));
+                            view.icon_image.setContentTintColor(Some(&icon_color));
+                            view.icon_image.setHidden(false);
+                        } else {
+                            set_label(&view.icon_label, &symbol, &icon_font, &icon_color);
+                        }
                     }
                 }
             }
+            Content::Image {
+                source,
+                fit,
+                template,
+                ..
+            } => {
+                if width <= 0.0 || height <= 0.0 {
+                    return;
+                }
+                view.image_view.setFrame(content_frame);
+                let scale = f64::from(backing_scale_milli.max(1)) / 1000.0;
+                let pixel_width = (width * scale).round().max(1.0) as u32;
+                let pixel_height = (height * scale).round().max(1.0) as u32;
+                let request = ImageRequest {
+                    path: PathBuf::from(source),
+                    width: pixel_width,
+                    height: pixel_height,
+                    scale_milli: backing_scale_milli.max(1),
+                    fit: *fit,
+                };
+                let lookup = images.lookup(&request);
+                let action = image_display_action(view.image_key.as_ref(), Some(&lookup));
+                if action == ImageDisplayAction::Apply {
+                    if let ImageLookup::Ready { key, image } = lookup {
+                        let ns_image = NSImage::initWithCGImage_size(
+                            NSImage::alloc(),
+                            image.cg_image(),
+                            NSSize::new(width, height),
+                        );
+                        ns_image.setTemplate(*template);
+                        view.image_key = Some(key);
+                        view.image = Some(ns_image);
+                    }
+                }
+                // view.image owns the previously displayed NSImage independently
+                // of the raster cache, so pending/failed lookups (including cache
+                // eviction) keep the previous image visible until a valid replacement.
+                if let Some(ns_image) = &view.image {
+                    ns_image.setTemplate(*template);
+                    view.image_view.setFrame(content_frame);
+                    view.image_view.setImage(Some(ns_image));
+                    if *template {
+                        view.image_view.setContentTintColor(Some(&text_color));
+                    } else {
+                        view.image_view.setContentTintColor(None);
+                    }
+                    view.image_view.setHidden(false);
+                } else {
+                    view.image_view.setImage(None);
+                    view.image_view.setHidden(true);
+                }
+            }
+            Content::Row { .. } | Content::Column { .. } => {}
         }
-        Content::Row { .. } | Content::Column { .. } => {}
     }
 }
 
@@ -1586,86 +1680,95 @@ unsafe fn reconcile_node_view(
     parent_origin_y: f64,
     parent_content_height: f64,
     mtm: MainThreadMarker,
+    backing_scale_milli: u32,
+    images: &mut ImageService,
 ) -> Result<NodeView, String> {
-    let mut view = match existing {
-        Some(view) => view,
-        None => create_node_view(parent_content, mtm),
-    };
-    view.container.removeFromSuperview();
-    parent_content.addSubview(&view.container);
-    view.key = key;
-    let relative_x = layout.x - parent_origin_x;
-    let relative_y = layout.y - parent_origin_y;
-    let frame = NSRect::new(
-        NSPoint::new(
-            relative_x,
-            parent_content_height - relative_y - layout.height,
-        ),
-        NSSize::new(layout.width, layout.height),
-    );
-    view.container.setFrame(frame);
-    paint_box_layer(&view.container, &layout.style)?;
+    unsafe {
+        let mut view = match existing {
+            Some(view) => view,
+            None => create_node_view(parent_content, mtm),
+        };
+        view.container.removeFromSuperview();
+        parent_content.addSubview(&view.container);
+        view.key = key;
+        let relative_x = layout.x - parent_origin_x;
+        let relative_y = layout.y - parent_origin_y;
+        let frame = NSRect::new(
+            NSPoint::new(
+                relative_x,
+                parent_content_height - relative_y - layout.height,
+            ),
+            NSSize::new(layout.width, layout.height),
+        );
+        view.container.setFrame(frame);
+        paint_box_layer(&view.container, &layout.style)?;
 
-    let content_left = layout.content.x - layout.x;
-    let content_top = layout.content.y - layout.y;
-    view.content_clip.setFrame(NSRect::new(
-        NSPoint::new(
-            content_left,
-            layout.height - content_top - layout.content.height,
-        ),
-        NSSize::new(layout.content.width, layout.content.height),
-    ));
-    update_node_leaf(
-        &view,
-        content,
-        &layout.style,
-        layout.content.width,
-        layout.content.height,
-    );
+        let content_left = layout.content.x - layout.x;
+        let content_top = layout.content.y - layout.y;
+        view.content_clip.setFrame(NSRect::new(
+            NSPoint::new(
+                content_left,
+                layout.height - content_top - layout.content.height,
+            ),
+            NSSize::new(layout.content.width, layout.content.height),
+        ));
+        update_node_leaf(
+            &mut view,
+            content,
+            &layout.style,
+            layout.content.width,
+            layout.content.height,
+            backing_scale_milli,
+            images,
+        );
 
-    match content {
-        Content::Row { children, .. } | Content::Column { children, .. } => {
-            let mut old: std::collections::BTreeMap<String, NodeView> = view
-                .children
-                .drain(..)
-                .map(|node| (node.key.clone(), node))
-                .collect();
-            let mut next = Vec::with_capacity(children.len());
-            for (index, (child_content, child_layout)) in
-                children.iter().zip(layout.children.iter()).enumerate()
-            {
-                let child_key = node_key(child_content, &view.key, index, false);
-                let existing_child = old.remove(&child_key);
-                let child_view = reconcile_node_view(
-                    existing_child,
-                    &view.content_clip,
-                    child_key,
-                    child_content,
-                    child_layout,
-                    layout.content.x,
-                    layout.content.y,
-                    layout.content.height,
-                    mtm,
-                )?;
-                next.push(child_view);
+        match content {
+            Content::Row { children, .. } | Content::Column { children, .. } => {
+                let mut old: std::collections::BTreeMap<String, NodeView> = view
+                    .children
+                    .drain(..)
+                    .map(|node| (node.key.clone(), node))
+                    .collect();
+                let mut next = Vec::with_capacity(children.len());
+                for (index, (child_content, child_layout)) in
+                    children.iter().zip(layout.children.iter()).enumerate()
+                {
+                    let child_key = node_key(child_content, &view.key, index, false);
+                    let existing_child = old.remove(&child_key);
+                    let child_view = reconcile_node_view(
+                        existing_child,
+                        &view.content_clip,
+                        child_key,
+                        child_content,
+                        child_layout,
+                        layout.content.x,
+                        layout.content.y,
+                        layout.content.height,
+                        mtm,
+                        backing_scale_milli,
+                        images,
+                    )?;
+                    next.push(child_view);
+                }
+                for (_, stale) in old {
+                    stale.container.removeFromSuperview();
+                }
+                view.children = next;
             }
-            for (_, stale) in old {
-                stale.container.removeFromSuperview();
+            Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => {
+                for stale in view.children.drain(..) {
+                    stale.container.removeFromSuperview();
+                }
             }
-            view.children = next;
         }
-        Content::Text { .. } | Content::Icon { .. } => {
-            for stale in view.children.drain(..) {
-                stale.container.removeFromSuperview();
-            }
-        }
+        Ok(view)
     }
-    Ok(view)
 }
 
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool with valid live item views,
 /// finite frame geometry, and node views owned by the content clip.
+#[allow(clippy::too_many_arguments)]
 unsafe fn update_item_view(
     view: &mut ItemView,
     placed: &mut PlacedItem,
@@ -1673,55 +1776,61 @@ unsafe fn update_item_view(
     resolved: &ResolvedStyle,
     height: f64,
     mtm: MainThreadMarker,
+    backing_scale_milli: u32,
+    images: &mut ImageService,
 ) -> Result<(), String> {
-    let box_height = (height - measurement.margin_top - measurement.margin_bottom).max(0.0);
-    let frame = NSRect::new(
-        NSPoint::new(placed.box_x, measurement.margin_bottom),
-        NSSize::new(placed.box_width, box_height),
-    );
-    view.container.setFrame(frame);
-    paint_box_layer(&view.container, resolved)?;
+    unsafe {
+        let box_height = (height - measurement.margin_top - measurement.margin_bottom).max(0.0);
+        let frame = NSRect::new(
+            NSPoint::new(placed.box_x, measurement.margin_bottom),
+            NSSize::new(placed.box_width, box_height),
+        );
+        view.container.setFrame(frame);
+        paint_box_layer(&view.container, resolved)?;
 
-    let (content_left, content_top_inset, inner_width, inner_height) =
-        item_content_geometry(placed.box_width, box_height, resolved);
-    placed.content_left = content_left;
-    placed.content_top_inset = content_top_inset;
-    view.content_clip.setFrame(NSRect::new(
-        NSPoint::new(content_left, box_height - content_top_inset - inner_height),
-        NSSize::new(inner_width, inner_height),
-    ));
-    let layout = barman_core::layout_styled_content(
-        &measurement.content,
-        &measurement.resolved_content,
-        &measurement.leaves,
-        inner_width,
-        inner_height,
-        resolved.align,
-    );
-    let mut old: std::collections::BTreeMap<String, NodeView> = view
-        .nodes
-        .drain(..)
-        .map(|node| (node.key.clone(), node))
-        .collect();
-    let root_key = node_key(&measurement.content, "", 0, true);
-    let existing_root = old.remove(&root_key);
-    let root_view = reconcile_node_view(
-        existing_root,
-        &view.content_clip,
-        root_key,
-        &measurement.content,
-        &layout,
-        0.0,
-        0.0,
-        inner_height,
-        mtm,
-    )?;
-    for (_, stale) in old {
-        stale.container.removeFromSuperview();
+        let (content_left, content_top_inset, inner_width, inner_height) =
+            item_content_geometry(placed.box_width, box_height, resolved);
+        placed.content_left = content_left;
+        placed.content_top_inset = content_top_inset;
+        view.content_clip.setFrame(NSRect::new(
+            NSPoint::new(content_left, box_height - content_top_inset - inner_height),
+            NSSize::new(inner_width, inner_height),
+        ));
+        let layout = barman_core::layout_styled_content(
+            &measurement.content,
+            &measurement.resolved_content,
+            &measurement.leaves,
+            inner_width,
+            inner_height,
+            resolved.align,
+        );
+        let mut old: std::collections::BTreeMap<String, NodeView> = view
+            .nodes
+            .drain(..)
+            .map(|node| (node.key.clone(), node))
+            .collect();
+        let root_key = node_key(&measurement.content, "", 0, true);
+        let existing_root = old.remove(&root_key);
+        let root_view = reconcile_node_view(
+            existing_root,
+            &view.content_clip,
+            root_key,
+            &measurement.content,
+            &layout,
+            0.0,
+            0.0,
+            inner_height,
+            mtm,
+            backing_scale_milli,
+            images,
+        )?;
+        for (_, stale) in old {
+            stale.container.removeFromSuperview();
+        }
+        view.nodes = vec![root_view];
+        placed.layout = Some(layout);
+        Ok(())
     }
-    view.nodes = vec![root_view];
-    placed.layout = Some(layout);
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1740,6 +1849,8 @@ unsafe fn render_items(
     views: &mut std::collections::BTreeMap<String, ItemView>,
     hovered: Option<&PointerSelection>,
     pressed: Option<&PointerSelection>,
+    backing_scale_milli: u32,
+    images: &mut ImageService,
 ) -> Result<Vec<PlacedItem>, String> {
     let mtm = main_thread_marker();
     let empty_nodes = std::collections::BTreeMap::new();
@@ -1835,7 +1946,16 @@ unsafe fn render_items(
         let view = views
             .entry(placed_item.id.clone())
             .or_insert_with(|| create_item_view(content, mtm));
-        update_item_view(view, placed_item, &measurement, &resolved, height, mtm)?;
+        update_item_view(
+            view,
+            placed_item,
+            &measurement,
+            &resolved,
+            height,
+            mtm,
+            backing_scale_milli,
+            images,
+        )?;
     }
     Ok(placed)
 }

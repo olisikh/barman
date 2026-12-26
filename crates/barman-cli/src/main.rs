@@ -3,6 +3,8 @@ mod bar;
 mod changeset;
 mod config;
 mod daemon;
+#[cfg(target_os = "macos")]
+mod images;
 mod layers;
 mod management;
 mod packages;

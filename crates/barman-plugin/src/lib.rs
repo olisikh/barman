@@ -1414,6 +1414,55 @@ mod tests {
     }
 
     #[test]
+    fn image_leaves_parse_fit_modes_and_reject_removed_icon_image_kind() {
+        let p = package(
+            r#"return {
+                items = { {
+                    id = 'art',
+                    content = {
+                        type = 'image',
+                        id = 'cover',
+                        source = '/tmp/art.png',
+                        width = 64,
+                        height = 48,
+                        fit = 'cover',
+                        template = true,
+                        style = { corner_radius = 8 },
+                    },
+                } },
+            }"#,
+        );
+        let runtime = test_load(&p, None).unwrap();
+        assert!(matches!(
+            &runtime.items[0].content,
+            barman_core::Content::Image {
+                source,
+                width: 64,
+                height: 48,
+                fit: barman_core::ImageFit::Cover,
+                template: true,
+                meta,
+            } if source == "/tmp/art.png"
+                && meta.id.as_deref() == Some("cover")
+                && meta.style.corner_radius == Some(8)
+        ));
+        let _ = fs::remove_dir_all(p);
+
+        for declaration in [
+            "{ id = 'x', content = { type = 'image', width = 8, height = 8 } }",
+            "{ id = 'x', content = { type = 'image', source = '', width = 8, height = 8 } }",
+            "{ id = 'x', content = { type = 'image', source = 'https://example.com/a.png', width = 8, height = 8 } }",
+            "{ id = 'x', content = { type = 'image', source = 'a.png', width = 0, height = 8 } }",
+            "{ id = 'x', content = { type = 'image', source = 'a.png', width = 8, height = 8, fit = 'crop' } }",
+            "{ id = 'x', content = { type = 'icon', style = { foreground = '#ffffff' }, icon = { kind = 'image', value = '/tmp/art.png' } } }",
+        ] {
+            let p = package(&format!("return {{ items = {{ {declaration} }} }}"));
+            assert!(test_load(&p, None).is_err(), "should reject {declaration}");
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+
+    #[test]
     fn invalid_content_declarations_are_rejected() {
         for declaration in [
             "{ id = 'x', content = { type = 'text', text = 'row', style = { foreground = 'red' } } }",

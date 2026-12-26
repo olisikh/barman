@@ -1,6 +1,6 @@
 # Interactive surfaces, popups, and images
 
-**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.4 (node/popup contracts, the tree-preserving layout/view pipeline, and pointer/event routing) are implemented; work units 11.5–11.8 are not implemented yet.
+**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.5 (node/popup contracts, the tree-preserving layout/view pipeline, pointer/event routing, and the async image leaf/pipeline) are implemented; work units 11.6–11.8 are not implemented yet.
 
 Barman is pre-alpha. This decision extends the content and interaction contract in place without an API-version bump or compatibility adapter. It builds on [ADR 0001](0001-widget-styling-and-interaction.md): appearance remains user-owned and typed, Lua exchanges data rather than AppKit objects, plugin callbacks stay on workers, and the renderer uses public AppKit APIs only.
 
@@ -151,9 +151,9 @@ Hit testing walks the topmost surface's interactive boxes, respects transparent 
 Add a first-class `image` leaf rather than overloading icon typography:
 
 - `source` is a local filesystem path (typically under `context.package_dir` or `context.cache_dir`). The host does not download from URLs or manage authentication in the first slice; trusted plugins fetch files into `cache_dir` from their worker.
-- Explicit dimensions are required or derived from a configured box size; `fit = "contain" | "cover"` controls aspect handling. Optional corner radius and clipping apply like other node boxes.
-- Tint is opt-in for template icons only; album artwork must render untinted unless the plugin/user explicitly requests tint.
-- Decode and scale off the AppKit main thread using public ImageIO/AppKit APIs. Cache decoded results by source path and file metadata, enforce documented initial caps (4096 px per dimension, 32 MiB source guard, and a decoded-memory budget), retain the previous image while a replacement loads, and emit deterministic diagnostics for missing, invalid, or over-limit images.
+- Explicit leaf `width` and `height` (positive logical dimensions) are required; node box style width/height can still override the border box like any styled node. `fit` controls how the decoded image maps into the resulting content box: `contain` fits the whole image preserving aspect and letterboxes; `cover` fills the box preserving aspect and center-crops overflow; `fill` stretches to the exact box (ignoring aspect); `none` draws at native pixel dimensions interpreted as logical points, centered and clipped; `scale_down` uses native size when it fits and otherwise behaves like `contain`. Optional `style.corner_radius` and clipping apply like other node boxes.
+- Tint is opt-in via `template = true` and uses the resolved `style.foreground`; the default `template = false` renders album artwork untinted.
+- Decode and scale off the AppKit main thread using public ImageIO/CoreGraphics APIs, using thumbnail/max-pixel decode options so the decode allocation stays bounded even if file metadata is misleading. Cache decoded rasters by source path, file metadata (length + modification time), fit, output box pixel dimensions, and backing scale. Initial caps are 4096 px per source/display dimension, 32 MiB source file, 64 MiB decoded bytes per image, and a 128 MiB LRU cache budget. Retain the previous image in the view while a replacement decodes or fails; emit one deterministic diagnostic per failed cache key for missing, invalid, over-limit, or local-path-violating sources.
 - View retention avoids reloading unchanged images on ticks or unrelated item updates. Removing the ad-hoc `icon.kind = "image"` path is an explicit pre-alpha breaking change: the image leaf replaces it in place, with all callers, plugins, examples, config/view serialization, tests, and docs migrated in the same change. The removed icon kind is rejected with a diagnostic rather than kept as a second contract.
 
 ### 6. Updates, reload, and failure

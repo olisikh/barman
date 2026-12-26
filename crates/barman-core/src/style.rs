@@ -2005,6 +2005,7 @@ mod tests {
             padding: 2,
             foreground: Some("#111111".into()),
             background: None,
+            display: None,
             style: Style {
                 background: Some("#222222".into()),
                 ..Style::default()

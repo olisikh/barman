@@ -511,6 +511,16 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
         if let Err(error) = barman_core::validate_style(&item.style) {
             return Err(decl(package, format!("item `{}` {error}", item.id)));
         }
+        if item
+            .display
+            .as_deref()
+            .is_some_and(|display| display.trim().is_empty())
+        {
+            return Err(decl(
+                package,
+                format!("item `{}` display must be non-empty", item.id),
+            ));
+        }
         if let Err(error) = barman_core::validate_content(&item.content) {
             return Err(decl(package, format!("item `{}` {error}", item.id)));
         }
@@ -561,6 +571,16 @@ fn validate_updates(
             return Err(decl(
                 package,
                 format!("invalid or repeated event update item ID `{}`", item.id),
+            ));
+        }
+        if item
+            .display
+            .as_deref()
+            .is_some_and(|display| display.trim().is_empty())
+        {
+            return Err(decl(
+                package,
+                format!("event update `{}` display must be non-empty", item.id),
             ));
         }
         if let Some(content) = &item.content {
@@ -647,6 +667,9 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
             }
             if update.background.is_some() {
                 existing.background = update.background;
+            }
+            if update.display.is_some() {
+                existing.display = update.display;
             }
             if let Some(style) = &update.style {
                 let target = existing.style.get_or_insert_with(Default::default);
@@ -1388,6 +1411,44 @@ mod tests {
     }
 
     #[test]
+    fn item_display_is_validated_and_updates_merge() {
+        for declaration in [
+            "{ id = 'x', display = '' }",
+            "{ id = 'x', display = '   ' }",
+        ] {
+            let p = package(&format!("return {{ items = {{ {declaration} }} }}"));
+            assert!(test_load(&p, None).is_err(), "should reject {declaration}");
+            let _ = fs::remove_dir_all(p);
+        }
+        let p = package(
+            r#"return {
+                items = { { id = 'x', display = 'Main Display' } },
+                on_event = function()
+                    return { { id = 'x', display = 'Secondary Display' } }
+                end,
+            }"#,
+        );
+        let mut runtime = test_load(&p, None).unwrap();
+        assert_eq!(runtime.items[0].display.as_deref(), Some("Main Display"));
+        let updates = runtime.event(&PluginEvent::from("replace")).unwrap();
+        assert_eq!(updates[0].display.as_deref(), Some("Secondary Display"));
+        let merged = merge_updates(
+            vec![ItemUpdate {
+                id: "x".into(),
+                display: Some("Main Display".into()),
+                ..empty_update("x")
+            }],
+            vec![ItemUpdate {
+                id: "x".into(),
+                display: Some("Secondary Display".into()),
+                ..empty_update("x")
+            }],
+        );
+        assert_eq!(merged[0].display.as_deref(), Some("Secondary Display"));
+        let _ = fs::remove_dir_all(p);
+    }
+
+    #[test]
     fn popup_updates_replace_the_complete_declaration_when_merged() {
         let first = barman_core::Popup {
             trigger: barman_core::PopupTrigger::Hover,
@@ -1511,6 +1572,7 @@ mod tests {
             padding: None,
             foreground: None,
             background: None,
+            display: None,
             style: None,
             states: None,
             state: None,

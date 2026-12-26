@@ -328,12 +328,12 @@ pub fn run_host(
         let mut group_ids: [Vec<String>; 3] =
             std::array::from_fn(|index| groups[index].iter().map(|(id, _)| id.clone()).collect());
         let mut images = ImageService::new();
-        let screen_frames = current_screen_frames(mtm);
-        if screen_frames.is_empty() {
+        let screens = current_screens(mtm);
+        if screens.is_empty() {
             return Err("AppKit did not report any screens".into());
         }
         let mut surfaces = create_bar_surfaces(
-            &screen_frames,
+            &screens,
             mtm,
             height,
             &bar,
@@ -365,8 +365,8 @@ pub fn run_host(
             if std::time::Instant::now() >= next_screen_check {
                 next_screen_check =
                     std::time::Instant::now() + std::time::Duration::from_millis(250);
-                let frames = current_screen_frames(mtm);
-                if screen_configuration_changed(&surfaces, &frames) {
+                let screens = current_screens(mtm);
+                if screen_configuration_changed(&surfaces, &screens) {
                     close_popup(
                         &mut open_popup,
                         &plugins,
@@ -379,7 +379,7 @@ pub fn run_host(
                     let _ = update_bar_hover(&plugins, None, &mut hovered);
                     pressed = None;
                     match create_bar_surfaces(
-                        &frames,
+                        &screens,
                         mtm,
                         height,
                         &bar,
@@ -1130,28 +1130,33 @@ fn rect_equal(left: NSRect, right: NSRect) -> bool {
         && left.size.height == right.size.height
 }
 
-fn current_screen_frames(mtm: MainThreadMarker) -> Vec<NSRect> {
-    let mut frames: Vec<NSRect> = NSScreen::screens(mtm)
+fn current_screens(mtm: MainThreadMarker) -> Vec<BarScreen> {
+    let mut screens: Vec<BarScreen> = NSScreen::screens(mtm)
         .iter()
-        .map(|screen| screen.frame())
+        .map(|screen| BarScreen {
+            frame: screen.frame(),
+            display_name: screen.localizedName().to_string(),
+        })
         .collect();
-    frames.sort_by(|left, right| {
-        left.origin
+    screens.sort_by(|left, right| {
+        left.frame
+            .origin
             .x
-            .total_cmp(&right.origin.x)
-            .then(left.origin.y.total_cmp(&right.origin.y))
-            .then(left.size.width.total_cmp(&right.size.width))
-            .then(left.size.height.total_cmp(&right.size.height))
+            .total_cmp(&right.frame.origin.x)
+            .then(left.frame.origin.y.total_cmp(&right.frame.origin.y))
+            .then(left.frame.size.width.total_cmp(&right.frame.size.width))
+            .then(left.frame.size.height.total_cmp(&right.frame.size.height))
+            .then(left.display_name.cmp(&right.display_name))
     });
-    frames
+    screens
 }
 
-fn screen_configuration_changed(surfaces: &[BarSurface], frames: &[NSRect]) -> bool {
-    surfaces.len() != frames.len()
-        || surfaces
-            .iter()
-            .zip(frames)
-            .any(|(surface, frame)| !rect_equal(surface.screen_frame, *frame))
+fn screen_configuration_changed(surfaces: &[BarSurface], screens: &[BarScreen]) -> bool {
+    surfaces.len() != screens.len()
+        || surfaces.iter().zip(screens).any(|(surface, screen)| {
+            !rect_equal(surface.screen_frame, screen.frame)
+                || surface.display_name != screen.display_name
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1159,7 +1164,7 @@ fn screen_configuration_changed(surfaces: &[BarSurface], frames: &[NSRect]) -> b
 /// Must run on the main thread inside a live AppKit autorelease pool.
 unsafe fn create_bar_surface(
     mtm: MainThreadMarker,
-    screen_frame: NSRect,
+    screen: &BarScreen,
     height: f64,
     bar: &BarConfig,
     theme: &Theme,
@@ -1169,6 +1174,7 @@ unsafe fn create_bar_surface(
     images: &mut ImageService,
 ) -> Result<BarSurface, String> {
     unsafe {
+        let screen_frame = screen.frame;
         let window = BarWindow::new(
             mtm,
             bar_window_frame(screen_frame, height),
@@ -1213,6 +1219,7 @@ unsafe fn create_bar_surface(
             item_configs,
             items,
             group_ids,
+            &screen.display_name,
             &mut views,
             None,
             None,
@@ -1228,6 +1235,7 @@ unsafe fn create_bar_surface(
             content_view,
             _tracking_area: tracking_area,
             screen_frame,
+            display_name: screen.display_name.clone(),
             views,
             placed,
             backing_scale_milli,
@@ -1239,7 +1247,7 @@ unsafe fn create_bar_surface(
 /// # Safety
 /// Must run on the main thread inside a live AppKit autorelease pool.
 unsafe fn create_bar_surfaces(
-    screen_frames: &[NSRect],
+    screens: &[BarScreen],
     mtm: MainThreadMarker,
     height: f64,
     bar: &BarConfig,
@@ -1250,11 +1258,11 @@ unsafe fn create_bar_surfaces(
     images: &mut ImageService,
 ) -> Result<Vec<BarSurface>, String> {
     unsafe {
-        let mut surfaces = Vec::with_capacity(screen_frames.len());
-        for screen_frame in screen_frames {
+        let mut surfaces = Vec::with_capacity(screens.len());
+        for screen in screens {
             match create_bar_surface(
                 mtm,
-                *screen_frame,
+                screen,
                 height,
                 bar,
                 theme,
@@ -1313,6 +1321,7 @@ unsafe fn render_bar_surfaces(
                 item_configs,
                 items,
                 group_ids,
+                &surface.display_name,
                 &mut surface.views,
                 hovered_selection,
                 pressed_selection,
@@ -1452,6 +1461,9 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
     if let Some(value) = update.background {
         item.background = Some(value);
     }
+    if let Some(value) = update.display {
+        item.display = Some(value);
+    }
     if let Some(style) = update.style {
         item.style.merge(&style);
     }
@@ -1548,9 +1560,16 @@ struct BarSurface {
     content_view: Retained<NSView>,
     _tracking_area: Retained<NSTrackingArea>,
     screen_frame: NSRect,
+    display_name: String,
     views: std::collections::BTreeMap<String, ItemView>,
     placed: Vec<PlacedItem>,
     backing_scale_milli: u32,
+}
+
+#[derive(Clone, Debug)]
+struct BarScreen {
+    frame: NSRect,
+    display_name: String,
 }
 
 enum IconContent {
@@ -2869,6 +2888,12 @@ unsafe fn update_item_view(
     }
 }
 
+fn item_visible_on_display(item: &Item, display_name: &str) -> bool {
+    item.display
+        .as_deref()
+        .is_none_or(|display| display == display_name)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool; `content` must be a valid
@@ -2882,6 +2907,7 @@ unsafe fn render_items(
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     items: &std::collections::BTreeMap<String, Item>,
     groups: &[Vec<String>; 3],
+    display_name: &str,
     views: &mut std::collections::BTreeMap<String, ItemView>,
     hovered: Option<&PointerSelection>,
     pressed: Option<&PointerSelection>,
@@ -2892,7 +2918,10 @@ unsafe fn render_items(
     let empty_nodes = std::collections::BTreeMap::new();
     let mut measurements = std::collections::BTreeMap::new();
     for id in groups.iter().flatten() {
-        if let Some(item) = items.get(id).filter(|item| item.visible) {
+        if let Some(item) = items
+            .get(id)
+            .filter(|item| item.visible && item_visible_on_display(item, display_name))
+        {
             let hovered_item = hovered
                 .filter(|selection| selection.item == *id)
                 .map(|_| id.as_str());
@@ -4004,6 +4033,32 @@ margin=10
         let clipped = layout_placed(80.0, 10.0, &groups, &items, &measurements, 6.0);
         assert_eq!(clipped.len(), 2);
         assert!(clipped[1].width < 50.0);
+    }
+
+    #[test]
+    fn item_display_filters_items_to_matching_surfaces() {
+        let mut item = Item {
+            id: "x".into(),
+            display: Some("Main Display".into()),
+            visible: true,
+            ..Default::default()
+        };
+        assert!(item_visible_on_display(&item, "Main Display"));
+        assert!(!item_visible_on_display(&item, "Secondary Display"));
+        item.display = None;
+        assert!(item_visible_on_display(&item, "Main Display"));
+        assert!(item_visible_on_display(&item, "Secondary Display"));
+        apply_update(
+            &mut item,
+            barman_core::ItemUpdate {
+                id: "x".into(),
+                display: Some("Secondary Display".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(item.display.as_deref(), Some("Secondary Display"));
+        assert!(!item_visible_on_display(&item, "Main Display"));
+        assert!(item_visible_on_display(&item, "Secondary Display"));
     }
 
     #[test]

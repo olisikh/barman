@@ -349,6 +349,8 @@ pub struct Item {
     pub foreground: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     #[serde(default, skip_serializing_if = "Style::is_empty")]
     pub style: Style,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -385,6 +387,8 @@ pub struct ItemUpdate {
     pub foreground: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<Style>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -664,6 +668,7 @@ mod tests {
             padding: 0,
             foreground: None,
             background: None,
+            display: None,
             style: Style::default(),
             states: BTreeMap::new(),
             state: None,

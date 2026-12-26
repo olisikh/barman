@@ -315,35 +315,7 @@ pub fn run_host(
         let _pool = NSAutoreleasePool::new();
         let app = NSApplication::sharedApplication(mtm);
         let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        let screen = NSScreen::mainScreen(mtm).ok_or("AppKit did not report a primary screen")?;
-        let screen_frame = screen.frame();
         let mut height = f64::from(bar.height);
-        let window_rect = NSRect::new(
-            NSPoint::new(
-                screen_frame.origin.x,
-                screen_frame.origin.y + screen_frame.size.height - height,
-            ),
-            NSSize::new(screen_frame.size.width, height),
-        );
-        let window = BarWindow::new(
-            mtm,
-            window_rect,
-            NSWindowStyleMask::Borderless,
-            NSBackingStoreType::Buffered,
-            false,
-        );
-        // Keep the bar above normal/floating windows but below the macOS menu bar
-        // (and status items), so an auto-hidden menu bar can appear over it.
-        window.setLevel(NSMainMenuWindowLevel - 2);
-        window.setOpaque(color_alpha(&bar.background) == 255);
-        window.setHasShadow(false);
-        window.setBackgroundColor(Some(&color(&bar.background)));
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-
         let mut items: std::collections::BTreeMap<String, Item> = plugins
             .iter()
             .flat_map(|plugin| {
@@ -355,61 +327,84 @@ pub fn run_host(
             .collect();
         let mut group_ids: [Vec<String>; 3] =
             std::array::from_fn(|index| groups[index].iter().map(|(id, _)| id.clone()).collect());
-        let content_view = window
-            .contentView()
-            .ok_or("AppKit window has no content view")?;
-        let tracking_area = NSTrackingArea::initWithRect_options_owner_userInfo(
-            NSTrackingArea::alloc(),
-            content_view.bounds(),
-            NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::MouseMoved
-                | NSTrackingAreaOptions::ActiveAlways
-                | NSTrackingAreaOptions::InVisibleRect
-                | NSTrackingAreaOptions::EnabledDuringMouseDrag,
-            Some(content_view.as_ref()),
-            None,
-        );
-        content_view.addTrackingArea(&tracking_area);
-        let mut views: std::collections::BTreeMap<String, ItemView> =
-            std::collections::BTreeMap::new();
         let mut images = ImageService::new();
-        let backing_scale_milli =
-            ((window.backingScaleFactor() * 1000.0).round().max(1000.0) as u32).max(1);
-        let mut placed: Vec<PlacedItem> = render_items(
-            &content_view,
-            screen_frame.size.width,
+        let screen_frames = current_screen_frames(mtm);
+        if screen_frames.is_empty() {
+            return Err("AppKit did not report any screens".into());
+        }
+        let mut surfaces = create_bar_surfaces(
+            &screen_frames,
+            mtm,
             height,
             &bar,
             &theme,
             &item_configs,
             &items,
             &group_ids,
-            &mut views,
-            None,
-            None,
-            backing_scale_milli,
             &mut images,
         )?;
         for diagnostic in images.take_diagnostics() {
             eprintln!("barman: {diagnostic}");
         }
-        let mut hovered: Option<PointerSelection> = None;
-        let mut pressed: Option<PointerSelection> = None;
+        let mut hovered: Option<BarSelection> = None;
+        let mut pressed: Option<BarSelection> = None;
         let mut open_popup: Option<OpenPopup> = None;
         let mut hovered_popup: Option<PointerSelection> = None;
         let mut pressed_popup: Option<PointerSelection> = None;
         let mut popup_close_deadline: Option<std::time::Instant> = None;
         let mut popup_pointer_inside = false;
         let mut mouse_buttons_down: usize = 0;
-        window.setAcceptsMouseMovedEvents(true);
-        // Explicitly order the window onscreen before entering the event loop.
-        window.makeKeyAndOrderFront(None);
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
+        let mut next_screen_check =
+            std::time::Instant::now() + std::time::Duration::from_millis(250);
         let mut next_tick = std::time::Instant::now();
         let mut next_animation = std::collections::BTreeMap::new();
         loop {
             let _iteration_pool = NSAutoreleasePool::new();
+            if std::time::Instant::now() >= next_screen_check {
+                next_screen_check =
+                    std::time::Instant::now() + std::time::Duration::from_millis(250);
+                let frames = current_screen_frames(mtm);
+                if screen_configuration_changed(&surfaces, &frames) {
+                    close_popup(
+                        &mut open_popup,
+                        &plugins,
+                        &mut hovered_popup,
+                        &mut pressed_popup,
+                        &mut popup_close_deadline,
+                        true,
+                    );
+                    popup_pointer_inside = false;
+                    let _ = update_bar_hover(&plugins, None, &mut hovered);
+                    pressed = None;
+                    match create_bar_surfaces(
+                        &frames,
+                        mtm,
+                        height,
+                        &bar,
+                        &theme,
+                        &item_configs,
+                        &items,
+                        &group_ids,
+                        &mut images,
+                    ) {
+                        Ok(mut next) => {
+                            remove_bar_surfaces(&mut surfaces);
+                            for surface in &next {
+                                surface.window.setAcceptsMouseMovedEvents(true);
+                            }
+                            surfaces = std::mem::take(&mut next);
+                        }
+                        Err(error) => {
+                            eprintln!("barman: screen update error: {error}");
+                        }
+                    }
+                    for diagnostic in images.take_diagnostics() {
+                        eprintln!("barman: {diagnostic}");
+                    }
+                }
+            }
             match commands.try_recv() {
                 Ok(Command::Stop(reply)) => {
                     if request_stop(reply, publication_result.is_some(), &mut deferred_stops) {
@@ -500,10 +495,7 @@ pub fn run_host(
                                             &mut failed,
                                             &mut diagnostics,
                                             &mut failed_plugins,
-                                            &window,
-                                            screen_frame,
-                                            &mut views,
-                                            &mut placed,
+                                            &mut surfaces,
                                             hovered.as_ref(),
                                             pressed.as_ref(),
                                             &mut images,
@@ -564,10 +556,7 @@ pub fn run_host(
                                     &mut failed,
                                     &mut diagnostics,
                                     &mut failed_plugins,
-                                    &window,
-                                    screen_frame,
-                                    &mut views,
-                                    &mut placed,
+                                    &mut surfaces,
                                     hovered.as_ref(),
                                     pressed.as_ref(),
                                     &mut images,
@@ -628,23 +617,26 @@ pub fn run_host(
             );
             let mut interaction_changed = false;
             let mut popup_changed = false;
-            let mut pending_popup_toggle: Option<String> = None;
+            let mut pending_popup_toggle: Option<BarSelection> = None;
             if let Some(event) = event {
                 let modifiers = event_modifiers(&event);
                 let screen_location = NSEvent::mouseLocation();
-                let bar_frame = window.frame();
+                let geometries: Vec<_> = surfaces
+                    .iter()
+                    .map(|surface| (surface.window.frame(), surface.placed.as_slice()))
+                    .collect();
                 let bar_selection =
-                    locate_bar_at_screen(&placed, &items, height, bar_frame, screen_location);
+                    locate_bar_pointer(&geometries, &items, height, screen_location);
                 let inside_popup = open_popup
                     .as_ref()
                     .is_some_and(|open| pointer_inside_popup(open, screen_location));
                 let popup_selection = open_popup
                     .as_ref()
                     .and_then(|open| locate_popup_pointer(open, screen_location));
-                let on_popup_owner = bar_selection.as_ref().is_some_and(|selection| {
-                    open_popup
-                        .as_ref()
-                        .is_some_and(|open| selection.item == open.item_id)
+                let on_popup_owner = bar_selection.as_ref().is_some_and(|bar| {
+                    open_popup.as_ref().is_some_and(|open| {
+                        open.bar_surface == bar.surface && open.item_id == bar.selection.item
+                    })
                 });
                 if open_popup.is_some()
                     && !inside_popup
@@ -691,20 +683,20 @@ pub fn run_host(
                                 );
                             }
                         } else if let Some(selection) = pressed.take() {
-                            if released_click(&selection, bar_selection.as_ref()).is_some() {
+                            if released_bar_click(&selection, bar_selection.as_ref()).is_some() {
                                 dispatch_selection_event(
                                     &plugins,
-                                    &selection,
+                                    &selection.selection,
                                     "click",
                                     Some(1),
                                     modifiers.clone(),
                                 );
                                 if items
-                                    .get(&selection.item)
+                                    .get(&selection.selection.item)
                                     .and_then(|item| item.popup.as_ref())
                                     .is_some_and(|popup| popup.trigger == PopupTrigger::Click)
                                 {
-                                    pending_popup_toggle = Some(selection.item.clone());
+                                    pending_popup_toggle = Some(selection);
                                 }
                             }
                         }
@@ -723,36 +715,41 @@ pub fn run_host(
                                 }
                             }
                         } else if let Some(selection) = bar_selection.clone() {
-                            let id = selection.item.clone();
+                            let id = selection.selection.item.clone();
                             if let Some(item) = items.get(&id) {
                                 if item
                                     .popup
                                     .as_ref()
                                     .is_some_and(|popup| popup.trigger == PopupTrigger::RightClick)
                                 {
-                                    pending_popup_toggle = Some(id);
+                                    pending_popup_toggle = Some(selection);
                                 } else if !item.menu.is_empty() {
-                                    let local = NSPoint::new(
-                                        screen_location.x - bar_frame.origin.x,
-                                        screen_location.y - bar_frame.origin.y,
-                                    );
-                                    if let Some(action) =
-                                        show_context_menu(&content_view, local, &item.menu)
-                                    {
-                                        dispatch_item_event(
-                                            &plugins,
-                                            &id,
-                                            "menu_action",
-                                            None,
-                                            Some(2),
-                                            modifiers.clone(),
-                                            Some(action),
+                                    if let Some(surface) = surfaces.get(selection.surface) {
+                                        let bar_frame = surface.window.frame();
+                                        let local = NSPoint::new(
+                                            screen_location.x - bar_frame.origin.x,
+                                            screen_location.y - bar_frame.origin.y,
                                         );
+                                        if let Some(action) = show_context_menu(
+                                            &surface.content_view,
+                                            local,
+                                            &item.menu,
+                                        ) {
+                                            dispatch_item_event(
+                                                &plugins,
+                                                &id,
+                                                "menu_action",
+                                                None,
+                                                Some(2),
+                                                modifiers.clone(),
+                                                Some(action),
+                                            );
+                                        }
                                     }
                                 } else {
                                     dispatch_selection_event(
                                         &plugins,
-                                        &selection,
+                                        &selection.selection,
                                         "right_click",
                                         Some(2),
                                         modifiers.clone(),
@@ -774,11 +771,14 @@ pub fn run_host(
             // Reconcile hover and popup pointer state from the current global
             // pointer position so enter/leave do not depend on continuous motion.
             let screen_location = NSEvent::mouseLocation();
-            let bar_frame = window.frame();
+            let geometries: Vec<_> = surfaces
+                .iter()
+                .map(|surface| (surface.window.frame(), surface.placed.as_slice()))
+                .collect();
             let bar_pointer_selection =
-                locate_bar_at_screen(&placed, &items, height, bar_frame, screen_location);
+                locate_bar_pointer(&geometries, &items, height, screen_location);
             interaction_changed |=
-                update_hover(&plugins, bar_pointer_selection.clone(), &mut hovered);
+                update_bar_hover(&plugins, bar_pointer_selection.clone(), &mut hovered);
             let inside_popup_now = open_popup
                 .as_ref()
                 .is_some_and(|open| pointer_inside_popup(open, screen_location));
@@ -797,9 +797,9 @@ pub fn run_host(
             mouse_buttons_down = buttons;
             if newly_pressed != 0 {
                 if let Some(open) = open_popup.as_ref() {
-                    let on_owner = bar_pointer_selection
-                        .as_ref()
-                        .is_some_and(|selection| selection.item == open.item_id);
+                    let on_owner = bar_pointer_selection.as_ref().is_some_and(|bar| {
+                        open.bar_surface == bar.surface && open.item_id == bar.selection.item
+                    });
                     if !inside_popup_now && !on_owner {
                         close_popup(
                             &mut open_popup,
@@ -865,7 +865,8 @@ pub fn run_host(
                 }
             }
 
-            if let Some(item_id) = pending_popup_toggle.take() {
+            if let Some(toggle) = pending_popup_toggle.take() {
+                let item_id = toggle.selection.item.clone();
                 if open_popup
                     .as_ref()
                     .is_some_and(|open| open.item_id == item_id)
@@ -893,18 +894,19 @@ pub fn run_host(
                         &mut popup_close_deadline,
                         true,
                     );
-                    open_popup = open_popup_for(
-                        &item_id,
-                        &placed,
-                        &items,
-                        &bar,
-                        &theme,
-                        &item_configs,
-                        &window,
-                        mtm,
-                        backing_scale_milli,
-                        &mut images,
-                    );
+                    if let Some(surface) = surfaces.get(toggle.surface) {
+                        open_popup = open_popup_for(
+                            &item_id,
+                            toggle.surface,
+                            surface,
+                            &items,
+                            &bar,
+                            &theme,
+                            &item_configs,
+                            mtm,
+                            &mut images,
+                        );
+                    }
                     if open_popup.is_some() {
                         popup_changed = true;
                         popup_pointer_inside = false;
@@ -913,9 +915,10 @@ pub fn run_host(
             }
 
             let close_missing = open_popup.as_ref().is_some_and(|open| {
-                !items
-                    .get(&open.item_id)
-                    .is_some_and(|item| item.visible && item.popup.is_some())
+                open.bar_surface >= surfaces.len()
+                    || !items
+                        .get(&open.item_id)
+                        .is_some_and(|item| item.visible && item.popup.is_some())
             });
             if close_missing {
                 let item_exists = open_popup
@@ -933,7 +936,8 @@ pub fn run_host(
                 popup_pointer_inside = false;
             }
 
-            if let Some(owner_id) = hovered.as_ref().map(|selection| selection.item.clone()) {
+            if let Some(owner) = hovered.as_ref() {
+                let owner_id = owner.selection.item.clone();
                 let wants_hover_popup = items
                     .get(&owner_id)
                     .and_then(|item| item.popup.as_ref())
@@ -943,18 +947,19 @@ pub fn run_host(
                 // existing hover popup is not replaced until its leave grace
                 // expires so adjacent hover transitions do not race/flash.
                 if wants_hover_popup && open_popup.is_none() {
-                    open_popup = open_popup_for(
-                        &owner_id,
-                        &placed,
-                        &items,
-                        &bar,
-                        &theme,
-                        &item_configs,
-                        &window,
-                        mtm,
-                        backing_scale_milli,
-                        &mut images,
-                    );
+                    if let Some(surface) = surfaces.get(owner.surface) {
+                        open_popup = open_popup_for(
+                            &owner_id,
+                            owner.surface,
+                            surface,
+                            &items,
+                            &bar,
+                            &theme,
+                            &item_configs,
+                            mtm,
+                            &mut images,
+                        );
+                    }
                     if open_popup.is_some() {
                         popup_changed = true;
                         popup_pointer_inside = false;
@@ -965,9 +970,10 @@ pub fn run_host(
             let mut close_hover = false;
             if let Some(open) = open_popup.as_ref() {
                 if open.trigger == PopupTrigger::Hover {
-                    let anchor_hovered = hovered
-                        .as_ref()
-                        .is_some_and(|selection| selection.item == open.item_id);
+                    let anchor_hovered = hovered.as_ref().is_some_and(|selection| {
+                        selection.surface == open.bar_surface
+                            && selection.selection.item == open.item_id
+                    });
                     if anchor_hovered || inside_popup_now {
                         popup_close_deadline = None;
                     } else {
@@ -995,24 +1001,26 @@ pub fn run_host(
                 );
                 popup_changed = true;
                 popup_pointer_inside = false;
-                if let Some(owner_id) = hovered.as_ref().map(|selection| selection.item.clone()) {
+                if let Some(owner) = hovered.as_ref() {
+                    let owner_id = owner.selection.item.clone();
                     let wants_hover_popup = items
                         .get(&owner_id)
                         .and_then(|item| item.popup.as_ref())
                         .is_some_and(|popup| popup.trigger == PopupTrigger::Hover);
                     if wants_hover_popup {
-                        open_popup = open_popup_for(
-                            &owner_id,
-                            &placed,
-                            &items,
-                            &bar,
-                            &theme,
-                            &item_configs,
-                            &window,
-                            mtm,
-                            backing_scale_milli,
-                            &mut images,
-                        );
+                        if let Some(surface) = surfaces.get(owner.surface) {
+                            open_popup = open_popup_for(
+                                &owner_id,
+                                owner.surface,
+                                surface,
+                                &items,
+                                &bar,
+                                &theme,
+                                &item_configs,
+                                mtm,
+                                &mut images,
+                            );
+                        }
                         if open_popup.is_some() {
                             popup_changed = true;
                             popup_pointer_inside = false;
@@ -1036,24 +1044,18 @@ pub fn run_host(
                 for group in &mut group_ids {
                     group.retain(|id| items.contains_key(id));
                 }
-                match render_items(
-                    &content_view,
-                    screen_frame.size.width,
+                render_bar_surfaces(
+                    &mut surfaces,
                     height,
                     &bar,
                     &theme,
                     &item_configs,
                     &items,
                     &group_ids,
-                    &mut views,
                     hovered.as_ref(),
                     pressed.as_ref(),
-                    backing_scale_milli,
                     &mut images,
-                ) {
-                    Ok(next) => placed = next,
-                    Err(error) => eprintln!("barman: render error: {error}"),
-                }
+                );
                 if open_popup.is_some() {
                     popup_changed = true;
                 }
@@ -1063,21 +1065,22 @@ pub fn run_host(
                     .as_ref()
                     .is_some_and(|open| pointer_inside_popup(open, screen_location));
                 let result = if let Some(open) = open_popup.as_mut() {
-                    update_popup_window(
-                        open,
-                        &placed,
-                        &items,
-                        &bar,
-                        &theme,
-                        &item_configs,
-                        &window,
-                        hovered_popup.as_ref(),
-                        pressed_popup.as_ref(),
-                        pointer_inside,
-                        mtm,
-                        backing_scale_milli,
-                        &mut images,
-                    )
+                    match surfaces.get(open.bar_surface) {
+                        Some(surface) => update_popup_window(
+                            open,
+                            &items,
+                            &bar,
+                            &theme,
+                            &item_configs,
+                            surface,
+                            hovered_popup.as_ref(),
+                            pressed_popup.as_ref(),
+                            pointer_inside,
+                            mtm,
+                            &mut images,
+                        ),
+                        None => Ok(false),
+                    }
                 } else {
                     Ok(true)
                 };
@@ -1110,10 +1113,223 @@ pub fn run_host(
     Ok(())
 }
 
+fn bar_window_frame(screen_frame: NSRect, height: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            screen_frame.origin.x,
+            screen_frame.origin.y + screen_frame.size.height - height,
+        ),
+        NSSize::new(screen_frame.size.width, height),
+    )
+}
+
+fn rect_equal(left: NSRect, right: NSRect) -> bool {
+    left.origin.x == right.origin.x
+        && left.origin.y == right.origin.y
+        && left.size.width == right.size.width
+        && left.size.height == right.size.height
+}
+
+fn current_screen_frames(mtm: MainThreadMarker) -> Vec<NSRect> {
+    let mut frames: Vec<NSRect> = NSScreen::screens(mtm)
+        .iter()
+        .map(|screen| screen.frame())
+        .collect();
+    frames.sort_by(|left, right| {
+        left.origin
+            .x
+            .total_cmp(&right.origin.x)
+            .then(left.origin.y.total_cmp(&right.origin.y))
+            .then(left.size.width.total_cmp(&right.size.width))
+            .then(left.size.height.total_cmp(&right.size.height))
+    });
+    frames
+}
+
+fn screen_configuration_changed(surfaces: &[BarSurface], frames: &[NSRect]) -> bool {
+    surfaces.len() != frames.len()
+        || surfaces
+            .iter()
+            .zip(frames)
+            .any(|(surface, frame)| !rect_equal(surface.screen_frame, *frame))
+}
+
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// Must run on the main thread inside a live AppKit autorelease pool.
+unsafe fn create_bar_surface(
+    mtm: MainThreadMarker,
+    screen_frame: NSRect,
+    height: f64,
+    bar: &BarConfig,
+    theme: &Theme,
+    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    items: &std::collections::BTreeMap<String, Item>,
+    group_ids: &[Vec<String>; 3],
+    images: &mut ImageService,
+) -> Result<BarSurface, String> {
+    unsafe {
+        let window = BarWindow::new(
+            mtm,
+            bar_window_frame(screen_frame, height),
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        // Keep every bar above normal/floating windows but below the macOS menu
+        // bar (and status items), so an auto-hidden menu bar can appear over it.
+        window.setLevel(NSMainMenuWindowLevel - 2);
+        window.setOpaque(color_alpha(&bar.background) == 255);
+        window.setHasShadow(false);
+        window.setBackgroundColor(Some(&color(&bar.background)));
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        window.setReleasedWhenClosed(false);
+        let content_view = window
+            .contentView()
+            .ok_or("AppKit window has no content view")?;
+        let tracking_area = NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            content_view.bounds(),
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect
+                | NSTrackingAreaOptions::EnabledDuringMouseDrag,
+            Some(content_view.as_ref()),
+            None,
+        );
+        content_view.addTrackingArea(&tracking_area);
+        let mut views = std::collections::BTreeMap::new();
+        let placed = render_items(
+            &content_view,
+            screen_frame.size.width,
+            height,
+            bar,
+            theme,
+            item_configs,
+            items,
+            group_ids,
+            &mut views,
+            None,
+            None,
+            ((window.backingScaleFactor() * 1000.0).round().max(1000.0) as u32).max(1),
+            images,
+        )?;
+        let backing_scale_milli =
+            ((window.backingScaleFactor() * 1000.0).round().max(1000.0) as u32).max(1);
+        window.setAcceptsMouseMovedEvents(true);
+        window.makeKeyAndOrderFront(None);
+        Ok(BarSurface {
+            window,
+            content_view,
+            _tracking_area: tracking_area,
+            screen_frame,
+            views,
+            placed,
+            backing_scale_milli,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// Must run on the main thread inside a live AppKit autorelease pool.
+unsafe fn create_bar_surfaces(
+    screen_frames: &[NSRect],
+    mtm: MainThreadMarker,
+    height: f64,
+    bar: &BarConfig,
+    theme: &Theme,
+    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    items: &std::collections::BTreeMap<String, Item>,
+    group_ids: &[Vec<String>; 3],
+    images: &mut ImageService,
+) -> Result<Vec<BarSurface>, String> {
+    unsafe {
+        let mut surfaces = Vec::with_capacity(screen_frames.len());
+        for screen_frame in screen_frames {
+            match create_bar_surface(
+                mtm,
+                *screen_frame,
+                height,
+                bar,
+                theme,
+                item_configs,
+                items,
+                group_ids,
+                images,
+            ) {
+                Ok(surface) => surfaces.push(surface),
+                Err(error) => {
+                    remove_bar_surfaces(&mut surfaces);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(surfaces)
+    }
+}
+
+fn remove_bar_surfaces(surfaces: &mut Vec<BarSurface>) {
+    for surface in surfaces.drain(..) {
+        surface.window.orderOut(None);
+        surface.window.close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// Must run on the main thread inside a live AppKit autorelease pool with valid live views.
+unsafe fn render_bar_surfaces(
+    surfaces: &mut [BarSurface],
+    height: f64,
+    bar: &BarConfig,
+    theme: &Theme,
+    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    items: &std::collections::BTreeMap<String, Item>,
+    group_ids: &[Vec<String>; 3],
+    hovered: Option<&BarSelection>,
+    pressed: Option<&BarSelection>,
+    images: &mut ImageService,
+) {
+    unsafe {
+        for (index, surface) in surfaces.iter_mut().enumerate() {
+            let hovered_selection = hovered
+                .filter(|selection| selection.surface == index)
+                .map(|selection| &selection.selection);
+            let pressed_selection = pressed
+                .filter(|selection| selection.surface == index)
+                .map(|selection| &selection.selection);
+            match render_items(
+                &surface.content_view,
+                surface.screen_frame.size.width,
+                height,
+                bar,
+                theme,
+                item_configs,
+                items,
+                group_ids,
+                &mut surface.views,
+                hovered_selection,
+                pressed_selection,
+                surface.backing_scale_milli,
+                images,
+            ) {
+                Ok(next) => surface.placed = next,
+                Err(error) => eprintln!("barman: render error: {error}"),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Applies all existing AppKit loop state at one commit point.
 /// # Safety
-/// Must run on the main thread inside a live AppKit autorelease pool with a valid bar
-/// content view and plugin handles that outlive this call.
+/// Must run on the main thread inside a live AppKit autorelease pool with valid bar
+/// content views and plugin handles that outlive this call.
 unsafe fn apply_session(
     candidate: Session,
     bar: &mut BarConfig,
@@ -1127,12 +1343,9 @@ unsafe fn apply_session(
     failed: &mut std::collections::HashSet<String>,
     diagnostics: &mut Vec<String>,
     failed_plugins: &mut Vec<(String, String)>,
-    window: &NSWindow,
-    screen_frame: NSRect,
-    views: &mut std::collections::BTreeMap<String, ItemView>,
-    placed: &mut Vec<PlacedItem>,
-    hovered: Option<&PointerSelection>,
-    pressed: Option<&PointerSelection>,
+    surfaces: &mut [BarSurface],
+    hovered: Option<&BarSelection>,
+    pressed: Option<&BarSelection>,
     images: &mut ImageService,
     font_files: &mut Vec<PathBuf>,
     registered_fonts: &mut std::collections::HashSet<PathBuf>,
@@ -1150,16 +1363,6 @@ unsafe fn apply_session(
         *plugins = candidate.plugins;
         *diagnostics = candidate.diagnostics;
         *failed_plugins = candidate.failed_plugins;
-        let frame = NSRect::new(
-            NSPoint::new(
-                screen_frame.origin.x,
-                screen_frame.origin.y + screen_frame.size.height - *height,
-            ),
-            NSSize::new(screen_frame.size.width, *height),
-        );
-        window.setFrame_display(frame, true);
-        window.setOpaque(color_alpha(&bar.background) == 255);
-        window.setBackgroundColor(Some(&color(&bar.background)));
         *items = plugins
             .iter()
             .flat_map(|p| {
@@ -1170,27 +1373,28 @@ unsafe fn apply_session(
             .collect();
         *group_ids = std::array::from_fn(|i| groups[i].iter().map(|(id, _)| id.clone()).collect());
         failed.clear();
-        match window.contentView() {
-            Some(content_view) => match render_items(
-                &content_view,
-                screen_frame.size.width,
-                *height,
-                bar,
-                theme,
-                item_configs,
-                items,
-                group_ids,
-                views,
-                hovered,
-                pressed,
-                ((window.backingScaleFactor() * 1000.0).round().max(1000.0) as u32).max(1),
-                images,
-            ) {
-                Ok(next) => *placed = next,
-                Err(error) => eprintln!("barman: render error: {error}"),
-            },
-            None => eprintln!("barman: render error: AppKit window has no content view"),
+        for surface in surfaces.iter_mut() {
+            let frame = bar_window_frame(surface.screen_frame, *height);
+            surface.window.setFrame_display(frame, true);
+            surface
+                .window
+                .setOpaque(color_alpha(&bar.background) == 255);
+            surface
+                .window
+                .setBackgroundColor(Some(&color(&bar.background)));
         }
+        render_bar_surfaces(
+            surfaces,
+            *height,
+            bar,
+            theme,
+            item_configs,
+            items,
+            group_ids,
+            hovered,
+            pressed,
+            images,
+        );
         update_snapshot(
             snapshot,
             config_path,
@@ -1299,6 +1503,12 @@ struct PointerSelection {
     node: Option<NodeTarget>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BarSelection {
+    surface: usize,
+    selection: PointerSelection,
+}
+
 #[derive(Clone, Debug)]
 struct ItemMeasurement {
     /// Border-box width (the configured `width` applies to this box).
@@ -1331,6 +1541,16 @@ struct ItemView {
     container: Retained<NSView>,
     content_clip: Retained<NSView>,
     nodes: Vec<NodeView>,
+}
+
+struct BarSurface {
+    window: Retained<BarWindow>,
+    content_view: Retained<NSView>,
+    _tracking_area: Retained<NSTrackingArea>,
+    screen_frame: NSRect,
+    views: std::collections::BTreeMap<String, ItemView>,
+    placed: Vec<PlacedItem>,
+    backing_scale_milli: u32,
 }
 
 enum IconContent {
@@ -1709,8 +1929,24 @@ fn locate_bar_at_screen(
     locate_pointer(placed, items, bar_height, local)
 }
 
+fn locate_bar_pointer(
+    geometries: &[(NSRect, &[PlacedItem])],
+    items: &std::collections::BTreeMap<String, Item>,
+    bar_height: f64,
+    screen_location: NSPoint,
+) -> Option<BarSelection> {
+    geometries
+        .iter()
+        .enumerate()
+        .find_map(|(surface, (window_frame, placed))| {
+            locate_bar_at_screen(placed, items, bar_height, *window_frame, screen_location)
+                .map(|selection| BarSelection { surface, selection })
+        })
+}
+
 struct OpenPopup {
     item_id: String,
+    bar_surface: usize,
     trigger: PopupTrigger,
     panel: Retained<PopupPanel>,
     surface: Retained<PopupContentView>,
@@ -1796,6 +2032,7 @@ fn screen_visible_rect(mtm: MainThreadMarker, anchor: Rect) -> Rect {
 unsafe fn create_open_popup(
     mtm: MainThreadMarker,
     item_id: &str,
+    bar_surface: usize,
     trigger: PopupTrigger,
 ) -> OpenPopup {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
@@ -1822,6 +2059,7 @@ unsafe fn create_open_popup(
     let view = create_item_view(&surface, mtm);
     OpenPopup {
         item_id: item_id.to_string(),
+        bar_surface,
         trigger,
         panel,
         surface,
@@ -1849,17 +2087,15 @@ unsafe fn create_open_popup(
 /// Must run on the main thread inside a live autorelease pool with valid live views.
 unsafe fn update_popup_window(
     open: &mut OpenPopup,
-    placed_bar: &[PlacedItem],
     items: &std::collections::BTreeMap<String, Item>,
     bar: &BarConfig,
     theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
-    window: &NSWindow,
+    surface: &BarSurface,
     hovered_popup: Option<&PointerSelection>,
     pressed_popup: Option<&PointerSelection>,
     popup_pointer_inside: bool,
     mtm: MainThreadMarker,
-    backing_scale_milli: u32,
     images: &mut ImageService,
 ) -> Result<bool, String> {
     unsafe {
@@ -1870,8 +2106,12 @@ unsafe fn update_popup_window(
             return Ok(false);
         };
         let bar_height = f64::from(bar.height);
-        let Some(anchor) = anchor_rect(placed_bar, &open.item_id, window.frame(), bar_height)
-        else {
+        let Some(anchor) = anchor_rect(
+            &surface.placed,
+            &open.item_id,
+            surface.window.frame(),
+            bar_height,
+        ) else {
             return Ok(false);
         };
         let visible = screen_visible_rect(mtm, anchor);
@@ -1978,7 +2218,7 @@ unsafe fn update_popup_window(
             &root_style,
             height,
             mtm,
-            backing_scale_milli,
+            surface.backing_scale_milli,
             images,
         )?;
         let final_frame =
@@ -2008,31 +2248,28 @@ unsafe fn update_popup_window(
 /// Must run on the main thread inside a live autorelease pool.
 unsafe fn open_popup_for(
     item_id: &str,
-    placed_bar: &[PlacedItem],
+    bar_surface: usize,
+    surface: &BarSurface,
     items: &std::collections::BTreeMap<String, Item>,
     bar: &BarConfig,
     theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
-    window: &NSWindow,
     mtm: MainThreadMarker,
-    backing_scale_milli: u32,
     images: &mut ImageService,
 ) -> Option<OpenPopup> {
     let trigger = items.get(item_id)?.popup.as_ref()?.trigger;
-    let mut open = create_open_popup(mtm, item_id, trigger);
+    let mut open = create_open_popup(mtm, item_id, bar_surface, trigger);
     match update_popup_window(
         &mut open,
-        placed_bar,
         items,
         bar,
         theme,
         item_configs,
-        window,
+        surface,
         None,
         None,
         false,
         mtm,
-        backing_scale_milli,
         images,
     ) {
         Ok(true) => {
@@ -2835,6 +3072,14 @@ fn released_click<'a>(
     release.filter(|value| *value == pressed).map(|_| pressed)
 }
 
+fn released_bar_click<'a>(
+    pressed: &'a BarSelection,
+    release: Option<&BarSelection>,
+) -> Option<&'a PointerSelection> {
+    let release = release.filter(|value| value.surface == pressed.surface)?;
+    released_click(&pressed.selection, Some(&release.selection))
+}
+
 fn update_hover(
     plugins: &[barman_plugin::PluginHandle],
     new_hover: Option<PointerSelection>,
@@ -2848,6 +3093,24 @@ fn update_hover(
     }
     if let Some(new) = new_hover {
         dispatch_selection_event(plugins, &new, "hover_enter", None, Vec::new());
+        *hovered = Some(new);
+    }
+    true
+}
+
+fn update_bar_hover(
+    plugins: &[barman_plugin::PluginHandle],
+    new_hover: Option<BarSelection>,
+    hovered: &mut Option<BarSelection>,
+) -> bool {
+    if *hovered == new_hover {
+        return false;
+    }
+    if let Some(old) = hovered.take() {
+        dispatch_selection_event(plugins, &old.selection, "hover_leave", None, Vec::new());
+    }
+    if let Some(new) = new_hover {
+        dispatch_selection_event(plugins, &new.selection, "hover_enter", None, Vec::new());
         *hovered = Some(new);
     }
     true
@@ -3204,6 +3467,96 @@ mod tests {
         items.get_mut("pulse.count").unwrap().visible = false;
         let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
         assert_eq!(hit_test_placed(&placed, 20.0, 15.0, 30.0), None);
+    }
+
+    #[test]
+    fn bar_window_frames_cover_each_screen_top_edge() {
+        let secondary = NSRect::new(NSPoint::new(-1920.0, -200.0), NSSize::new(1920.0, 1080.0));
+        let main = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(2560.0, 1440.0));
+        let secondary_bar = bar_window_frame(secondary, 30.0);
+        let main_bar = bar_window_frame(main, 30.0);
+        assert_eq!(secondary_bar.origin.x, -1920.0);
+        assert_eq!(secondary_bar.origin.y, 850.0);
+        assert_eq!(secondary_bar.size.width, 1920.0);
+        assert_eq!(secondary_bar.size.height, 30.0);
+        assert_eq!(main_bar.origin.x, 0.0);
+        assert_eq!(main_bar.origin.y, 1410.0);
+        assert_eq!(main_bar.size.width, 2560.0);
+        assert_eq!(main_bar.size.height, 30.0);
+    }
+
+    #[test]
+    fn locate_bar_pointer_uses_screen_containing_pointer() {
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            "p.a".into(),
+            Item {
+                id: "a".into(),
+                content: text_content("x"),
+                visible: true,
+                ..Default::default()
+            },
+        );
+        let placed = vec![PlacedItem {
+            id: "p.a".into(),
+            x: 10.0,
+            width: 50.0,
+            box_x: 10.0,
+            box_width: 50.0,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            content_left: 0.0,
+            content_top_inset: 0.0,
+            layout: None,
+        }];
+        let geometries = [
+            (
+                bar_window_frame(
+                    NSRect::new(NSPoint::new(-1920.0, -200.0), NSSize::new(1920.0, 1080.0)),
+                    30.0,
+                ),
+                placed.as_slice(),
+            ),
+            (
+                bar_window_frame(
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(2560.0, 1440.0)),
+                    30.0,
+                ),
+                placed.as_slice(),
+            ),
+        ];
+        let secondary_hit =
+            locate_bar_pointer(&geometries, &items, 30.0, NSPoint::new(-1900.0, 860.0))
+                .expect("pointer on secondary bar");
+        assert_eq!(secondary_hit.surface, 0);
+        assert_eq!(secondary_hit.selection.item, "p.a");
+        let main_hit = locate_bar_pointer(&geometries, &items, 30.0, NSPoint::new(20.0, 1420.0))
+            .expect("pointer on main bar");
+        assert_eq!(main_hit.surface, 1);
+        assert_eq!(main_hit.selection.item, "p.a");
+        assert!(locate_bar_pointer(&geometries, &items, 30.0, NSPoint::new(20.0, 500.0)).is_none());
+    }
+
+    #[test]
+    fn bar_click_release_must_stay_on_same_surface() {
+        let pressed = BarSelection {
+            surface: 0,
+            selection: PointerSelection {
+                item: "p.a".into(),
+                node: None,
+            },
+        };
+        let same_surface = BarSelection {
+            surface: 0,
+            selection: pressed.selection.clone(),
+        };
+        let other_surface = BarSelection {
+            surface: 1,
+            selection: pressed.selection.clone(),
+        };
+        assert!(released_bar_click(&pressed, Some(&same_surface)).is_some());
+        assert!(released_bar_click(&pressed, Some(&other_surface)).is_none());
+        assert!(released_bar_click(&pressed, None).is_none());
     }
 
     #[test]

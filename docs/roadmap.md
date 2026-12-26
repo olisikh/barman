@@ -2,7 +2,7 @@
 
 This roadmap records the proposed sequence, not a commitment to full SketchyBar parity. Barman is pre-alpha: API, configuration, and CLI compatibility are not preserved, and changes are made in place without version bumps or compatibility layers. Update the status and acceptance evidence as work lands; record durable implementation discoveries in [learnings](learnings.md) and decisions in [architecture](architecture.md).
 
-**MVP goal:** A usable Rust macOS bar that displays useful, updating Lua-package items, starts reliably, and can be configured, inspected and reloaded without rebuilding. The exact system events, example packages and multi-display behavior required for daily use remain to be decided.
+**MVP goal:** A usable Rust macOS bar that displays useful, updating Lua-package items, starts reliably, and can be configured, inspected and reloaded without rebuilding. The exact system events and example packages required for daily use remain to be decided; multi-display behavior is implemented as one bar per screen.
 
 ## 1. Headless plugin foundation — complete
 
@@ -16,7 +16,7 @@ A Rust workspace loads trusted local Lua packages, resolves items and layouts, a
 - Added the foreground host entry point with a native primary-screen AppKit window on the main thread and left/center/right item layout.
 - Added validated height, padding, and background/foreground colors, explicit layout groups, alpha-aware window opacity, and deterministic non-overlapping overflow bands/clipping.
 
-**Evidence:** formatting, workspace tests, warning-denied Clippy, and an isolated screen capture showing the bar and clock while SketchyBar remained running. This is initial visual proof only, not a responsive, multi-display, or parity test.
+**Evidence:** formatting, workspace tests, warning-denied Clippy, and an isolated screen capture showing the bar and clock while SketchyBar remained running. This is initial single-display visual proof only, not a responsive or parity test.
 
 ## 3. Live plugins and interaction — complete
 
@@ -102,7 +102,7 @@ Delivered hardening (details and validation evidence in [learnings](learnings.md
 Outstanding daily-use and hardening work:
 
 - **Rust quality audit complete; fixes and lint rollout pending.** Start with host readiness and diagnostic IPC, then plugin isolation, bounded work, and shared Git update validation. The [repair backlog](rust-quality-audit.md) records priorities, reproductions, acceptance tests, and proposed agent rules. No application behavior changed in the audit.
-- Test display changes, sleep/wake, full-screen applications and spaces; decide the multi-display behavior required for MVP.
+- Test display changes, sleep/wake, full-screen applications and spaces; verify one bar per screen on a physical multi-display setup.
 - Measure startup, idle resource use, and visible update latency with realistic plugins.
 - Exercise live broken-Git-pin recovery, failed-source/invalid-manifest recovery, and reload failure paths; decide whether partial reload is useful.
 - Verify the nix-darwin `services.barman.updatePluginsOnRebuild` activation path with the option enabled; currently only evaluated scripts/ShellCheck are verified.
@@ -136,7 +136,7 @@ This milestone turns the composable content tree into a reusable styled interact
 
 ## Follow-up register
 
-**Delivered follow-ups** (implementation/validation details in [learnings](learnings.md)): opt-in plugin animation cadence and monotonic clock; read-only `plugin check` update hint; per-source Git update deduplication; `github:` shorthand; plugin monorepo collections and legacy-layout update migration; immediate spaceman-workspaces click feedback; Nix rebuild plugin-update option; app-bundle TCC identity; optional empty user configuration; README hero refresh.
+**Delivered follow-ups** (implementation/validation details in [learnings](learnings.md)): opt-in plugin animation cadence and monotonic clock; read-only `plugin check` update hint; per-source Git update deduplication; `github:` shorthand; plugin monorepo collections and legacy-layout update migration; immediate spaceman-workspaces click feedback; Nix rebuild plugin-update option; app-bundle TCC identity; optional empty user configuration; README hero refresh; multi-display bars (one bar per screen).
 
 **Open follow-ups:**
 
@@ -148,4 +148,4 @@ This milestone turns the composable content tree into a reusable styled interact
 ## Later possibilities
 
 - An optional bar error item could surface plugin failure details. It is not implemented and is not required for the MVP unless explicitly adopted.
-- Custom popup keyboard navigation/accessibility, scrolling/large-content virtualization, host-managed remote images, manual popup events, and multi-display bar placement beyond milestone 10's decision remain deferred; see [ADR 0002](adr/0002-interactive-surfaces-popups-and-images.md).
+- Custom popup keyboard navigation/accessibility, scrolling/large-content virtualization, host-managed remote images, and manual popup events remain deferred; see [ADR 0002](adr/0002-interactive-surfaces-popups-and-images.md).

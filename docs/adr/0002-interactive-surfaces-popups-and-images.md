@@ -1,6 +1,6 @@
 # Interactive surfaces, popups, and images
 
-**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.6 (node/popup contracts, tree-preserving layout/view pipeline, pointer/event routing, async image leaf/pipeline, and host-owned popup surfaces/lifecycle) are implemented; work units 11.7–11.8 are not implemented yet.
+**Status:** accepted design for [milestone 11](../roadmap.md#milestone-11-interactive-surfaces-popups-and-images). Work units 11.2–11.7 (node/popup contracts, tree-preserving layout/view pipeline, pointer/event routing, async image leaf/pipeline, host-owned popup surfaces/lifecycle, and the Spotify artwork popup proof) are implemented; work unit 11.8 is not implemented yet.
 
 Barman is pre-alpha. This decision extends the content and interaction contract in place without an API-version bump or compatibility adapter. It builds on [ADR 0001](0001-widget-styling-and-interaction.md): appearance remains user-owned and typed, Lua exchanges data rather than AppKit objects, plugin callbacks stay on workers, and the renderer uses public AppKit APIs only.
 

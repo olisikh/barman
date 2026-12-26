@@ -27,7 +27,7 @@ Replace the leaf-only content contract with a tree of styled, addressable nodes 
 
 Every node supports:
 
-- Optional `id`, unique within its surface tree. Node IDs are stable user-facing style/action keys, like qualified item IDs; renaming one is a breaking change.
+- Optional `id`, unique within its surface tree. Node IDs are stable user-facing style/action keys, like qualified item IDs; renaming one is a breaking change. IDs are optional: an unnamed node can carry plugin-provided style and inherit parent style, but cannot be targeted by user overrides. Duplicate IDs in one tree are rejected with a diagnostic, and user override paths referencing unknown node IDs are diagnosed.
 - Optional `action` string identifying what activation means to the owning plugin. A node with an action is interactive and receives host-managed `hover` and `pressed` states.
 - Full box style (background, foreground, padding, margin, corner radius, border, width/height, and applicable alignment) in addition to leaf typography/icon fields. Containers may be painted and clipped; leaves inherit resolved parent styles unless overridden.
 - Optional named `states` for plugin-declared conditional appearance, composed with host `hover` and `pressed` states.
@@ -57,7 +57,7 @@ background = "#313244"
 background = "#45475a"
 ```
 
-Precedence within a surface tree follows the existing principle: host/bar defaults and user theme apply first; plugin root and node styles provide widget defaults and inheritance; user root and node overrides win; matching state styles apply after base styles in host `hover`, host `pressed`, then plugin semantic order. A node's user state override applies after its user base style and the corresponding inherited/parent state. Invalid node IDs, duplicate IDs, unknown states, and malformed styles produce diagnostics rather than silently falling back.
+Precedence within a surface tree follows the existing principle: host/bar defaults and user theme apply first; plugin root and node styles provide widget defaults and inheritance; user root and node overrides win; matching state styles apply after base styles in host `hover`, host `pressed`, then plugin semantic order. Concretely, a child inherits its parent's resolved style including inherited active-state properties, then applies plugin node base style, plugin node matching state defaults, user node base style, and matching user node state styles. A node's user state override applies after its user base style and inherited parent state. Invalid node IDs, duplicate IDs, unknown node states, and malformed styles produce diagnostics rather than silently falling back.
 
 Plugin updates may replace a full content tree or popup content tree; partial item updates preserve unrelated fields as today. Node additions/removals are reconciled by stable key, not traversal-only leaf order, so retained views, hover state, and in-flight image loads do not jump between controls.
 
@@ -73,7 +73,7 @@ items = {
     id = "now_playing",
     content = { ... },
     popup = {
-      trigger = "hover", -- "hover", "click", "right_click", or "manual"
+      trigger = "hover", -- "hover", "click", or "right_click" in the first slice
       placement = "below", -- preferred side; host may flip/clamp
       content = {
         type = "row",
@@ -124,7 +124,7 @@ For the first implementation:
 - `trigger = "hover"` opens while the owning item is hovered and closes after the pointer leaves both anchor and popup for a short grace period (initially 150–250 ms).
 - `trigger = "click"` toggles on item click; outside clicks dismiss.
 - `trigger = "right_click"` opens a styleable custom panel instead of the item's native `NSMenu`. Items with `menu` and no custom right-click popup continue to use `NSMenu`, preserving native menu behavior.
-- `trigger = "manual"` reserves a host-managed open/close path for later explicit events; the first slice need not expose imperative plugin window controls.
+- `manual` triggers are reserved/deferred until an explicit host open/close event contract exists; the first slice supports `hover`, `click`, and `right_click` only.
 
 Popup panels use public AppKit APIs: a nonactivating borderless panel at a level above the bar and below the menu bar/status items, transparent where content is transparent, joining all spaces and ignoring cycle like the bar. Placement uses the owner item's border-box frame converted to screen coordinates, prefers below, flips above or shifts horizontally when needed, and clamps to the visible frame of the screen containing the anchor. The bar itself remains primary-screen only until separate multi-display work; popup anchoring must not bake primary-screen assumptions into its API.
 
@@ -153,12 +153,12 @@ Add a first-class `image` leaf rather than overloading icon typography:
 - `source` is a local filesystem path (typically under `context.package_dir` or `context.cache_dir`). The host does not download from URLs or manage authentication in the first slice; trusted plugins fetch files into `cache_dir` from their worker.
 - Explicit dimensions are required or derived from a configured box size; `fit = "contain" | "cover"` controls aspect handling. Optional corner radius and clipping apply like other node boxes.
 - Tint is opt-in for template icons only; album artwork must render untinted unless the plugin/user explicitly requests tint.
-- Decode and scale off the AppKit main thread using public ImageIO/AppKit APIs. Cache decoded results by source path and file metadata, cap file/dimension/byte sizes, retain the previous image while a replacement loads, and emit deterministic diagnostics for missing or invalid images.
-- View retention avoids reloading unchanged images on ticks or unrelated item updates. The ad-hoc `icon.kind = "image"` path is migrated to the image leaf and removed in place rather than kept as a second contract.
+- Decode and scale off the AppKit main thread using public ImageIO/AppKit APIs. Cache decoded results by source path and file metadata, enforce documented initial caps (4096 px per dimension, 32 MiB source guard, and a decoded-memory budget), retain the previous image while a replacement loads, and emit deterministic diagnostics for missing, invalid, or over-limit images.
+- View retention avoids reloading unchanged images on ticks or unrelated item updates. Removing the ad-hoc `icon.kind = "image"` path is an explicit pre-alpha breaking change: the image leaf replaces it in place, with all callers, plugins, examples, config/view serialization, tests, and docs migrated in the same change. The removed icon kind is rejected with a diagnostic rather than kept as a second contract.
 
 ### 6. Updates, reload, and failure
 
-- `ItemUpdate` gains an optional popup field (and node content updates replace their owning tree as today). Partial updates merge by item/field; an opened popup is reconciled with the updated snapshot.
+- `ItemUpdate` gains an optional popup field. Supplying `popup` replaces the complete popup declaration; omitting it preserves the current popup, and an open popup reconciles against the replacement. Content tree updates replace their owning tree as today, while unrelated item fields merge as before. A removed popup declaration closes its panel.
 - A plugin callback failure suppresses that plugin's items and closes its popups. Reload closes open popups before swapping the session so stale plugin handles cannot receive actions.
 - Native menus remain host-presented; custom popups are closed if their owner item becomes hidden, removed, or fails.
 

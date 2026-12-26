@@ -106,7 +106,7 @@ The current renderer creates an `NSTextField` per item on every redraw and estim
 - Render text and icons with measured attributed strings; use those measurements for layout, clipping, and hit-testing.
 - Translate background, border, corner radius, and padding to layer-backed views; use `NSTrackingArea` for hover and standard `NSMenu` for context menus.
 - Keep `barman-core` free of AppKit. The renderer is a translation layer, not the owner of style semantics.
-- Before expanding native UI surface, evaluate migrating from the deprecated `cocoa` bindings to `objc2`/`objc2-app-kit`; preserve behavior and tests if migrating.
+- Before expanding native UI surface, evaluate migrating from the deprecated `cocoa` bindings to `objc2`/`objc2-app-kit`; preserve behavior and tests if migrating. **Completed on main:** the renderer now uses `objc2`/`objc2-app-kit`; validation is recorded under milestone 10.
 
 ## Considered options
 

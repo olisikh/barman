@@ -140,7 +140,7 @@ This milestone turns the composable content tree into a reusable styled interact
 
 ## Follow-up register
 
-**Delivered follow-ups** (implementation/validation details in [learnings](learnings.md)): opt-in plugin animation cadence and monotonic clock; read-only `plugin check` update hint; per-source Git update deduplication; `github:` shorthand; plugin monorepo collections and legacy-layout update migration; immediate spaceman-workspaces click feedback; Nix rebuild plugin-update option; app-bundle TCC identity; optional empty user configuration; README hero refresh; multi-display bars (one bar per screen) with configurable `bar.displays` (`all` default or `active`) and monitor-scoped plugin items (`spaceman-workspaces` per display).
+**Delivered follow-ups** (implementation/validation details in [learnings](learnings.md)): opt-in plugin animation cadence and monotonic clock; read-only `plugin check` update hint; per-source Git update deduplication; `github:` shorthand; plugin monorepo collections and legacy-layout update migration; immediate spaceman-workspaces click feedback; Nix rebuild plugin-update option; app-bundle TCC identity; optional empty user configuration; README hero refresh; multi-display bars (one bar per screen) with configurable `bar.displays` (`all` default or `active`) and monitor-scoped plugin items (`spaceman-workspaces` per display); node-local `style.gap` overrides for row/column spacing.
 
 **Open follow-ups:**
 

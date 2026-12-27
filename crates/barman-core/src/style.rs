@@ -240,6 +240,9 @@ pub struct Style {
     pub height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align: Option<TextAlign>,
+    /// Override a row/column container's content-declared gap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<u32>,
 }
 
 impl Style {
@@ -255,6 +258,7 @@ impl Style {
             && self.width.is_none()
             && self.height.is_none()
             && self.align.is_none()
+            && self.gap.is_none()
     }
 
     pub fn merge(&mut self, patch: &Style) {
@@ -307,6 +311,9 @@ impl Style {
         }
         if patch.align.is_some() {
             self.align = patch.align;
+        }
+        if patch.gap.is_some() {
+            self.gap = patch.gap;
         }
     }
 }
@@ -716,6 +723,8 @@ pub struct ResolvedStyle {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub align: TextAlign,
+    /// Node-local row/column gap override; never inherited by descendants.
+    pub gap: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -783,6 +792,7 @@ fn initial_resolved(bar: &crate::BarConfig) -> ResolvedStyle {
         width: None,
         height: None,
         align: TextAlign::Left,
+        gap: None,
     }
 }
 
@@ -952,6 +962,7 @@ fn inherited_resolved(parent: &ResolvedStyle) -> ResolvedStyle {
         width: None,
         height: None,
         align: parent.align,
+        gap: None,
     }
 }
 
@@ -1099,6 +1110,9 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
     }
     if style.align.is_some() {
         resolved.align = style.align.unwrap_or_default();
+    }
+    if style.gap.is_some() {
+        resolved.gap = style.gap;
     }
 }
 
@@ -1752,7 +1766,7 @@ fn layout_plan<'a>(
                     layout_plan(child, resolved_child, leaves, leaf_cursor)
                 })
                 .collect();
-            let gap = f64::from(gap.unwrap_or(0));
+            let gap = f64::from(style.gap.or(*gap).unwrap_or(0));
             let is_row = matches!(content, Content::Row { .. });
             let mut content_width = 0.0_f64;
             let mut content_height = 0.0_f64;
@@ -1832,7 +1846,7 @@ fn place_layout_plan(
     let child_clip = clip.intersection(&content);
     let children = match plan.content {
         Content::Row { align, gap, .. } | Content::Column { align, gap, .. } => {
-            let gap = f64::from(gap.unwrap_or(0));
+            let gap = f64::from(style.gap.or(*gap).unwrap_or(0));
             let is_row = matches!(plan.content, Content::Row { .. });
             let default_align = if is_row {
                 ContentAlign::Center
@@ -2825,6 +2839,217 @@ foreground='#fedcba'
             ..Default::default()
         };
         assert!(matches!(validate_popup(&bad_style), Err(Error::Style(_))));
+    }
+
+    #[test]
+    fn node_style_gap_overrides_content_fallback_for_measurement_and_positioning() {
+        let content = Content::Row {
+            meta: NodeMeta {
+                id: Some("root".into()),
+                style: Style {
+                    gap: Some(4),
+                    ..Style::default()
+                },
+                states: BTreeMap::from([(
+                    "hover".into(),
+                    Style {
+                        gap: Some(0),
+                        ..Style::default()
+                    },
+                )]),
+                ..NodeMeta::default()
+            },
+            gap: Some(2),
+            align: Some(ContentAlign::Start),
+            children: vec![
+                Content::Text {
+                    meta: NodeMeta::default(),
+                    text: "a".into(),
+                },
+                Content::Text {
+                    meta: NodeMeta::default(),
+                    text: "b".into(),
+                },
+            ],
+        };
+        let config: Config = toml::from_str(
+            r#"packages=[]
+[items."demo.widget".nodes.root.style]
+gap=6
+[items."demo.widget".nodes.root.states.hover.style]
+gap=0
+"#,
+        )
+        .unwrap();
+        let leaves = [
+            ContentMetrics {
+                width: 10.0,
+                height: 8.0,
+            },
+            ContentMetrics {
+                width: 10.0,
+                height: 8.0,
+            },
+        ];
+        let base = resolve_style(&config, "demo.widget", &item(), &[]).unwrap();
+        let mut fallback_content = content.clone();
+        if let Content::Row { meta, .. } = &mut fallback_content {
+            meta.style.gap = None;
+            meta.states.clear();
+        }
+        let fallback_nodes =
+            resolve_content_styles(&base, &fallback_content, &BTreeMap::new(), &[]).unwrap();
+        assert_eq!(
+            measure_styled_content(&fallback_content, &fallback_nodes, &leaves).width,
+            22.0
+        );
+        let fallback_layout = layout_styled_content(
+            &fallback_content,
+            &fallback_nodes,
+            &leaves,
+            100.0,
+            20.0,
+            TextAlign::Left,
+        );
+        assert_eq!(
+            fallback_layout.children[1].x - fallback_layout.children[0].x,
+            12.0
+        );
+
+        let default_nodes = resolve_content_styles(&base, &content, &BTreeMap::new(), &[]).unwrap();
+        assert_eq!(
+            measure_styled_content(&content, &default_nodes, &leaves).width,
+            24.0
+        );
+        let default_layout = layout_styled_content(
+            &content,
+            &default_nodes,
+            &leaves,
+            100.0,
+            20.0,
+            TextAlign::Left,
+        );
+        assert_eq!(
+            default_layout.children[1].x - default_layout.children[0].x,
+            14.0
+        );
+
+        let user_nodes = &config.items["demo.widget"].nodes;
+        let user_nodes_style = resolve_content_styles(&base, &content, user_nodes, &[]).unwrap();
+        assert_eq!(
+            measure_styled_content(&content, &user_nodes_style, &leaves).width,
+            26.0
+        );
+        let overridden_layout = layout_styled_content(
+            &content,
+            &user_nodes_style,
+            &leaves,
+            100.0,
+            20.0,
+            TextAlign::Left,
+        );
+        assert_eq!(
+            overridden_layout.children[1].x - overridden_layout.children[0].x,
+            16.0
+        );
+
+        let hover_nodes = resolve_content_styles(&base, &content, user_nodes, &["hover"]).unwrap();
+        assert_eq!(hover_nodes.style.gap, Some(0));
+        assert_eq!(
+            measure_styled_content(&content, &hover_nodes, &leaves).width,
+            20.0
+        );
+        let hover_layout = layout_styled_content(
+            &content,
+            &hover_nodes,
+            &leaves,
+            100.0,
+            20.0,
+            TextAlign::Left,
+        );
+        assert_eq!(
+            hover_layout.children[1].x - hover_layout.children[0].x,
+            10.0
+        );
+
+        let serialized = toml::to_string(&config.items["demo.widget"].nodes).unwrap();
+        assert!(serialized.contains("gap = 6"));
+        let round_trip: BTreeMap<String, NodeConfig> = toml::from_str(&serialized).unwrap();
+        assert_eq!(round_trip["root"].style.gap, Some(6));
+        assert_eq!(round_trip["root"].states["hover"].style.gap, Some(0));
+    }
+
+    #[test]
+    fn nested_container_gap_is_resolved_locally_for_measurement_and_positioning() {
+        let content = Content::Row {
+            meta: NodeMeta {
+                style: Style {
+                    gap: Some(5),
+                    ..Style::default()
+                },
+                ..NodeMeta::default()
+            },
+            gap: Some(1),
+            align: Some(ContentAlign::Start),
+            children: vec![
+                Content::Text {
+                    meta: NodeMeta::default(),
+                    text: "a".into(),
+                },
+                Content::Column {
+                    meta: NodeMeta {
+                        style: Style {
+                            gap: Some(3),
+                            ..Style::default()
+                        },
+                        ..NodeMeta::default()
+                    },
+                    gap: Some(1),
+                    align: Some(ContentAlign::Start),
+                    children: vec![
+                        Content::Text {
+                            meta: NodeMeta::default(),
+                            text: "b".into(),
+                        },
+                        Content::Text {
+                            meta: NodeMeta::default(),
+                            text: "c".into(),
+                        },
+                    ],
+                },
+            ],
+        };
+        let config: Config = toml::from_str("packages=[]").unwrap();
+        let base = resolve_style(&config, "demo.widget", &item(), &[]).unwrap();
+        let resolved = resolve_content_styles(&base, &content, &BTreeMap::new(), &[]).unwrap();
+        let leaves = [
+            ContentMetrics {
+                width: 10.0,
+                height: 8.0,
+            },
+            ContentMetrics {
+                width: 10.0,
+                height: 8.0,
+            },
+            ContentMetrics {
+                width: 10.0,
+                height: 8.0,
+            },
+        ];
+        assert_eq!(
+            measure_styled_content(&content, &resolved, &leaves),
+            ContentMetrics {
+                width: 25.0,
+                height: 19.0
+            }
+        );
+        assert_eq!(resolved.children[0].style.gap, None);
+        assert_eq!(resolved.children[1].style.gap, Some(3));
+        let layout =
+            layout_styled_content(&content, &resolved, &leaves, 100.0, 30.0, TextAlign::Left);
+        let column = &layout.children[1];
+        assert_eq!(column.x - layout.children[0].x, 15.0);
+        assert_eq!(column.children[1].y - column.children[0].y, 11.0);
     }
 
     #[test]

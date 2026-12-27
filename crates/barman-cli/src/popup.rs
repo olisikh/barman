@@ -37,10 +37,6 @@ impl Rect {
     pub fn mid_x(&self) -> f64 {
         self.x + self.width / 2.0
     }
-
-    pub fn mid_y(&self) -> f64 {
-        self.y + self.height / 2.0
-    }
 }
 
 pub const POPUP_GAP: f64 = 4.0;

@@ -177,12 +177,12 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
-    NSAttributedStringNSExtendedStringDrawing, NSBackingStoreType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSFloatingWindowLevel, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
-    NSImageAlignment, NSImageFrameStyle, NSImageScaling, NSImageView, NSLigatureAttributeName,
-    NSMenu, NSMenuItem, NSPanel, NSScreen, NSStringDrawing, NSStringDrawingOptions, NSTrackingArea,
+    NSApplication, NSApplicationActivationPolicy, NSAttributedStringNSExtendedStringDrawing,
+    NSBackingStoreType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageAlignment,
+    NSImageFrameStyle, NSImageScaling, NSImageView, NSLigatureAttributeName, NSMenu, NSMenuItem,
+    NSPanel, NSScreen, NSStringDrawing, NSStringDrawingOptions, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowLevel,
     NSWindowStyleMask,
 };
@@ -332,7 +332,7 @@ pub fn run_host(
             })
             .collect();
         let mut images = ImageService::new();
-        let screens = current_screens(mtm, bar.displays, app.currentSystemPresentationOptions());
+        let screens = current_screens(mtm, bar.displays);
         if screens.is_empty() {
             return Err("AppKit did not report any screens".into());
         }
@@ -376,12 +376,11 @@ pub fn run_host(
         let mut next_animation = std::collections::BTreeMap::new();
         loop {
             let _iteration_pool = NSAutoreleasePool::new();
-            let mut bar_repositioned = false;
+            let mut popup_bounds_changed = false;
             if std::time::Instant::now() >= next_screen_check {
                 next_screen_check =
                     std::time::Instant::now() + std::time::Duration::from_millis(250);
-                let screens =
-                    current_screens(mtm, bar.displays, app.currentSystemPresentationOptions());
+                let screens = current_screens(mtm, bar.displays);
                 if screen_configuration_changed(&surfaces, &screens) {
                     close_popup(
                         &mut open_popup,
@@ -419,16 +418,18 @@ pub fn run_host(
                         eprintln!("barman: {diagnostic}");
                     }
                 } else {
-                    for (surface, screen) in surfaces.iter_mut().zip(&screens) {
-                        if surface.top_inset != screen.top_inset {
-                            surface.top_inset = screen.top_inset;
-                            surface.window.setFrame_display(
-                                bar_window_frame(surface.screen_frame, height, surface.top_inset),
-                                true,
-                            );
-                            pressed = None;
-                            pressed_popup = None;
-                            bar_repositioned = true;
+                    // The usable area can change without moving the bar's physical anchor.
+                    for (index, (surface, screen)) in surfaces.iter_mut().zip(&screens).enumerate()
+                    {
+                        if surface.popup_visible_frame != screen.popup_visible_frame {
+                            surface.popup_visible_frame = screen.popup_visible_frame;
+                            if open_popup
+                                .as_ref()
+                                .is_some_and(|open| open.bar_surface == index)
+                            {
+                                popup_bounds_changed = true;
+                                pressed_popup = None;
+                            }
                         }
                     }
                 }
@@ -1016,7 +1017,7 @@ pub fn run_host(
                     popup_changed = true;
                 }
             }
-            if open_popup.is_some() && (bar_changed || popup_changed || bar_repositioned) {
+            if open_popup.is_some() && (bar_changed || popup_changed || popup_bounds_changed) {
                 let pointer_inside = open_popup
                     .as_ref()
                     .is_some_and(|open| pointer_inside_popup(open, screen_location));
@@ -1069,30 +1070,15 @@ pub fn run_host(
     Ok(())
 }
 
-fn bar_window_frame(screen_frame: NSRect, height: f64, top_inset: f64) -> NSRect {
+fn bar_window_frame(screen_frame: NSRect, height: f64) -> NSRect {
+    // Use the physical top edge regardless of the native menu bar's visibility.
     NSRect::new(
         NSPoint::new(
             screen_frame.origin.x,
-            screen_frame.origin.y + screen_frame.size.height - top_inset - height,
+            screen_frame.origin.y + screen_frame.size.height - height,
         ),
         NSSize::new(screen_frame.size.width, height),
     )
-}
-
-fn reserved_menu_bar_inset(
-    screen_frame: NSRect,
-    visible_frame: NSRect,
-    presentation: NSApplicationPresentationOptions,
-) -> f64 {
-    if presentation.intersects(
-        NSApplicationPresentationOptions::AutoHideMenuBar
-            | NSApplicationPresentationOptions::HideMenuBar,
-    ) {
-        return 0.0;
-    }
-    let screen_top = screen_frame.origin.y + screen_frame.size.height;
-    let visible_top = visible_frame.origin.y + visible_frame.size.height;
-    (screen_top - visible_top).clamp(0.0, screen_frame.size.height)
 }
 
 fn bar_window_level() -> NSWindowLevel {
@@ -1158,23 +1144,24 @@ fn screen_identity(screen: &NSScreen) -> ScreenIdentity {
     }
 }
 
-fn bar_screen(screen: &NSScreen, presentation: NSApplicationPresentationOptions) -> BarScreen {
-    let frame = screen.frame();
+fn bar_screen(screen: &NSScreen) -> BarScreen {
+    let visible = screen.visibleFrame();
     BarScreen {
-        frame,
+        frame: screen.frame(),
+        popup_visible_frame: Rect::new(
+            visible.origin.x,
+            visible.origin.y,
+            visible.size.width,
+            visible.size.height,
+        ),
         display: screen_identity(screen),
-        top_inset: reserved_menu_bar_inset(frame, screen.visibleFrame(), presentation),
     }
 }
 
-fn current_screens(
-    mtm: MainThreadMarker,
-    displays: BarDisplays,
-    presentation: NSApplicationPresentationOptions,
-) -> Vec<BarScreen> {
+fn current_screens(mtm: MainThreadMarker, displays: BarDisplays) -> Vec<BarScreen> {
     let mut screens: Vec<_> = NSScreen::screens(mtm)
         .iter()
-        .map(|screen| bar_screen(&screen, presentation))
+        .map(|screen| bar_screen(&screen))
         .collect();
     screens.sort_by(|left, right| {
         left.frame
@@ -1188,7 +1175,7 @@ fn current_screens(
             .then(left.display.number.cmp(&right.display.number))
     });
     let active = if displays == BarDisplays::Active {
-        NSScreen::mainScreen(mtm).map(|screen| bar_screen(&screen, presentation))
+        NSScreen::mainScreen(mtm).as_deref().map(bar_screen)
     } else {
         None
     };
@@ -1220,7 +1207,7 @@ unsafe fn create_bar_surface(
         let screen_frame = screen.frame;
         let window = BarWindow::new(
             mtm,
-            bar_window_frame(screen_frame, height, screen.top_inset),
+            bar_window_frame(screen_frame, height),
             NSWindowStyleMask::Borderless,
             NSBackingStoreType::Buffered,
             false,
@@ -1276,7 +1263,7 @@ unsafe fn create_bar_surface(
             content_view,
             _tracking_area: tracking_area,
             screen_frame,
-            top_inset: screen.top_inset,
+            popup_visible_frame: screen.popup_visible_frame,
             display: screen.display.clone(),
             views,
             placed,
@@ -1421,7 +1408,7 @@ unsafe fn apply_session(
         *group_ids = candidate.groups;
         failed.clear();
         for surface in surfaces.iter_mut() {
-            let frame = bar_window_frame(surface.screen_frame, *height, surface.top_inset);
+            let frame = bar_window_frame(surface.screen_frame, *height);
             surface.window.setFrame_display(frame, true);
             surface
                 .window
@@ -1612,7 +1599,7 @@ struct BarSurface {
     content_view: Retained<NSView>,
     _tracking_area: Retained<NSTrackingArea>,
     screen_frame: NSRect,
-    top_inset: f64,
+    popup_visible_frame: Rect,
     display: ScreenIdentity,
     views: std::collections::BTreeMap<String, ItemView>,
     placed: Vec<PlacedItem>,
@@ -1622,7 +1609,7 @@ struct BarSurface {
 #[derive(Clone, Debug)]
 struct BarScreen {
     frame: NSRect,
-    top_inset: f64,
+    popup_visible_frame: Rect,
     display: ScreenIdentity,
 }
 
@@ -2087,34 +2074,6 @@ fn anchor_rect(
     ))
 }
 
-fn screen_visible_rect(mtm: MainThreadMarker, anchor: Rect) -> Rect {
-    for screen in NSScreen::screens(mtm).iter() {
-        let frame = screen.frame();
-        let contains = anchor.mid_x() >= frame.origin.x
-            && anchor.mid_x() < frame.origin.x + frame.size.width
-            && anchor.mid_y() >= frame.origin.y
-            && anchor.mid_y() < frame.origin.y + frame.size.height;
-        if contains {
-            let visible = screen.visibleFrame();
-            return Rect::new(
-                visible.origin.x,
-                visible.origin.y,
-                visible.size.width,
-                visible.size.height,
-            );
-        }
-    }
-    NSScreen::mainScreen(mtm).map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |screen| {
-        let visible = screen.visibleFrame();
-        Rect::new(
-            visible.origin.x,
-            visible.origin.y,
-            visible.size.width,
-            visible.size.height,
-        )
-    })
-}
-
 /// # Safety
 /// Must run on the main thread inside a live autorelease pool.
 unsafe fn create_open_popup(
@@ -2202,7 +2161,7 @@ unsafe fn update_popup_window(
         ) else {
             return Ok(false);
         };
-        let visible = screen_visible_rect(mtm, anchor);
+        let visible = surface.popup_visible_frame;
         let empty_nodes = std::collections::BTreeMap::new();
         let popup_nodes = item_configs
             .get(&open.item_id)
@@ -3548,8 +3507,8 @@ mod tests {
     fn bar_window_frames_cover_each_screen_top_edge() {
         let secondary = NSRect::new(NSPoint::new(-1920.0, -200.0), NSSize::new(1920.0, 1080.0));
         let main = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(2560.0, 1440.0));
-        let secondary_bar = bar_window_frame(secondary, 30.0, 0.0);
-        let main_bar = bar_window_frame(main, 30.0, 0.0);
+        let secondary_bar = bar_window_frame(secondary, 30.0);
+        let main_bar = bar_window_frame(main, 30.0);
         assert_eq!(secondary_bar.origin.x, -1920.0);
         assert_eq!(secondary_bar.origin.y, 850.0);
         assert_eq!(secondary_bar.size.width, 1920.0);
@@ -3589,7 +3548,6 @@ mod tests {
                 bar_window_frame(
                     NSRect::new(NSPoint::new(-1920.0, -200.0), NSSize::new(1920.0, 1080.0)),
                     30.0,
-                    0.0,
                 ),
                 placed.as_slice(),
             ),
@@ -3597,7 +3555,6 @@ mod tests {
                 bar_window_frame(
                     NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(2560.0, 1440.0)),
                     30.0,
-                    0.0,
                 ),
                 placed.as_slice(),
             ),
@@ -3624,40 +3581,35 @@ mod tests {
     }
 
     #[test]
-    fn fixed_menu_reserves_space_but_auto_hide_keeps_the_physical_top_edge() {
+    fn bar_stays_at_the_physical_top_edge_when_its_height_changes() {
         let secondary = NSRect::new(NSPoint::new(-1920.0, -200.0), NSSize::new(1920.0, 1080.0));
-        let visible = NSRect::new(NSPoint::new(-1920.0, -170.0), NSSize::new(1920.0, 1026.0));
-        let fixed = reserved_menu_bar_inset(
-            secondary,
-            visible,
-            NSApplicationPresentationOptions::Default,
-        );
-        assert_eq!(fixed, 24.0);
-        assert_eq!(bar_window_frame(secondary, 30.0, fixed).origin.y, 826.0);
-        for mode in [
-            NSApplicationPresentationOptions::AutoHideMenuBar,
-            NSApplicationPresentationOptions::HideMenuBar,
-        ] {
-            let inset = reserved_menu_bar_inset(secondary, visible, mode);
-            assert_eq!(inset, 0.0);
-            assert_eq!(bar_window_frame(secondary, 30.0, inset).origin.y, 850.0);
+        assert_eq!(bar_window_frame(secondary, 30.0).origin.y, 850.0);
+        assert_eq!(bar_window_frame(secondary, 40.0).origin.y, 840.0);
+    }
+    #[test]
+    fn popup_clamps_to_the_usable_area_without_moving_its_bar_anchor() {
+        let frame = NSRect::new(NSPoint::new(-1920.0, -200.0), NSSize::new(1920.0, 1080.0));
+        let bar_frame = bar_window_frame(frame, 30.0);
+        let anchor = Rect::new(-1810.0, bar_frame.origin.y, 100.0, bar_frame.size.height);
+        assert_eq!(anchor.max_y(), 880.0);
+        for (height, expected_top) in [(1080.0, 880.0), (1046.0, 846.0)] {
+            let visible = Rect::new(-1920.0, -200.0, 1920.0, height);
+            let popup = compute_popup_frame(
+                anchor,
+                200.0,
+                1080.0,
+                barman_core::PopupPlacement::Below,
+                visible,
+                POPUP_GAP,
+            );
+            assert_eq!(popup.max_y(), expected_top);
         }
-        // A dock reservation on the bottom does not move Barman down.
-        let dock_only = NSRect::new(NSPoint::new(-1920.0, -170.0), NSSize::new(1920.0, 1050.0));
-        assert_eq!(
-            reserved_menu_bar_inset(
-                secondary,
-                dock_only,
-                NSApplicationPresentationOptions::Default
-            ),
-            0.0
-        );
     }
 
     #[test]
     fn select_screens_respects_all_and_active_modes() {
         let main = BarScreen {
-            top_inset: 0.0,
+            popup_visible_frame: Rect::default(),
             frame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(2560.0, 1440.0)),
             display: ScreenIdentity {
                 name: "Main".into(),
@@ -3665,7 +3617,7 @@ mod tests {
             },
         };
         let secondary = BarScreen {
-            top_inset: 0.0,
+            popup_visible_frame: Rect::default(),
             frame: NSRect::new(NSPoint::new(-1920.0, 0.0), NSSize::new(1920.0, 1080.0)),
             display: ScreenIdentity {
                 name: "Secondary".into(),

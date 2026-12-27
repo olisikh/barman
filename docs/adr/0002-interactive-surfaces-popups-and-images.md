@@ -44,11 +44,10 @@ foreground = "#cdd6f4"
 [items."spotify.now_playing".popup.style]
 background = "#1e1e2e"
 padding = 12
-corner_radius = 10
-border = { color = "#89b4fa", width = 1 }
+border = { color = "#89b4fa", width = 1, radius = 10 }
 
 [items."spotify.now_playing".popup.nodes.art.style]
-corner_radius = 8
+border = { radius = 8 }
 
 [items."spotify.now_playing".popup.nodes.play.style]
 background = "#313244"
@@ -87,7 +86,7 @@ items = {
             width = 64,
             height = 64,
             fit = "cover",
-            style = { corner_radius = 8 },
+            style = { border = { radius = 8 } },
           },
           {
             type = "column",
@@ -110,7 +109,7 @@ items = {
       style = {
         background = "#1e1e2e",
         padding = 12,
-        corner_radius = 10,
+        border = { radius = 10 },
       },
     },
   },
@@ -151,7 +150,7 @@ Hit testing walks the topmost surface's interactive boxes, respects transparent 
 Add a first-class `image` leaf rather than overloading icon typography:
 
 - `source` is a local filesystem path (typically under `context.package_dir` or `context.cache_dir`). The host does not download from URLs or manage authentication in the first slice; trusted plugins fetch files into `cache_dir` from their worker.
-- Explicit leaf `width` and `height` (positive logical dimensions) are required; node box style width/height can still override the border box like any styled node. `fit` controls how the decoded image maps into the resulting content box: `contain` fits the whole image preserving aspect and letterboxes; `cover` fills the box preserving aspect and center-crops overflow; `fill` stretches to the exact box (ignoring aspect); `none` draws at native pixel dimensions interpreted as logical points, centered and clipped; `scale_down` uses native size when it fits and otherwise behaves like `contain`. Optional `style.corner_radius` and clipping apply like other node boxes.
+- Explicit leaf `width` and `height` (positive logical dimensions) are required; node box style width/height can still override the border box like any styled node. `fit` controls how the decoded image maps into the resulting content box: `contain` fits the whole image preserving aspect and letterboxes; `cover` fills the box preserving aspect and center-crops overflow; `fill` stretches to the exact box (ignoring aspect); `none` draws at native pixel dimensions interpreted as logical points, centered and clipped; `scale_down` uses native size when it fits and otherwise behaves like `contain`. Optional `style.border.radius` and clipping apply like other node boxes.
 - Tint is opt-in via `template = true` and uses the resolved `style.foreground`; the default `template = false` renders album artwork untinted.
 - Decode and scale off the AppKit main thread using public ImageIO/CoreGraphics APIs, using thumbnail/max-pixel decode options so the decode allocation stays bounded even if file metadata is misleading. Cache decoded rasters by source path, file metadata (length + modification time), fit, output box pixel dimensions, and backing scale. Initial caps are 4096 px per source/display dimension, 32 MiB source file, 64 MiB decoded bytes per image, and a 128 MiB LRU cache budget. Retain the previous image in the view while a replacement decodes or fails; emit one deterministic diagnostic per failed cache key for missing, invalid, over-limit, or local-path-violating sources.
 - View retention avoids reloading unchanged images on ticks or unrelated item updates. Removing the ad-hoc `icon.kind = "image"` path is an explicit pre-alpha breaking change: the image leaf replaces it in place, with all callers, plugins, examples, config/view serialization, tests, and docs migrated in the same change. The removed icon kind is rejected with a diagnostic rather than kept as a second contract.

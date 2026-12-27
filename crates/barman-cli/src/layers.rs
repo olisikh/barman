@@ -119,7 +119,10 @@ packages = ["one"]
 [bar]
 height = 31
 background = "#111111"
-[theme.font]
+[bar.items]
+margin = { left = 2, right = 2 }
+border = { radius = 4, color = "#ffffff" }
+[bar.items.font]
 name = "Default"
 size = 10
 [plugins.clock]
@@ -134,6 +137,9 @@ right = ["one.item"]
 packages = ["two"]
 [bar]
 padding = 4
+[bar.items]
+margin = { right = 3 }
+border = { width = 0 }
 [plugins.clock]
 format = "%M"
 [layout]
@@ -146,6 +152,17 @@ right = []
         );
         assert_eq!(config.bar.height, 31);
         assert_eq!(config.bar.padding, 4);
+        assert_eq!(
+            config.bar.items.margin,
+            Some(barman_core::Insets::Edges(barman_core::InsetEdges {
+                left: Some(2),
+                right: Some(3),
+                ..Default::default()
+            }))
+        );
+        let border = config.bar.items.border.unwrap();
+        assert_eq!(border.radius, Some(4));
+        assert_eq!(border.stroke_width(), 0);
         assert_eq!(config.layout.left, ["clock.time"]);
         assert!(config.layout.right.is_empty());
         assert_eq!(config.plugins["clock"]["format"].as_str(), Some("%M"));

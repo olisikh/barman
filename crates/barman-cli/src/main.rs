@@ -52,7 +52,6 @@ fn make_session(
     font_files.dedup();
     bar::Session {
         bar: config.bar,
-        theme: config.theme,
         item_configs: config.items,
         groups,
         plugins,

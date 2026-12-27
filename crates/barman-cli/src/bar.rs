@@ -8,7 +8,7 @@ use crate::images::{
 use crate::popup::{compute_popup_frame, Rect, POPUP_GAP};
 use barman_core::{
     BarConfig, BarDisplays, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig,
-    MenuItemSpec, NodeLayout, PopupTrigger, ResolvedContentNode, ResolvedStyle, Theme,
+    MenuItemSpec, NodeLayout, PopupTrigger, ResolvedContentNode, ResolvedStyle,
 };
 use std::{
     path::PathBuf,
@@ -17,7 +17,6 @@ use std::{
 
 pub struct Session {
     pub bar: BarConfig,
-    pub theme: barman_core::Theme,
     pub item_configs: std::collections::BTreeMap<String, barman_core::ItemConfig>,
     pub groups: [Vec<String>; 3],
     pub plugins: crate::staged_plugins::StagedPlugins,
@@ -292,7 +291,6 @@ pub fn run_host(
 ) -> Result<(), String> {
     let Session {
         mut bar,
-        mut theme,
         mut item_configs,
         groups: mut group_ids,
         plugins,
@@ -341,7 +339,6 @@ pub fn run_host(
             mtm,
             height,
             &bar,
-            &theme,
             &item_configs,
             &items,
             &group_ids,
@@ -397,7 +394,6 @@ pub fn run_host(
                         mtm,
                         height,
                         &bar,
-                        &theme,
                         &item_configs,
                         &items,
                         &group_ids,
@@ -545,7 +541,6 @@ pub fn run_host(
                 apply_session(
                     candidate,
                     &mut bar,
-                    &mut theme,
                     &mut item_configs,
                     &mut plugins,
                     &mut items,
@@ -858,7 +853,6 @@ pub fn run_host(
                             surface,
                             &items,
                             &bar,
-                            &theme,
                             &item_configs,
                             mtm,
                             &mut images,
@@ -911,7 +905,6 @@ pub fn run_host(
                             surface,
                             &items,
                             &bar,
-                            &theme,
                             &item_configs,
                             mtm,
                             &mut images,
@@ -972,7 +965,6 @@ pub fn run_host(
                                 surface,
                                 &items,
                                 &bar,
-                                &theme,
                                 &item_configs,
                                 mtm,
                                 &mut images,
@@ -1005,7 +997,6 @@ pub fn run_host(
                     &mut surfaces,
                     height,
                     &bar,
-                    &theme,
                     &item_configs,
                     &items,
                     &group_ids,
@@ -1027,7 +1018,6 @@ pub fn run_host(
                             open,
                             &items,
                             &bar,
-                            &theme,
                             &item_configs,
                             surface,
                             hovered_popup.as_ref(),
@@ -1197,7 +1187,6 @@ unsafe fn create_bar_surface(
     screen: &BarScreen,
     height: f64,
     bar: &BarConfig,
-    theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     items: &std::collections::BTreeMap<String, Item>,
     group_ids: &[Vec<String>; 3],
@@ -1243,7 +1232,6 @@ unsafe fn create_bar_surface(
             screen_frame.size.width,
             height,
             bar,
-            theme,
             item_configs,
             items,
             group_ids,
@@ -1280,7 +1268,6 @@ unsafe fn create_bar_surfaces(
     mtm: MainThreadMarker,
     height: f64,
     bar: &BarConfig,
-    theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     items: &std::collections::BTreeMap<String, Item>,
     group_ids: &[Vec<String>; 3],
@@ -1294,7 +1281,6 @@ unsafe fn create_bar_surfaces(
                 screen,
                 height,
                 bar,
-                theme,
                 item_configs,
                 items,
                 group_ids,
@@ -1325,7 +1311,6 @@ unsafe fn render_bar_surfaces(
     surfaces: &mut [BarSurface],
     height: f64,
     bar: &BarConfig,
-    theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     items: &std::collections::BTreeMap<String, Item>,
     group_ids: &[Vec<String>; 3],
@@ -1346,7 +1331,6 @@ unsafe fn render_bar_surfaces(
                 surface.screen_frame.size.width,
                 height,
                 bar,
-                theme,
                 item_configs,
                 items,
                 group_ids,
@@ -1371,7 +1355,6 @@ unsafe fn render_bar_surfaces(
 unsafe fn apply_session(
     candidate: Session,
     bar: &mut BarConfig,
-    theme: &mut barman_core::Theme,
     item_configs: &mut std::collections::BTreeMap<String, barman_core::ItemConfig>,
     plugins: &mut Vec<barman_plugin::PluginHandle>,
     items: &mut std::collections::BTreeMap<String, Item>,
@@ -1389,7 +1372,6 @@ unsafe fn apply_session(
 ) {
     unsafe {
         *bar = candidate.bar;
-        *theme = candidate.theme;
         *item_configs = candidate.item_configs;
         *font_files = candidate.font_files;
         register_font_files(font_files, registered_fonts);
@@ -1421,7 +1403,6 @@ unsafe fn apply_session(
             surfaces,
             *height,
             bar,
-            theme,
             item_configs,
             items,
             group_ids,
@@ -1563,7 +1544,7 @@ struct BarSelection {
 struct ItemMeasurement {
     /// Border-box width (the configured `width` applies to this box).
     box_width: f64,
-    /// Outer width including transparent margins and additive item spacing.
+    /// Outer width including transparent margins and no clickable area outside the box.
     total_width: f64,
     margin_left: f64,
     margin_right: f64,
@@ -1799,10 +1780,7 @@ fn item_content_geometry(
     box_height: f64,
     resolved: &ResolvedStyle,
 ) -> (f64, f64, f64, f64) {
-    let border = resolved
-        .border
-        .as_ref()
-        .map_or(0.0, |border| f64::from(border.width));
+    let border = f64::from(resolved.border.stroke_width());
     let left = border + f64::from(resolved.padding_left);
     let top = border + f64::from(resolved.padding_top);
     let inner_width = (box_width
@@ -1825,10 +1803,7 @@ fn item_measurement_from_content(
     resolved: &ResolvedStyle,
 ) -> ItemMeasurement {
     let root = barman_core::measure_styled_content(content, &resolved_content, &leaves);
-    let border = resolved
-        .border
-        .as_ref()
-        .map_or(0.0, |border| f64::from(border.width));
+    let border = f64::from(resolved.border.stroke_width());
     let natural = f64::from(resolved.padding_left)
         + f64::from(resolved.padding_right)
         + root.width
@@ -1868,7 +1843,6 @@ fn layout_placed(
     groups: &[Vec<String>; 3],
     items: &std::collections::BTreeMap<String, Item>,
     measurements: &std::collections::BTreeMap<String, ItemMeasurement>,
-    spacing: f64,
 ) -> Vec<PlacedItem> {
     let groups_items: [Vec<(&String, &ItemMeasurement)>; 3] = std::array::from_fn(|index| {
         groups[index]
@@ -1882,16 +1856,10 @@ fn layout_placed(
             .collect()
     });
     let totals: [f64; 3] = std::array::from_fn(|index| {
-        let count = groups_items[index].len();
-        if count == 0 {
-            0.0
-        } else {
-            groups_items[index]
-                .iter()
-                .map(|(_, measurement)| measurement.total_width)
-                .sum::<f64>()
-                + spacing.max(0.0) * (count as f64 - 1.0)
-        }
+        groups_items[index]
+            .iter()
+            .map(|(_, measurement)| measurement.total_width)
+            .sum()
     });
     let bounds = group_bounds(screen_width, padding, totals);
     let mut placed = Vec::new();
@@ -1904,8 +1872,7 @@ fn layout_placed(
             _ => bounds[index].end - content_width,
         };
         let mut remaining = content_width;
-        let count = groups_items[index].len();
-        for (position, (id, measurement)) in groups_items[index].iter().enumerate() {
+        for (id, measurement) in &groups_items[index] {
             if remaining <= 0.0 {
                 break;
             }
@@ -1928,11 +1895,6 @@ fn layout_placed(
             });
             remaining -= width;
             x += width;
-            if position + 1 < count && remaining > 0.0 {
-                let gap = spacing.max(0.0).min(remaining);
-                remaining -= gap;
-                x += gap;
-            }
         }
     }
     placed
@@ -2136,7 +2098,6 @@ unsafe fn update_popup_window(
     open: &mut OpenPopup,
     items: &std::collections::BTreeMap<String, Item>,
     bar: &BarConfig,
-    theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     surface: &BarSurface,
     hovered_popup: Option<&PointerSelection>,
@@ -2177,7 +2138,6 @@ unsafe fn update_popup_window(
         }
         let root_style = barman_core::resolve_popup_style_with(
             bar,
-            theme,
             item_configs,
             &open.item_id,
             item,
@@ -2213,10 +2173,7 @@ unsafe fn update_popup_window(
         collect_leaf_metrics(content, &resolved_content, &mut leaves);
         let measurement =
             item_measurement_from_content(content, resolved_content, leaves, &root_style);
-        let border = root_style
-            .border
-            .as_ref()
-            .map_or(0.0, |border| f64::from(border.width));
+        let border = f64::from(root_style.border.stroke_width());
         let natural_height = f64::from(root_style.padding_top)
             + f64::from(root_style.padding_bottom)
             + measurement.root_height
@@ -2295,7 +2252,6 @@ unsafe fn open_popup_for(
     surface: &BarSurface,
     items: &std::collections::BTreeMap<String, Item>,
     bar: &BarConfig,
-    theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     mtm: MainThreadMarker,
     images: &mut ImageService,
@@ -2306,7 +2262,6 @@ unsafe fn open_popup_for(
         &mut open,
         items,
         bar,
-        theme,
         item_configs,
         surface,
         None,
@@ -2518,15 +2473,15 @@ unsafe fn paint_box_layer(view: &NSView, style: &ResolvedStyle) -> Result<(), St
         None => NSColor::clearColor().CGColor(),
     };
     layer.setBackgroundColor(Some(&background_cg));
-    layer.setCornerRadius(f64::from(style.corner_radius));
+    layer.setCornerRadius(f64::from(style.border.radius.unwrap_or(0)));
     layer.setMasksToBounds(true);
-    if let Some(border) = &style.border {
-        let border_cg = color(&border.color).CGColor();
-        layer.setBorderColor(Some(&border_cg));
-        layer.setBorderWidth(f64::from(border.width));
-    } else {
-        layer.setBorderWidth(0.0);
-    }
+    let border_cg = style
+        .border
+        .color
+        .as_deref()
+        .map(|value| color(value).CGColor());
+    layer.setBorderColor(border_cg.as_deref());
+    layer.setBorderWidth(f64::from(style.border.stroke_width()));
     Ok(())
 }
 
@@ -2918,7 +2873,6 @@ unsafe fn render_items(
     screen_width: f64,
     height: f64,
     bar: &BarConfig,
-    theme: &Theme,
     item_configs: &std::collections::BTreeMap<String, ItemConfig>,
     items: &std::collections::BTreeMap<String, Item>,
     groups: &[Vec<String>; 3],
@@ -2953,9 +2907,8 @@ unsafe fn render_items(
                 .filter(|selection| selection.item == *id)
                 .and_then(|selection| selection.node.as_ref())
                 .map(|node| node.path.as_slice());
-            let resolved =
-                barman_core::resolve_style_with(bar, theme, item_configs, id, item, &states)
-                    .map_err(|error| error.to_string())?;
+            let resolved = barman_core::resolve_style_with(bar, item_configs, id, item, &states)
+                .map_err(|error| error.to_string())?;
             let nodes = item_configs
                 .get(id)
                 .map(|config| &config.nodes)
@@ -2980,14 +2933,12 @@ unsafe fn render_items(
             styles.insert(id.as_str(), resolved);
         }
     }
-    let spacing = f64::from(theme.item_spacing.unwrap_or(0));
     let mut placed = layout_placed(
         screen_width,
         f64::from(bar.padding),
         groups,
         items,
         &measurements,
-        spacing,
     );
     let placed_ids: std::collections::HashSet<_> =
         placed.iter().map(|item| item.id.clone()).collect();
@@ -3348,7 +3299,6 @@ mod tests {
     fn default_resolved_content() -> ResolvedContentNode {
         let style = barman_core::resolve_style_with(
             &BarConfig::default(),
-            &Theme::default(),
             &std::collections::BTreeMap::new(),
             "test",
             &Item::default(),
@@ -3492,14 +3442,14 @@ mod tests {
                 leaves: Vec::new(),
             },
         );
-        let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
+        let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements);
         assert_eq!(
             hit_test_placed(&placed, 20.0, 15.0, 30.0).map(|item| item.id.as_str()),
             Some("pulse.count")
         );
         assert_eq!(hit_test_placed(&placed, 900.0, 15.0, 30.0), None);
         items.get_mut("pulse.count").unwrap().visible = false;
-        let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements, 0.0);
+        let placed = layout_placed(1000.0, 8.0, &groups, &items, &measurements);
         assert_eq!(hit_test_placed(&placed, 20.0, 15.0, 30.0), None);
     }
 
@@ -3740,7 +3690,6 @@ mod tests {
         fn session(publication: crate::packages::Prepared) -> Session {
             Session {
                 bar: BarConfig::default(),
-                theme: barman_core::Theme::default(),
                 item_configs: std::collections::BTreeMap::new(),
                 groups: std::array::from_fn(|_| Vec::new()),
                 plugins: Default::default(),
@@ -4024,7 +3973,7 @@ margin=10
                 leaves: Vec::new(),
             },
         );
-        let placed = layout_placed(50.0, 0.0, &groups, &items, &measurements, 3.0);
+        let placed = layout_placed(50.0, 0.0, &groups, &items, &measurements);
         assert_eq!(placed.len(), 1);
         assert_eq!((placed[0].x, placed[0].width), (0.0, 50.0));
         assert_eq!((placed[0].box_x, placed[0].box_width), (7.0, 38.0));
@@ -4067,12 +4016,17 @@ margin=10
                 leaves: Vec::new(),
             },
         );
-        let placed = layout_placed(100.0, 0.0, &groups, &with_next, &measurements, 3.0);
-        assert_eq!(placed[1].x, 65.0); // item outer width 62 + additive spacing 3
+        let placed = layout_placed(100.0, 0.0, &groups, &with_next, &measurements);
+        assert_eq!(placed[1].x, 62.0);
+        assert_eq!(
+            placed[1].box_x - (placed[0].box_x + placed[0].box_width),
+            5.0
+        );
+        assert_eq!(hit_test_placed(&placed, 60.0, 15.0, 30.0), None);
     }
 
     #[test]
-    fn layout_placed_applies_spacing_clipping_and_hit_testing() {
+    fn layout_placed_applies_adjacent_margins_clipping_and_hit_testing() {
         let mut items = std::collections::BTreeMap::new();
         for id in ["a", "b"] {
             items.insert(
@@ -4091,9 +4045,9 @@ margin=10
                 id.into(),
                 ItemMeasurement {
                     box_width: 50.0,
-                    total_width: 50.0,
-                    margin_left: 0.0,
-                    margin_right: 0.0,
+                    total_width: 56.0,
+                    margin_left: 3.0,
+                    margin_right: 3.0,
                     margin_top: 0.0,
                     margin_bottom: 0.0,
                     root_height: 0.0,
@@ -4103,15 +4057,18 @@ margin=10
             );
         }
         let groups = [vec!["p.a".into(), "p.b".into()], Vec::new(), Vec::new()];
-        let placed = layout_placed(200.0, 10.0, &groups, &items, &measurements, 6.0);
+        let placed = layout_placed(200.0, 10.0, &groups, &items, &measurements);
         assert_eq!(placed.len(), 2);
         assert_eq!(placed[0].x, 10.0);
         assert_eq!(placed[1].x, 66.0);
+        assert_eq!(placed[0].box_x, 13.0);
+        assert_eq!(placed[1].box_x, 69.0);
+        assert_eq!(hit_test_placed(&placed, 65.0, 15.0, 30.0), None);
         assert_eq!(
             hit_test_placed(&placed, 70.0, 15.0, 30.0).map(|item| item.id.as_str()),
             Some("p.b")
         );
-        let clipped = layout_placed(80.0, 10.0, &groups, &items, &measurements, 6.0);
+        let clipped = layout_placed(80.0, 10.0, &groups, &items, &measurements);
         assert_eq!(clipped.len(), 2);
         assert!(clipped[1].width < 50.0);
     }
@@ -4482,7 +4439,6 @@ api_version=1
         .unwrap();
         let item_style = barman_core::resolve_style_with(
             &BarConfig::default(),
-            &Theme::default(),
             &std::collections::BTreeMap::new(),
             "pop.anchor",
             &Item::default(),

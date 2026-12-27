@@ -7,28 +7,28 @@
 }:
 let
   cfg = config.services.barman;
+  inherit (cfg) settings;
   primaryUser = config.system.primaryUser;
   home = config.users.users.${primaryUser}.home;
-  logDir = builtins.dirOf cfg.logFile;
-  configDir = builtins.dirOf cfg.configFile;
-  barmanPath = lib.makeBinPath [ cfg.package pkgs.git ];
+  logDir = dirOf settings.logFile;
+  configDir = dirOf settings.configFile;
+  barmanPath = lib.makeBinPath [
+    cfg.package
+    pkgs.git
+  ];
   appExecutable = "${cfg.package}/Applications/Barman.app/Contents/MacOS/barman";
   tomlFormat = pkgs.formats.toml { };
   seedDefaults =
-    if cfg.defaults == { } && cfg.displays == "all" then
+    if settings.defaults == { } && settings.displays == "all" then
       { }
     else
-      cfg.defaults
+      settings.defaults
       // {
-        bar = (cfg.defaults.bar or { }) // {
-          displays = cfg.displays;
+        bar = (settings.defaults.bar or { }) // {
+          displays = settings.displays;
         };
       };
-  seed =
-    if seedDefaults == { } then
-      null
-    else
-      tomlFormat.generate "barman-default.toml" seedDefaults;
+  seed = if seedDefaults == { } then null else tomlFormat.generate "barman-default.toml" seedDefaults;
 in
 {
   options.services.barman = {
@@ -41,53 +41,55 @@ in
       description = "Barman package to install and run.";
     };
 
-    configFile = lib.mkOption {
-      type = lib.types.str;
-      default = "${home}/.config/barman/config.toml";
-      description = "Path to the Barman TOML configuration file.";
-    };
+    settings = {
+      configFile = lib.mkOption {
+        type = lib.types.str;
+        default = "${home}/.config/barman/config.toml";
+        description = "Path to the Barman TOML configuration file.";
+      };
 
-    logFile = lib.mkOption {
-      type = lib.types.str;
-      default = "${home}/Library/Logs/Barman/barman.log";
-      description = "Standard output and error log consumed by launchd.";
-    };
+      logFile = lib.mkOption {
+        type = lib.types.str;
+        default = "${home}/Library/Logs/Barman/barman.log";
+        description = "Standard output and error log consumed by launchd.";
+      };
 
-    defaults = lib.mkOption {
-      type = tomlFormat.type;
-      default = { };
-      description = ''
-        TOML defaults installed as default.toml beside configFile. Barman
-        merges its user config.toml over this file; CLI changes continue to
-        edit config.toml and are not overwritten by this seed.
-      '';
-    };
+      defaults = lib.mkOption {
+        type = tomlFormat.type;
+        default = { };
+        description = ''
+          TOML defaults installed as default.toml beside configFile. Barman
+          merges its user config.toml over this file; CLI changes continue to
+          edit config.toml and are not overwritten by this seed.
+        '';
+      };
 
-    displays = lib.mkOption {
-      type = lib.types.enum [
-        "all"
-        "active"
-      ];
-      default = "all";
-      description = ''
-        Which displays receive the bar: "all" connected displays or only the
-        "active" display containing the key window. Written as bar.displays
-        into the generated defaults layer when a seed is emitted; this option
-        takes precedence over defaults.bar.displays. Defaults to "all".
-      '';
-    };
+      displays = lib.mkOption {
+        type = lib.types.enum [
+          "all"
+          "active"
+        ];
+        default = "all";
+        description = ''
+          Which displays receive the bar: "all" connected displays or only the
+          "active" display containing the key window. Written as bar.displays
+          into the generated defaults layer when a seed is emitted; this option
+          takes precedence over defaults.bar.displays. Defaults to "all".
+        '';
+      };
 
-    updatePluginsOnRebuild = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = ''
-        Run `barman plugin update` during activation after the LaunchAgent has
-        restarted, so Git plugins move to their latest upstream revisions on
-        rebuild. The command runs as the primary user and waits for the new
-        host when launchd started it. A failed update warns and leaves the
-        rebuild successful and existing pins intact; when no host is loaded,
-        the update runs offline. Disabled by default.
-      '';
+      updatePlugins = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Run `barman plugin update` during activation after the LaunchAgent has
+          restarted, so Git plugins move to their latest upstream revisions on
+          rebuild. The command runs as the primary user and waits for the new
+          host when launchd started it. A failed update warns and leaves the
+          rebuild successful and existing pins intact; when no host is loaded,
+          the update runs offline. Disabled by default.
+        '';
+      };
     };
   };
 
@@ -106,14 +108,14 @@ in
           "server"
           "run"
           "--config"
-          cfg.configFile
+          settings.configFile
         ];
         RunAtLoad = true;
         KeepAlive = true;
         ThrottleInterval = 1;
         WorkingDirectory = home;
-        StandardOutPath = cfg.logFile;
-        StandardErrorPath = cfg.logFile;
+        StandardOutPath = settings.logFile;
+        StandardErrorPath = settings.logFile;
       };
     };
 
@@ -124,8 +126,8 @@ in
       if [ ! -d ${lib.escapeShellArg configDir} ]; then
         /usr/bin/install -d -o ${lib.escapeShellArg primaryUser} -m 0700 ${lib.escapeShellArg configDir}
       fi
-      if [ ! -e ${lib.escapeShellArg cfg.configFile} ] && [ ! -L ${lib.escapeShellArg cfg.configFile} ]; then
-        /usr/bin/install -m 0600 -o ${lib.escapeShellArg primaryUser} /dev/null ${lib.escapeShellArg cfg.configFile}
+      if [ ! -e ${lib.escapeShellArg settings.configFile} ] && [ ! -L ${lib.escapeShellArg settings.configFile} ]; then
+        /usr/bin/install -m 0600 -o ${lib.escapeShellArg primaryUser} /dev/null ${lib.escapeShellArg settings.configFile}
       fi
       ${lib.optionalString (seed != null) ''
         target=${lib.escapeShellArg "${configDir}/default.toml"}
@@ -146,24 +148,29 @@ in
     system.activationScripts.postActivation.text = lib.mkAfter ''
       uid=$(/usr/bin/id -u ${lib.escapeShellArg primaryUser})
       plist=${lib.escapeShellArg "${home}/Library/LaunchAgents/com.barman.agent.plist"}
-      ${if cfg.updatePluginsOnRebuild then ''
-        host_loaded=0
-        host_restarted=0
-        if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-          host_loaded=1
-          if /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-            host_restarted=1
-          else
-            echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
-          fi
-        fi
-      '' else ''
-        if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-          /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1 || \
-            echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
-        fi
-      ''}
-      ${lib.optionalString cfg.updatePluginsOnRebuild ''
+      ${
+        if settings.updatePlugins then
+          ''
+            host_loaded=0
+            host_restarted=0
+            if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+              host_loaded=1
+              if /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+                host_restarted=1
+              else
+                echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+              fi
+            fi
+          ''
+        else
+          ''
+            if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
+              /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1 || \
+                echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+            fi
+          ''
+      }
+      ${lib.optionalString settings.updatePlugins ''
         barman() {
           /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- \
             /usr/bin/env HOME=${lib.escapeShellArg home} PATH=${lib.escapeShellArg barmanPath} ${lib.escapeShellArg (lib.getExe cfg.package)} "$@"
@@ -193,7 +200,7 @@ in
           run_plugin_update=1
         fi
         if [ "$run_plugin_update" = 1 ]; then
-          if ! barman plugin update --config ${lib.escapeShellArg cfg.configFile}; then
+          if ! barman plugin update --config ${lib.escapeShellArg settings.configFile}; then
             echo "barman: warning: plugin update on rebuild failed; keeping existing pins" >&2
           fi
         fi

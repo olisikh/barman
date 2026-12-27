@@ -109,7 +109,7 @@ Outstanding daily-use and hardening work:
 - **Partial plugin update — requested; deferred.** A bad plugin configuration can block the whole update. Define an update mode that advances and reloads healthy plugins while suppressing broken widgets and reporting their errors. Specify the publication unit for a shared Git repository and preserve strict manual reload unless that contract is changed separately. Test mixed healthy/broken sources and recovery after correcting the bad configuration.
 - Measure startup, idle resource use, and visible update latency with realistic plugins.
 - Exercise live broken-Git-pin recovery, failed-source/invalid-manifest recovery, and reload failure paths; decide whether partial reload is useful.
-- Verify the nix-darwin `services.barman.updatePluginsOnRebuild` activation path with the option enabled; currently only evaluated scripts/ShellCheck are verified.
+- Verify the nix-darwin `services.barman.settings.updatePlugins` activation path with the option enabled; currently only evaluated scripts/ShellCheck are verified.
 - Verify TCC approval survives a real rebuild and the app bundle keeps its identity. The inherited Rust minimum is 1.85; run the locked build on that toolchain and use the repository’s [macOS checks](rust-style.md). Intel verification remains open.
 - Document installation, configuration, plugin creation, troubleshooting, and the trusted-plugin model; select and enforce a minimum macOS version.
 
@@ -145,7 +145,7 @@ This milestone turns the composable content tree into a reusable styled interact
 **Open follow-ups:**
 
 - Live broken-Git-pin recovery; pre-inspection source/fetch failures still reject startup; `plugin update <id>` cannot identify a direct package with an unreadable old manifest; partial reload and partial management operations remain undecided.
-- Verify nix-darwin activation with `services.barman.updatePluginsOnRebuild` enabled and TCC approval across a real rebuild.
+- Verify nix-darwin activation with `services.barman.settings.updatePlugins` enabled and TCC approval across a real rebuild.
 - Finish live-bar visual/interaction verification for ported plugins and latest styling changes; CodexBar live reset countdown labels and richer native error history/popups remain unimplemented.
 - Popup surfaces are implemented in 11.6 for one active popup at a time; multi-popup coexistence, manual triggers, scrolling/large-content virtualization, and popup keyboard accessibility remain deferred. Pomodoro hover popup can now use milestone 11 popup primitives. Background automatic update checks and optional bar error item remain future possibilities.
 

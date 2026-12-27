@@ -67,20 +67,22 @@ The repository is a Nix flake with the `barman` package and a nix-darwin module 
 }
 ```
 
-The package is available as `packages.<system>.default` (and `barman`) and through `overlays.default`. The darwin module owns the package installation and the `com.barman.agent` LaunchAgent; `services.barman.configFile` defaults to `~/.config/barman/config.toml` and remains user-managed so `barman plugin` can continue editing it. The user config does not need to exist for Barman to start: a missing file is an empty user layer over `default.toml` or built-in defaults, and activation creates an empty private `config.toml` if it is missing so CLI mutations always have a writable user file.
+The package is available as `packages.<system>.default` (and `barman`) and through `overlays.default`. The darwin module owns the package installation and the `com.barman.agent` LaunchAgent; `services.barman.settings.configFile` defaults to `~/.config/barman/config.toml` and remains user-managed so `barman plugin` can continue editing it. The user config does not need to exist for Barman to start: a missing file is an empty user layer over `default.toml` or built-in defaults, and activation creates an empty private `config.toml` if it is missing so CLI mutations always have a writable user file.
 
-For Nix-first defaults, set `services.barman.defaults` to a TOML attrset. The module generates a read-only `default.toml` and installs it beside `config.toml`; Barman merges `config.toml` over that seed, while CLI changes still write only to the writable user config. `defaults` is empty by default, which preserves single-file configuration.
+For Nix-first defaults, set `services.barman.settings.defaults` to a TOML attrset. The module generates a read-only `default.toml` and installs it beside `config.toml`; Barman merges `config.toml` over that seed, while CLI changes still write only to the writable user config. `defaults` is empty by default, which preserves single-file configuration.
 
 ```nix
-services.barman.defaults = {
+services.barman.settings.defaults = {
   bar = { height = 30; padding = 10; };
   theme = { foreground = "#cdd6f4"; background = "#1e1e2e"; };
 };
 ```
 
-`services.barman.displays` selects which displays receive the bar: `"all"` (default, one bar per connected display) or `"active"` (only the display containing the key window). The module writes it as `bar.displays` into the generated defaults layer when a seed is emitted and it takes precedence over `defaults.bar.displays`.
+`services.barman.settings.displays` selects which displays receive the bar: `"all"` (default, one bar per connected display) or `"active"` (only the display containing the key window). The module writes it as `bar.displays` into the generated defaults layer when a seed is emitted and it takes precedence over `defaults.bar.displays`.
 
-Set `services.barman.updatePluginsOnRebuild = true;` to update Git plugins during activation. It is disabled by default. After the LaunchAgent is restarted, activation waits for the new host (up to 20 seconds) and runs `barman plugin update --config <configFile>` as the primary user. If the service was not loaded, the update runs offline; if the update fails or the host does not become ready, activation prints a warning and leaves the rebuild successful with existing plugin pins intact.
+Set `services.barman.settings.updatePlugins = true;` to update Git plugins during activation. It is disabled by default. After the LaunchAgent is restarted, activation waits for the new host (up to 20 seconds) and runs `barman plugin update --config <configFile>` as the primary user. If the service was not loaded, the update runs offline; if the update fails or the host does not become ready, activation prints a warning and leaves the rebuild successful with existing plugin pins intact.
+
+When upgrading an existing nix-darwin configuration, move `configFile`, `logFile`, `defaults`, and `displays` into `services.barman.settings`, and replace `updatePluginsOnRebuild` with `services.barman.settings.updatePlugins`. Keep `enable` and `package` directly under `services.barman`.
 
 ## Docs
 

@@ -19,6 +19,7 @@
 - [Architecture and decisions](architecture.md): trust model, API boundaries, current choices and deferred choices.
 - [ADR 0001: Widget styling and interaction](adr/0001-widget-styling-and-interaction.md): shared item defaults, item style contract, fonts/icons, structured events/handlers, and menus.
 - [ADR 0002: Interactive surfaces, popups, and images](adr/0002-interactive-surfaces-popups-and-images.md): styled interactive node model, surfaces, popup lifecycle, pointer semantics, and async images.
+- [ADR 0003: CSS-like style selectors](adr/0003-style-selectors.md): unified `[style]` selector table, ordered source-layer cascade, specificity, and migration direction.
 - [Glossary](../GLOSSARY.md): canonical terms for items, item defaults, styles, states, events, and handlers.
 - [Configuration reference](configuration.md): actual TOML shape and resolution rules, plus operational commands.
 - [Plugin API](plugin-api.md): manifest and Lua entrypoint contract.

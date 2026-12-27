@@ -151,5 +151,7 @@ This milestone turns the composable content tree into a reusable styled interact
 
 ## Later possibilities
 
+- **Standalone self-update after release.** Add a Barman CLI update command (for example `barman update` / `barman self-update`) for installations managed by the standalone install script, outside Nix and Homebrew. It should check the latest release, verify version/checksum/signature, safely replace the binary/app bundle, and preserve configuration and LaunchAgent setup. Not needed before release; plan it for the first standalone release.
+
 - An optional bar error item could surface plugin failure details. It is not implemented and is not required for the MVP unless explicitly adopted.
 - Custom popup keyboard navigation/accessibility, scrolling/large-content virtualization, host-managed remote images, and manual popup events remain deferred; see [ADR 0002](adr/0002-interactive-surfaces-popups-and-images.md).

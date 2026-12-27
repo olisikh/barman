@@ -188,7 +188,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSAttributedString, NSAutoreleasePool, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNumber,
-    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
 };
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1079,15 +1079,19 @@ fn bar_window_frame(screen_frame: NSRect, height: f64, top_inset: f64) -> NSRect
     )
 }
 
-fn reserved_menu_bar_inset(
-    screen_frame: NSRect,
-    visible_frame: NSRect,
+fn menu_bar_can_overlay(
+    auto_hide_enabled: bool,
     presentation: NSApplicationPresentationOptions,
-) -> f64 {
-    if presentation.intersects(
-        NSApplicationPresentationOptions::AutoHideMenuBar
-            | NSApplicationPresentationOptions::HideMenuBar,
-    ) {
+) -> bool {
+    auto_hide_enabled
+        || presentation.intersects(
+            NSApplicationPresentationOptions::AutoHideMenuBar
+                | NSApplicationPresentationOptions::HideMenuBar,
+        )
+}
+
+fn reserved_menu_bar_inset(screen_frame: NSRect, visible_frame: NSRect, can_overlay: bool) -> f64 {
+    if can_overlay {
         return 0.0;
     }
     let screen_top = screen_frame.origin.y + screen_frame.size.height;
@@ -1158,12 +1162,12 @@ fn screen_identity(screen: &NSScreen) -> ScreenIdentity {
     }
 }
 
-fn bar_screen(screen: &NSScreen, presentation: NSApplicationPresentationOptions) -> BarScreen {
+fn bar_screen(screen: &NSScreen, can_overlay: bool) -> BarScreen {
     let frame = screen.frame();
     BarScreen {
         frame,
         display: screen_identity(screen),
-        top_inset: reserved_menu_bar_inset(frame, screen.visibleFrame(), presentation),
+        top_inset: reserved_menu_bar_inset(frame, screen.visibleFrame(), can_overlay),
     }
 }
 
@@ -1172,9 +1176,14 @@ fn current_screens(
     displays: BarDisplays,
     presentation: NSApplicationPresentationOptions,
 ) -> Vec<BarScreen> {
+    // Activating Barman can temporarily clear AutoHideMenuBar even though the
+    // desktop still auto-hides its menu. An absent preference falls back to AppKit.
+    let auto_hide_enabled = NSUserDefaults::standardUserDefaults()
+        .boolForKey(objc2_foundation::ns_string!("_HIHideMenuBar"));
+    let can_overlay = menu_bar_can_overlay(auto_hide_enabled, presentation);
     let mut screens: Vec<_> = NSScreen::screens(mtm)
         .iter()
-        .map(|screen| bar_screen(&screen, presentation))
+        .map(|screen| bar_screen(&screen, can_overlay))
         .collect();
     screens.sort_by(|left, right| {
         left.frame
@@ -1188,7 +1197,7 @@ fn current_screens(
             .then(left.display.number.cmp(&right.display.number))
     });
     let active = if displays == BarDisplays::Active {
-        NSScreen::mainScreen(mtm).map(|screen| bar_screen(&screen, presentation))
+        NSScreen::mainScreen(mtm).map(|screen| bar_screen(&screen, can_overlay))
     } else {
         None
     };
@@ -3624,13 +3633,28 @@ mod tests {
     }
 
     #[test]
+    fn desktop_auto_hide_survives_focus_changes_on_a_notched_secondary() {
+        let frame = NSRect::new(NSPoint::new(2560.0, -149.0), NSSize::new(1728.0, 1117.0));
+        let visible = NSRect::new(frame.origin, NSSize::new(1728.0, 1085.0));
+        for mode in [
+            NSApplicationPresentationOptions::AutoHideMenuBar,
+            NSApplicationPresentationOptions::Default,
+            NSApplicationPresentationOptions::AutoHideMenuBar,
+        ] {
+            let overlay = menu_bar_can_overlay(true, mode);
+            let inset = reserved_menu_bar_inset(frame, visible, overlay);
+            assert_eq!(bar_window_frame(frame, 30.0, inset).origin.y, 938.0);
+        }
+    }
+
+    #[test]
     fn fixed_menu_reserves_space_but_auto_hide_keeps_the_physical_top_edge() {
         let secondary = NSRect::new(NSPoint::new(-1920.0, -200.0), NSSize::new(1920.0, 1080.0));
         let visible = NSRect::new(NSPoint::new(-1920.0, -170.0), NSSize::new(1920.0, 1026.0));
         let fixed = reserved_menu_bar_inset(
             secondary,
             visible,
-            NSApplicationPresentationOptions::Default,
+            menu_bar_can_overlay(false, NSApplicationPresentationOptions::Default),
         );
         assert_eq!(fixed, 24.0);
         assert_eq!(bar_window_frame(secondary, 30.0, fixed).origin.y, 826.0);
@@ -3638,20 +3662,14 @@ mod tests {
             NSApplicationPresentationOptions::AutoHideMenuBar,
             NSApplicationPresentationOptions::HideMenuBar,
         ] {
-            let inset = reserved_menu_bar_inset(secondary, visible, mode);
+            let inset =
+                reserved_menu_bar_inset(secondary, visible, menu_bar_can_overlay(false, mode));
             assert_eq!(inset, 0.0);
             assert_eq!(bar_window_frame(secondary, 30.0, inset).origin.y, 850.0);
         }
         // A dock reservation on the bottom does not move Barman down.
         let dock_only = NSRect::new(NSPoint::new(-1920.0, -170.0), NSSize::new(1920.0, 1050.0));
-        assert_eq!(
-            reserved_menu_bar_inset(
-                secondary,
-                dock_only,
-                NSApplicationPresentationOptions::Default
-            ),
-            0.0
-        );
+        assert_eq!(reserved_menu_bar_inset(secondary, dock_only, false), 0.0);
     }
 
     #[test]

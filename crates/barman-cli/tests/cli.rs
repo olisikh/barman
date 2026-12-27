@@ -964,7 +964,7 @@ fn example_popup_plugin_validates_and_serializes_shared_surface_contract() {
     fs::write(
         &config,
         format!(
-            "packages = [{:?}]\n[layout]\nleft = [\"popup.card\"]\n[items.\"popup.card\".popup.style]\nbackground = \"#11111b\"\npadding = 14\n[items.\"popup.card\".popup.nodes.art.style]\ncorner_radius = 10\n[items.\"popup.card\".popup.nodes.increment.states.hover.style]\nbackground = \"#f5c2e7\"\n",
+            "packages = [{:?}]\n[layout]\nleft = [\"popup.card\"]\n[items.\"popup.card\".popup.style]\nbackground = \"#11111b\"\npadding = 14\n[items.\"popup.card\".popup.nodes.art.style]\nborder = {{ radius = 10 }}\n[items.\"popup.card\".popup.nodes.increment.states.hover.style]\nbackground = \"#f5c2e7\"\n",
             plugin.display().to_string()
         ),
     )
@@ -1007,6 +1007,7 @@ fn example_popup_plugin_validates_and_serializes_shared_surface_contract() {
     assert_eq!(art["width"], 48);
     assert_eq!(art["height"], 48);
     assert_eq!(art["fit"], "cover");
+    assert_eq!(art["style"]["border"]["radius"], 6);
     assert!(art["source"]
         .as_str()
         .unwrap()

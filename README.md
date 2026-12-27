@@ -73,8 +73,11 @@ For Nix-first defaults, set `services.barman.settings.defaults` to a TOML attrse
 
 ```nix
 services.barman.settings.defaults = {
-  bar = { height = 30; padding = 10; };
-  theme = { foreground = "#cdd6f4"; background = "#1e1e2e"; };
+  bar = {
+    height = 30;
+    padding = 10;
+    items.foreground = "#cdd6f4";
+  };
 };
 ```
 

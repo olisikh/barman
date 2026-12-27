@@ -24,8 +24,8 @@ _Avoid_: Assuming an item ID is globally unique without qualification.
 The typed visual properties of an **Item**, such as typography, colors, padding, border, and icon presentation.
 _Avoid_: Treating style as plugin behavior or raw AppKit objects.
 
-**Theme**:
-The user-owned style layer that supplies defaults and overrides for all **Items**, including spacing between items.
+**Item defaults**:
+User-owned styles shared by all bar **Items**. Individual items and their states can specify more precise styles.
 _Avoid_: Plugin-specific color or font option sets as the primary styling mechanism.
 
 **State**:

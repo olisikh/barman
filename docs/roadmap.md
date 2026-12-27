@@ -101,6 +101,8 @@ Delivered hardening (details and validation evidence in [learnings](learnings.md
 
 Outstanding daily-use and hardening work:
 
+- **Item defaults and border configuration — implemented; live deployment pending.** `[bar.items]` replaces `[theme]`; horizontal item margins replace `item_spacing`; `border.radius` rounds and clips without requiring a stroke. `./scripts/check-rust` passed (242 tests); an isolated macOS host loaded generated dotfiles defaults with the migrated local plugins, validated a config with 36 visible items, and reloaded all 12 plugins. Pixel-level clipping and the live LaunchAgent rollout remain unverified.
+
 - **Rust quality hardening — implemented and checked on arm64 macOS.** Host readiness and IPC, plugin isolation and work bounds, Git pin validation, and avoidable render copies were addressed from the [audit](rust-quality-audit.md). The [quality gate](rust-style.md), locked Rust 1.85 build, and isolated host startup/reload checks passed. Native font/pointer checks, allocation profiling, and the reported bugs below remain open.
 - Test display changes, sleep/wake, full-screen applications and Spaces; verify one bar per screen on a physical multi-display setup.
 - **Wake geometry — reported; deferred.** After waking, a bar can render in the middle of the screen. Each bar must re-anchor to the top edge of its own display after sleep/wake and display reconfiguration. Verify on physical hardware with unchanged and changed screen arrangements.

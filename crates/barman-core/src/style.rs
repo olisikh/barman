@@ -181,15 +181,40 @@ impl Insets {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Border {
-    pub color: String,
-    #[serde(default = "default_border_width")]
-    pub width: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<u32>,
 }
+impl Border {
+    fn merge(&mut self, patch: &Self) {
+        if let Some(color) = &patch.color {
+            self.color = Some(color.clone());
+        }
+        if let Some(width) = patch.width {
+            self.width = Some(width);
+        }
+        if let Some(radius) = patch.radius {
+            self.radius = Some(radius);
+        }
+    }
 
-fn default_border_width() -> u32 {
-    1
+    pub fn stroke_width(&self) -> u32 {
+        self.width
+            .unwrap_or_else(|| u32::from(self.color.is_some()))
+    }
+
+    fn validate_stroke(&self) -> Result<(), Error> {
+        if self.stroke_width() != 0 && self.color.is_none() {
+            return Err(Error::Style(
+                "border.color is required when border.width is positive".into(),
+            ));
+        }
+        Ok(())
+    }
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IconStyle {
@@ -231,8 +256,6 @@ pub struct Style {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margin: Option<Insets>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub corner_radius: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<Border>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -250,7 +273,6 @@ impl Style {
             && self.background.is_none()
             && self.padding.is_none()
             && self.margin.is_none()
-            && self.corner_radius.is_none()
             && self.border.is_none()
             && self.width.is_none()
             && self.height.is_none()
@@ -293,11 +315,10 @@ impl Style {
                 self.margin = Some(margin.clone());
             }
         }
-        if patch.corner_radius.is_some() {
-            self.corner_radius = patch.corner_radius;
-        }
-        if patch.border.is_some() {
-            self.border = patch.border.clone();
+        if let Some(border) = &patch.border {
+            self.border
+                .get_or_insert_with(Border::default)
+                .merge(border);
         }
         if patch.width.is_some() {
             self.width = patch.width;
@@ -309,22 +330,6 @@ impl Style {
             self.align = patch.align;
         }
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Theme {
-    pub font: Option<FontSpec>,
-    pub icon_font: Option<FontSpec>,
-    pub icon_color: Option<String>,
-    pub icon_size: Option<u32>,
-    pub foreground: Option<String>,
-    pub background: Option<String>,
-    pub padding: Option<Insets>,
-    pub margin: Option<Insets>,
-    pub item_spacing: Option<u32>,
-    pub corner_radius: Option<u32>,
-    pub border: Option<Border>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,9 +715,7 @@ pub struct ResolvedStyle {
     pub margin_right: u32,
     pub margin_top: u32,
     pub margin_bottom: u32,
-    pub corner_radius: u32,
-    pub border: Option<Border>,
-    pub item_spacing: u32,
+    pub border: Border,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub align: TextAlign,
@@ -753,7 +756,6 @@ pub fn resolve_style(
 ) -> Result<ResolvedStyle, Error> {
     resolve_style_with(
         &config.bar,
-        &config.theme,
         &config.items,
         qualified_id,
         item,
@@ -761,13 +763,13 @@ pub fn resolve_style(
     )
 }
 
-fn initial_resolved(bar: &crate::BarConfig) -> ResolvedStyle {
+fn initial_resolved() -> ResolvedStyle {
     ResolvedStyle {
         font: None,
         icon_font: None,
         icon_color: None,
         icon_size: None,
-        foreground: bar.foreground.clone(),
+        foreground: "#ffffff".into(),
         background: None,
         padding_left: 0,
         padding_right: 0,
@@ -777,9 +779,7 @@ fn initial_resolved(bar: &crate::BarConfig) -> ResolvedStyle {
         margin_right: 0,
         margin_top: 0,
         margin_bottom: 0,
-        corner_radius: 0,
-        border: None,
-        item_spacing: 0,
+        border: Border::default(),
         width: None,
         height: None,
         align: TextAlign::Left,
@@ -788,13 +788,12 @@ fn initial_resolved(bar: &crate::BarConfig) -> ResolvedStyle {
 
 pub fn resolve_style_with(
     bar: &crate::BarConfig,
-    theme: &Theme,
     item_configs: &BTreeMap<String, ItemConfig>,
     qualified_id: &str,
     item: &Item,
     active_states: &[&str],
 ) -> Result<ResolvedStyle, Error> {
-    let mut resolved = initial_resolved(bar);
+    let mut resolved = initial_resolved();
     if let Some(foreground) = &item.foreground {
         resolved.foreground = foreground.clone();
     }
@@ -807,7 +806,7 @@ pub fn resolve_style_with(
         resolved.padding_top = item.padding;
         resolved.padding_bottom = item.padding;
     }
-    apply_theme(&mut resolved, theme);
+    apply_style(&mut resolved, &bar.items);
     apply_style(&mut resolved, &item.style);
     for state in active_states {
         if let Some(style) = item.states.get(*state) {
@@ -834,7 +833,6 @@ pub fn resolve_popup_style(
 ) -> Result<ResolvedStyle, Error> {
     resolve_popup_style_with(
         &config.bar,
-        &config.theme,
         &config.items,
         qualified_id,
         item,
@@ -844,14 +842,13 @@ pub fn resolve_popup_style(
 
 pub fn resolve_popup_style_with(
     bar: &crate::BarConfig,
-    theme: &Theme,
     item_configs: &BTreeMap<String, ItemConfig>,
     qualified_id: &str,
     item: &Item,
     active_states: &[&str],
 ) -> Result<ResolvedStyle, Error> {
-    let mut resolved = initial_resolved(bar);
-    apply_theme(&mut resolved, theme);
+    let mut resolved = initial_resolved();
+    apply_typography(&mut resolved, &bar.items);
     let user_popup = item_configs
         .get(qualified_id)
         .and_then(|config| config.popup.as_ref());
@@ -946,9 +943,7 @@ fn inherited_resolved(parent: &ResolvedStyle) -> ResolvedStyle {
         margin_right: 0,
         margin_top: 0,
         margin_bottom: 0,
-        corner_radius: 0,
-        border: None,
-        item_spacing: 0,
+        border: Border::default(),
         width: None,
         height: None,
         align: parent.align,
@@ -1048,7 +1043,7 @@ where
     recurse(parent, content, user_nodes, &mut path, &mut states_for)
 }
 
-fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
+fn apply_typography(resolved: &mut ResolvedStyle, style: &Style) {
     if style.font.is_some() {
         resolved.font = style.font.clone();
     }
@@ -1066,6 +1061,10 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
     if style.foreground.is_some() {
         resolved.foreground = style.foreground.clone().unwrap_or_default();
     }
+}
+
+fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
+    apply_typography(resolved, style);
     if style.background.is_some() {
         resolved.background = style.background.clone();
     }
@@ -1085,11 +1084,8 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
             &mut resolved.margin_bottom,
         );
     }
-    if let Some(radius) = style.corner_radius {
-        resolved.corner_radius = radius;
-    }
-    if style.border.is_some() {
-        resolved.border = style.border.clone();
+    if let Some(border) = &style.border {
+        resolved.border.merge(border);
     }
     if style.width.is_some() {
         resolved.width = style.width;
@@ -1099,52 +1095,6 @@ fn apply_style(resolved: &mut ResolvedStyle, style: &Style) {
     }
     if style.align.is_some() {
         resolved.align = style.align.unwrap_or_default();
-    }
-}
-
-fn apply_theme(resolved: &mut ResolvedStyle, theme: &Theme) {
-    if theme.font.is_some() {
-        resolved.font = theme.font.clone();
-    }
-    if theme.icon_font.is_some() {
-        resolved.icon_font = theme.icon_font.clone();
-    }
-    if theme.icon_color.is_some() {
-        resolved.icon_color = theme.icon_color.clone();
-    }
-    if theme.icon_size.is_some() {
-        resolved.icon_size = theme.icon_size;
-    }
-    if theme.foreground.is_some() {
-        resolved.foreground = theme.foreground.clone().unwrap_or_default();
-    }
-    if theme.background.is_some() {
-        resolved.background = theme.background.clone();
-    }
-    if let Some(padding) = &theme.padding {
-        padding.apply_to(
-            &mut resolved.padding_left,
-            &mut resolved.padding_right,
-            &mut resolved.padding_top,
-            &mut resolved.padding_bottom,
-        );
-    }
-    if let Some(margin) = &theme.margin {
-        margin.apply_to(
-            &mut resolved.margin_left,
-            &mut resolved.margin_right,
-            &mut resolved.margin_top,
-            &mut resolved.margin_bottom,
-        );
-    }
-    if let Some(spacing) = theme.item_spacing {
-        resolved.item_spacing = spacing;
-    }
-    if let Some(radius) = theme.corner_radius {
-        resolved.corner_radius = radius;
-    }
-    if theme.border.is_some() {
-        resolved.border = theme.border.clone();
     }
 }
 
@@ -1341,7 +1291,10 @@ pub fn validate_style(style: &Style) -> Result<(), Error> {
         ),
         (
             "border.color",
-            style.border.as_ref().map(|border| border.color.as_str()),
+            style
+                .border
+                .as_ref()
+                .and_then(|border| border.color.as_deref()),
         ),
     ] {
         if let Some(color) = color {
@@ -1357,11 +1310,6 @@ pub fn validate_style(style: &Style) -> Result<(), Error> {
     }
     if style.icon.as_ref().and_then(|icon| icon.size) == Some(0) {
         return Err(Error::Style("icon.size must be greater than 0".into()));
-    }
-    if let Some(border) = &style.border {
-        if border.width == 0 {
-            return Err(Error::Style("border.width must be greater than 0".into()));
-        }
     }
     if style.width == Some(0) {
         return Err(Error::Style("width must be greater than 0".into()));
@@ -1399,10 +1347,7 @@ fn validate_resolved(style: &ResolvedStyle) -> Result<(), Error> {
         ("foreground", Some(style.foreground.as_str())),
         ("background", style.background.as_deref()),
         ("icon.color", style.icon_color.as_deref()),
-        (
-            "border.color",
-            style.border.as_ref().map(|border| border.color.as_str()),
-        ),
+        ("border.color", style.border.color.as_deref()),
     ] {
         if let Some(color) = color {
             if !valid_color(color) {
@@ -1424,7 +1369,7 @@ fn validate_resolved(style: &ResolvedStyle) -> Result<(), Error> {
     if style.height == Some(0) {
         return Err(Error::Style("height must be greater than 0".into()));
     }
-    Ok(())
+    style.border.validate_stroke()
 }
 
 fn measure_node(content: &Content, leaves: &[ContentMetrics], leaf: &mut usize) -> ContentMetrics {
@@ -1673,10 +1618,7 @@ struct LayoutPlan<'a> {
 }
 
 fn style_border(style: &ResolvedStyle) -> f64 {
-    style
-        .border
-        .as_ref()
-        .map_or(0.0, |border| f64::from(border.width))
+    f64::from(style.border.stroke_width())
 }
 
 fn style_margins(style: &ResolvedStyle) -> (f64, f64, f64, f64) {
@@ -2026,9 +1968,9 @@ mod tests {
     }
 
     #[test]
-    fn style_cascade_uses_theme_plugin_item_then_user_item_then_state_override() {
+    fn style_cascade_applies_bar_defaults_then_plugin_and_user_overrides() {
         let config: Config = toml::from_str(
-            "packages=[]\n[theme]\nforeground='#aaaaaa'\nbackground='#333333'\nitem_spacing=4\n[theme.font]\nfamily='Menlo'\nsize=12\n[items.\"clock.time\".style]\nforeground='#bbbbbb'\n[items.\"clock.time\".states.hover.style]\nbackground='#444444'\n",
+            "packages=[]\n[bar.items]\nforeground='#aaaaaa'\nbackground='#333333'\nmargin={right=4}\n[bar.items.font]\nfamily='Menlo'\nsize=12\n[items.\"clock.time\".style]\nforeground='#bbbbbb'\n[items.\"clock.time\".states.hover.style]\nbackground='#444444'\n",
         )
         .unwrap();
         let mut item = item();
@@ -2042,20 +1984,20 @@ mod tests {
         let normal = resolve_style(&config, "clock.time", &item, &[]).unwrap();
         assert_eq!(normal.foreground, "#bbbbbb");
         assert_eq!(normal.background.as_deref(), Some("#222222"));
-        assert_eq!(normal.item_spacing, 4);
+        assert_eq!(normal.margin_right, 4);
         assert_eq!(normal.font.as_ref().and_then(FontSpec::name), Some("Menlo"));
         let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
         assert_eq!(hover.background.as_deref(), Some("#444444"));
     }
 
     #[test]
-    fn plugin_typed_style_overrides_theme_but_user_item_style_still_wins() {
+    fn plugin_typed_style_overrides_bar_item_defaults_but_user_item_style_still_wins() {
         let config: Config = toml::from_str(
             r#"packages=[]
-[theme]
+[bar.items]
 foreground='#aaaaaa'
 padding={left=6,right=6,top=2,bottom=2}
-[theme.icon_font]
+[bar.items.icon.font]
 name='sketchybar-app-font'
 size=13
 [items.'clock.time'.style]
@@ -2095,9 +2037,9 @@ foreground='#abcdef'
     }
 
     #[test]
-    fn legacy_plugin_item_fields_remain_below_theme_defaults() {
+    fn legacy_plugin_item_fields_remain_below_bar_item_defaults() {
         let config: Config = toml::from_str(
-            "packages=[]\n[theme]\nforeground='#aaaaaa'\npadding={left=4,right=4,top=3,bottom=3}\n",
+            "packages=[]\n[bar.items]\nforeground='#aaaaaa'\npadding={left=4,right=4,top=3,bottom=3}\n",
         )
         .unwrap();
         let mut item = item();
@@ -2244,7 +2186,6 @@ margin=4
         style.merge(&toml::from_str("padding = { bottom = 4 }").unwrap());
         let mut resolved = resolve_style_with(
             &crate::BarConfig::default(),
-            &Theme::default(),
             &BTreeMap::new(),
             "clock.time",
             &Item { style, ..item() },
@@ -2264,9 +2205,10 @@ margin=4
         assert!(toml::from_str::<Style>("padding = { left = 1, x = 2 }").is_err());
         assert!(toml::from_str::<Style>("icon = { padding = 2 }").is_err());
         assert!(toml::from_str::<Style>("icon = { color = '#ffffff', size = 14 }").is_ok());
-        assert!(toml::from_str::<Style>("corner_radius = 4").is_ok());
-        assert!(toml::from_str::<Theme>("item_spacing = 4").is_ok());
-        assert!(toml::from_str::<Theme>("padding = 4\nunknown_theme_key = 1").is_err());
+        assert!(toml::from_str::<Style>("corner_radius = 4").is_err());
+        assert!(toml::from_str::<Config>("[theme]\nitem_spacing = 4").is_err());
+        assert!(toml::from_str::<Config>("[bar.items]\nitem_spacing = 4").is_err());
+        assert!(toml::from_str::<Config>("[bar]\nitem_gap = 4").is_err());
         let unknown_style =
             toml::from_str::<Config>("packages=[]\n[items.item.style]\nunknown_style_key=1\n")
                 .unwrap_err()
@@ -2280,10 +2222,86 @@ margin=4
     }
 
     #[test]
+    fn border_radius_and_stroke_cascade_independently() {
+        let config: Config = toml::from_str(
+            r##"
+[bar.items]
+border = { radius = 6 }
+[items."clock.time".style]
+border = { color = "#abcdef" }
+[items."clock.time".states.hover.style]
+border = { width = 0 }
+[items."clock.time".states.pressed.style]
+border = { radius = 0 }
+"##,
+        )
+        .unwrap();
+        let item = item();
+        let radius_only = resolve_style(&config, "clock.other", &item, &[]).unwrap();
+        assert_eq!(radius_only.border.radius, Some(6));
+        assert_eq!(radius_only.border.stroke_width(), 0);
+        let normal = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        assert_eq!(normal.border.stroke_width(), 1);
+        assert_eq!(normal.border.radius, Some(6));
+        let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
+        assert_eq!(hover.border.stroke_width(), 0);
+        assert_eq!(hover.border.radius, Some(6));
+        let pressed = resolve_style(&config, "clock.time", &item, &["pressed"]).unwrap();
+        assert_eq!(pressed.border.stroke_width(), 1);
+        assert_eq!(pressed.border.radius, Some(0));
+
+        let mut style: Style =
+            toml::from_str("border = { radius = 8, color = '#abcdef' }").unwrap();
+        style.merge(&toml::from_str("border = { width = 2 }").unwrap());
+        let border = style.border.unwrap();
+        assert_eq!(border.radius, Some(8));
+        assert_eq!(border.stroke_width(), 2);
+        let invalid = Item {
+            style: toml::from_str("border = { width = 2 }").unwrap(),
+            ..item
+        };
+        assert!(resolve_style(&config, "clock.other", &invalid, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("border.color is required"));
+    }
+
+    #[test]
+    fn popups_inherit_typography_but_not_bar_item_box_defaults() {
+        let config: Config = toml::from_str(
+            r##"
+[bar.items]
+foreground = "#abcdef"
+background = "#222222"
+padding = 4
+margin = { left = 3, right = 3 }
+border = { radius = 6 }
+[bar.items.icon]
+font = { name = "Menlo", size = 14 }
+size = 16
+"##,
+        )
+        .unwrap();
+        let mut item = item();
+        item.popup = Some(
+            toml::from_str("trigger = 'hover'\ncontent = { type = 'text', text = 'Details' }")
+                .unwrap(),
+        );
+        let popup = resolve_popup_style(&config, "clock.time", &item, &[]).unwrap();
+        assert_eq!(popup.foreground, "#abcdef");
+        assert_eq!(popup.icon_font.as_ref().and_then(FontSpec::size), Some(14));
+        assert_eq!(popup.icon_size, Some(16));
+        assert_eq!(popup.background, None);
+        assert_eq!(popup.padding_left, 0);
+        assert_eq!(popup.margin_left, 0);
+        assert_eq!(popup.border, Border::default());
+    }
+
+    #[test]
     fn padding_margin_and_state_overrides_cascade_by_edge() {
         let config: Config = toml::from_str(
             r#"packages=[]
-[theme]
+[bar.items]
 padding=3
 margin=1
 [items."clock.time".style]
@@ -2333,7 +2351,7 @@ margin={top=7}
     #[test]
     fn content_style_inherits_item_and_overrides_only_explicit_fields() {
         let config: Config = toml::from_str(
-            "packages=[]\n[theme]\nforeground='#aaaaaa'\n[theme.font]\nfamily='Menlo'\nsize=12\n",
+            "packages=[]\n[bar.items]\nforeground='#aaaaaa'\n[bar.items.font]\nfamily='Menlo'\nsize=12\n",
         )
         .unwrap();
         let item = item();
@@ -2586,8 +2604,9 @@ margin={top=7}
                     "hover".into(),
                     Style {
                         border: Some(Border {
-                            color: "#abcdef".into(),
-                            width: 1,
+                            color: Some("#abcdef".into()),
+                            width: Some(1),
+                            ..Border::default()
                         }),
                         ..Default::default()
                     },
@@ -2836,8 +2855,9 @@ foreground='#fedcba'
                     background: Some("#111111".into()),
                     padding: Some(Insets::Uniform(4)),
                     border: Some(Border {
-                        color: "#ffffff".into(),
-                        width: 1,
+                        color: Some("#ffffff".into()),
+                        width: Some(1),
+                        ..Border::default()
                     }),
                     width: Some(120),
                     height: Some(40),
@@ -2856,8 +2876,9 @@ foreground='#fedcba'
                             padding: Some(Insets::Uniform(1)),
                             margin: Some(Insets::Uniform(2)),
                             border: Some(Border {
-                                color: "#333333".into(),
-                                width: 1,
+                                color: Some("#333333".into()),
+                                width: Some(1),
+                                ..Border::default()
                             }),
                             width: Some(50),
                             height: Some(20),
@@ -3157,7 +3178,7 @@ value='art.png'",
         let row: Content = toml::from_str(
             "type='row'
 gap=4
-children=[{type='image',id='art',source='art.png',width=64,height=48,fit='fill',style={corner_radius=6}},{type='text',text='title'}]
+children=[{type='image',id='art',source='art.png',width=64,height=48,fit='fill',style={border={radius=6}}},{type='text',text='title'}]
 ",
         )
         .unwrap();
@@ -3176,7 +3197,7 @@ children=[{type='image',id='art',source='art.png',width=64,height=48,fit='fill',
         let layout = layout_styled_content(&row, &resolved, &leaves, 200.0, 100.0, TextAlign::Left);
         let art = &layout.children[0];
         assert_eq!((art.width, art.height), (64.0, 48.0));
-        assert_eq!(art.style.corner_radius, 6);
+        assert_eq!(art.style.border.radius, Some(6));
         let hit = hit_test_content(&row, &layout, art.x + 1.0, art.y + 1.0).unwrap();
         assert_eq!(hit.0.meta().id.as_deref(), Some("art"));
     }

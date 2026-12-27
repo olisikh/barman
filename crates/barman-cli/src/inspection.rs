@@ -1,6 +1,6 @@
 //! Resolve plugin declarations and validate the resulting host configuration.
 use crate::staged_plugins::StagedPlugins;
-use barman_core::{resolve_path, Config, Error, Item, Manifest};
+use barman_core::{resolve_path, Config, Error, Item, Manifest, Position, StyleSheet};
 #[cfg(not(test))]
 use barman_plugin::load_parallel;
 use serde::Serialize;
@@ -257,79 +257,167 @@ pub(crate) fn inspect_config_with_paths(
         .collect();
 
     let package_failed = slots.iter().any(|slot| slot.error.is_some());
-    for (qualified, item) in &all_items {
-        if let Err(error) = barman_core::resolve_style(config, qualified, item, &[]) {
-            configuration_errors.push(format!("item `{qualified}`: {error}"));
+    let style_sheet = match StyleSheet::compile(config) {
+        Ok(sheet) => sheet,
+        Err(error) => {
+            configuration_errors.push(error.to_string());
+            StyleSheet::default()
         }
-        for state in item.states.keys() {
-            if let Err(error) =
-                barman_core::resolve_style(config, qualified, item, &[state.as_str()])
-            {
-                configuration_errors.push(format!("item `{qualified}` state `{state}`: {error}"));
+    };
+    let sections = layout_sections(&config.layout);
+    let mut target_chains = Vec::new();
+    for (qualified, item) in &all_items {
+        let section = sections.get(qualified).copied();
+        let mut warning_item_states = vec!["hover".to_string(), "pressed".to_string()];
+        warning_item_states.extend(item.states.keys().cloned());
+        if let Some(state) = &item.state {
+            warning_item_states.push(state.clone());
+        }
+        warning_item_states.sort();
+        warning_item_states.dedup();
+        let warning_refs: Vec<&str> = warning_item_states.iter().map(String::as_str).collect();
+        let warning_item = barman_core::item_match_target(item, section, &warning_refs);
+        target_chains.push(vec![warning_item.clone()]);
+        barman_core::collect_content_match_chains(
+            &item.content,
+            &[warning_item],
+            &["hover", "pressed"],
+            &mut target_chains,
+        );
+        let state_sets = item_state_variants(item);
+        for states in &state_sets {
+            let label = if states.is_empty() {
+                format!("item `{qualified}`")
+            } else {
+                format!("item `{qualified}` state `{}`", states.join("+"))
+            };
+            match barman_core::resolve_style_with_sheet(&style_sheet, item, section, states) {
+                Ok(resolved) => {
+                    let target = barman_core::item_match_target(item, section, states);
+                    target_chains.push(vec![target.clone()]);
+                    validate_content_variants(
+                        &style_sheet,
+                        &resolved,
+                        &item.content,
+                        &[target],
+                        &label,
+                        &mut configuration_errors,
+                    );
+                }
+                Err(error) => configuration_errors.push(format!("{label}: {error}")),
+            }
+        }
+        if let Some(popup) = &item.popup {
+            let item_state_sets = item_state_variants(item);
+            let mut warning_popup_states = vec!["hover".to_string(), "pressed".to_string()];
+            warning_popup_states.extend(popup.states.keys().cloned());
+            if let Some(state) = &popup.state {
+                warning_popup_states.push(state.clone());
+            }
+            warning_popup_states.sort();
+            warning_popup_states.dedup();
+            let warning_popup_refs: Vec<&str> =
+                warning_popup_states.iter().map(String::as_str).collect();
+            let warning_popup =
+                barman_core::popup_match_target(item, popup, section, &warning_popup_refs);
+            let warning_chain = vec![
+                barman_core::item_match_target(item, section, &warning_refs),
+                warning_popup,
+            ];
+            target_chains.push(warning_chain.clone());
+            barman_core::collect_content_match_chains(
+                &popup.content,
+                &warning_chain,
+                &["hover", "pressed"],
+                &mut target_chains,
+            );
+            let host_combinations: [Vec<&str>; 4] = [
+                vec![],
+                vec!["hover"],
+                vec!["pressed"],
+                vec!["hover", "pressed"],
+            ];
+            let mut popup_state_overrides: Vec<Option<String>> = vec![None];
+            for state in popup.states.keys() {
+                if popup.state.as_deref() != Some(state.as_str()) {
+                    popup_state_overrides.push(Some(state.clone()));
+                }
+            }
+            let mut popup_state_cases = Vec::new();
+            for state_override in popup_state_overrides {
+                for hosts in &host_combinations {
+                    popup_state_cases.push((state_override.clone(), hosts.clone()));
+                }
+            }
+            for item_states in &item_state_sets {
+                let parent = match barman_core::resolve_style_with_sheet(
+                    &style_sheet,
+                    item,
+                    section,
+                    item_states,
+                ) {
+                    Ok(parent) => parent,
+                    Err(error) => {
+                        configuration_errors
+                            .push(format!("item `{qualified}` popup parent: {error}"));
+                        continue;
+                    }
+                };
+                for (state_override, states) in &popup_state_cases {
+                    let mut test_popup = popup.clone();
+                    if let Some(state) = state_override {
+                        test_popup.state = Some(state.clone());
+                    }
+                    let item_label = if item_states.is_empty() {
+                        qualified.clone()
+                    } else {
+                        format!("{qualified} state `{}`", item_states.join("+"))
+                    };
+                    let label = match (&test_popup.state, states.is_empty()) {
+                        (Some(state), true) => {
+                            format!("item `{item_label}` popup state `{state}`")
+                        }
+                        (Some(state), false) => format!(
+                            "item `{item_label}` popup state `{state}+{}`",
+                            states.join("+")
+                        ),
+                        (None, true) => format!("item `{item_label}` popup"),
+                        (None, false) => {
+                            format!("item `{item_label}` popup state `{}`", states.join("+"))
+                        }
+                    };
+                    match barman_core::resolve_popup_style_with_sheet(
+                        &style_sheet,
+                        &parent,
+                        item,
+                        &test_popup,
+                        section,
+                        item_states,
+                        states,
+                    ) {
+                        Ok(resolved) => {
+                            let item_target =
+                                barman_core::item_match_target(item, section, item_states);
+                            let popup_target =
+                                barman_core::popup_match_target(item, &test_popup, section, states);
+                            target_chains.push(vec![item_target.clone(), popup_target.clone()]);
+                            validate_content_variants(
+                                &style_sheet,
+                                &resolved,
+                                &test_popup.content,
+                                &[item_target, popup_target],
+                                &label,
+                                &mut configuration_errors,
+                            );
+                        }
+                        Err(error) => configuration_errors.push(format!("{label}: {error}")),
+                    }
+                }
             }
         }
     }
-    for (key, item_config) in &config.items {
-        let matching_item = all_items.get(key).copied();
-        let matching_node_ids =
-            matching_item.map(|item| barman_core::content_node_ids(&item.content));
-        if !package_failed
-            && manifests_available
-            && !config.layered_defaults.items.contains(key)
-            && matching_item.is_none()
-        {
-            configuration_errors.push(format!(
-                "item configuration `{key}` does not match a configured item"
-            ));
-        }
-        if let Err(error) = barman_core::validate_style(&item_config.style) {
-            configuration_errors.push(format!("item `{key}` style: {error}"));
-        }
-        for (state, state_config) in &item_config.states {
-            if let Err(error) = barman_core::validate_style(&state_config.style) {
-                configuration_errors.push(format!("item `{key}` state `{state}`: {error}"));
-            }
-        }
-        for (node_id, node_config) in &item_config.nodes {
-            if let Err(error) = barman_core::validate_node_config(node_config) {
-                configuration_errors.push(format!("item `{key}` node `{node_id}`: {error}"));
-            }
-            if let Some(ids) = &matching_node_ids {
-                if !ids.contains(node_id) {
-                    configuration_errors.push(format!(
-                        "item `{key}` node `{node_id}` does not match a content node"
-                    ));
-                }
-            }
-        }
-        if let Some(popup_config) = &item_config.popup {
-            if let Err(error) = barman_core::validate_popup_config(popup_config) {
-                configuration_errors.push(format!("item `{key}` popup: {error}"));
-            }
-            for (node_id, node_config) in &popup_config.nodes {
-                if let Err(error) = barman_core::validate_node_config(node_config) {
-                    configuration_errors
-                        .push(format!("item `{key}` popup node `{node_id}`: {error}"));
-                }
-            }
-            if let Some(item) = matching_item {
-                match &item.popup {
-                    Some(popup) => {
-                        let ids = barman_core::content_node_ids(&popup.content);
-                        for node_id in popup_config.nodes.keys() {
-                            if !ids.contains(node_id) {
-                                configuration_errors.push(format!(
-                                    "item `{key}` popup node `{node_id}` does not match a popup content node"
-                                ));
-                            }
-                        }
-                    }
-                    None => configuration_errors.push(format!(
-                        "item `{key}` popup configuration does not match a configured popup"
-                    )),
-                }
-            }
-        }
+    for warning in style_sheet.unmatched_selectors(&target_chains) {
+        eprintln!("barman: warning: {warning}");
     }
 
     let failed_ids: HashSet<_> = slots
@@ -412,6 +500,154 @@ pub(crate) fn report_errors(report: &Report) -> Vec<String> {
         .chain(report.layout_error.iter().cloned())
         .chain(report.configuration_errors.iter().cloned())
         .collect()
+}
+
+fn collect_node_state_variants(
+    content: &barman_core::Content,
+    path: &mut Vec<usize>,
+    variants: &mut Vec<(Vec<usize>, Option<String>)>,
+) {
+    let meta = content.meta();
+    if meta.state.is_some() {
+        variants.push((path.clone(), None));
+    }
+    for state in meta.states.keys() {
+        variants.push((path.clone(), Some(state.clone())));
+    }
+    if let barman_core::Content::Row { children, .. }
+    | barman_core::Content::Column { children, .. } = content
+    {
+        for (index, child) in children.iter().enumerate() {
+            path.push(index);
+            collect_node_state_variants(child, path, variants);
+            path.pop();
+        }
+    }
+}
+
+fn content_node_mut<'a>(
+    content: &'a mut barman_core::Content,
+    path: &[usize],
+) -> Option<&'a mut barman_core::Content> {
+    let Some((&index, rest)) = path.split_first() else {
+        return Some(content);
+    };
+    match content {
+        barman_core::Content::Row { children, .. }
+        | barman_core::Content::Column { children, .. } => {
+            content_node_mut(children.get_mut(index)?, rest)
+        }
+        barman_core::Content::Text { .. }
+        | barman_core::Content::Icon { .. }
+        | barman_core::Content::Image { .. } => None,
+    }
+}
+
+fn item_state_variants<'a>(item: &'a barman_core::Item) -> Vec<Vec<&'a str>> {
+    let mut semantics: Vec<Option<&'a str>> = vec![item.state.as_deref()];
+    for state in item.states.keys() {
+        if item.state.as_deref() != Some(state.as_str()) {
+            semantics.push(Some(state.as_str()));
+        }
+    }
+    let host_combinations: [&[&str]; 4] = [&[], &["hover"], &["pressed"], &["hover", "pressed"]];
+    let mut state_sets = Vec::new();
+    for semantic in semantics {
+        for host in host_combinations {
+            let mut states: Vec<&str> = host.to_vec();
+            if let Some(state) = semantic {
+                if !states.contains(&state) {
+                    states.push(state);
+                }
+            }
+            if !state_sets.iter().any(|existing| existing == &states) {
+                state_sets.push(states);
+            }
+        }
+    }
+    state_sets
+}
+
+fn collect_action_paths(
+    content: &barman_core::Content,
+    path: &mut Vec<usize>,
+    paths: &mut Vec<Vec<usize>>,
+) {
+    if content.meta().action.is_some() {
+        paths.push(path.clone());
+    }
+    if let barman_core::Content::Row { children, .. }
+    | barman_core::Content::Column { children, .. } = content
+    {
+        for (index, child) in children.iter().enumerate() {
+            path.push(index);
+            collect_action_paths(child, path, paths);
+            path.pop();
+        }
+    }
+}
+
+fn validate_content_variants(
+    style_sheet: &StyleSheet,
+    resolved: &barman_core::ResolvedStyle,
+    content: &barman_core::Content,
+    ancestors: &[barman_core::MatchTarget],
+    label: &str,
+    errors: &mut Vec<String>,
+) {
+    let mut variants = Vec::new();
+    let mut path = Vec::new();
+    collect_node_state_variants(content, &mut path, &mut variants);
+    let mut action_paths = Vec::new();
+    let mut action_path = Vec::new();
+    collect_action_paths(content, &mut action_path, &mut action_paths);
+    let mut host_variants: Vec<(Option<&[usize]>, Vec<&'static str>)> = vec![(None, Vec::new())];
+    for action_path in &action_paths {
+        host_variants.push((Some(action_path.as_slice()), vec!["hover"]));
+        host_variants.push((Some(action_path.as_slice()), vec!["pressed"]));
+        host_variants.push((Some(action_path.as_slice()), vec!["hover", "pressed"]));
+    }
+    for (host_path, host_states) in &host_variants {
+        let validate = |candidate: &barman_core::Content, errors: &mut Vec<String>| {
+            if let Err(error) = barman_core::resolve_content_styles_with_sheet(
+                style_sheet,
+                resolved,
+                candidate,
+                ancestors,
+                |content, path| {
+                    if *host_path == Some(path) && content.meta().action.is_some() {
+                        host_states.clone()
+                    } else {
+                        Vec::new()
+                    }
+                },
+            ) {
+                errors.push(format!("{label} content: {error}"));
+            }
+        };
+        validate(content, errors);
+        for (path, state) in &variants {
+            let mut candidate = content.clone();
+            if let Some(node) = content_node_mut(&mut candidate, path) {
+                node.meta_mut().state = state.clone();
+                validate(&candidate, errors);
+            }
+        }
+    }
+}
+
+fn layout_sections(layout: &barman_core::Layout) -> BTreeMap<String, Position> {
+    let mut sections = BTreeMap::new();
+    for (section, items) in [
+        (Position::Left, &layout.left),
+        (Position::Center, &layout.center),
+        (Position::Right, &layout.right),
+    ] {
+        for id in items {
+            sections.insert(id.clone(), section);
+        }
+    }
+    sections
 }
 
 fn inspection_layout(

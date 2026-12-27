@@ -35,28 +35,28 @@ Every node supports:
 
 The existing `item.style` and `item.states` cascade remains the root contract for bar items. A popup root is a surface root with the same typed style semantics. Child nodes inherit their resolved parent style and layer their own plugin style and user overrides on top.
 
-User override paths are explicit and scoped to the surface that owns the node:
+User overrides are scoped to the surface that owns the target. [ADR 0003](0003-style-selectors.md) replaces the original path keys with `[style]` selectors; the equivalent current configuration is:
 
 ```toml
-[items."spotify.now_playing".nodes.meta.style]
+[style."item[plugin=spotify] #meta"]
 foreground = "#cdd6f4"
 
-[items."spotify.now_playing".popup.style]
+[style."item[plugin=spotify]#now_playing > popup"]
 background = "#1e1e2e"
 padding = 12
 border = { color = "#89b4fa", width = 1, radius = 10 }
 
-[items."spotify.now_playing".popup.nodes.art.style]
+[style."item[plugin=spotify]#now_playing > popup #art"]
 border = { radius = 8 }
 
-[items."spotify.now_playing".popup.nodes.play.style]
+[style."item[plugin=spotify]#now_playing > popup #play"]
 background = "#313244"
 
-[items."spotify.now_playing".popup.nodes.play.states.hover.style]
+[style."item[plugin=spotify]#now_playing > popup #play[state=hover]"]
 background = "#45475a"
 ```
 
-Precedence within a surface tree follows the existing principle: host/bar defaults and user theme apply first; plugin root and node styles provide widget defaults and inheritance; user root and node overrides win; matching state styles apply after base styles in host `hover`, host `pressed`, then plugin semantic order. Concretely, a child inherits inheritable typography, icon, and foreground properties from its parent's resolved style (including inherited active-state values); box properties such as background, padding, margin, border, radius, and dimensions remain per-node. The child then applies plugin node base style, plugin node matching state defaults, user node base style, and matching user node state styles. A node's user state override applies after its user base style and inherited parent properties. Invalid node IDs, duplicate IDs, unknown node states, and malformed styles produce diagnostics rather than silently falling back.
+Style precedence within a surface tree now follows [ADR 0003](0003-style-selectors.md): plugin root and node styles provide defaults and inheritance, followed by the `default.toml` and `config.toml` selector layers; within a user layer, matching rules order by specificity and state rules by host `hover`, host `pressed`, then plugin semantic order. A child inherits inheritable typography, icon, foreground, and alignment properties from its parent's resolved style; box properties such as background, padding, margin, border, radius, and dimensions remain per-node. Popup roots reset inherited alignment to the default before applying popup styles. Invalid selector syntax, equal-specificity property conflicts, and malformed styles produce diagnostics rather than silently falling back.
 
 Plugin updates may replace a full content tree or popup content tree; partial item updates preserve unrelated fields as today. Node additions/removals are reconciled by stable key, not traversal-only leaf order, so retained views, hover state, and in-flight image loads do not jump between controls.
 

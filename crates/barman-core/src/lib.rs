@@ -6,7 +6,9 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod selector;
 pub mod style;
+pub use selector::*;
 pub use style::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,8 +16,6 @@ pub struct LayeredDefaults {
     /// Plugin settings that came from a lower-priority defaults file and
     /// therefore may be ignored if the user overrides packages to remove them.
     pub plugins: HashSet<String>,
-    /// Item configuration tables that came from a lower-priority defaults file.
-    pub items: HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -165,7 +165,9 @@ pub struct Config {
     #[serde(default)]
     pub layout: Layout,
     #[serde(default)]
-    pub items: BTreeMap<String, ItemConfig>,
+    pub style: BTreeMap<String, Style>,
+    #[serde(skip)]
+    pub default_style: BTreeMap<String, Style>,
     #[serde(default)]
     pub bar: BarConfig,
     #[serde(skip)]
@@ -189,8 +191,6 @@ pub struct BarConfig {
     pub padding: u32,
     #[serde(default = "default_bar_background")]
     pub background: String,
-    #[serde(default, skip_serializing_if = "Style::is_empty")]
-    pub items: Style,
     #[serde(default)]
     pub displays: BarDisplays,
 }
@@ -201,7 +201,6 @@ impl Default for BarConfig {
             height: default_bar_height(),
             padding: default_bar_padding(),
             background: default_bar_background(),
-            items: Style::default(),
             displays: BarDisplays::default(),
         }
     }
@@ -231,7 +230,7 @@ pub fn validate_bar_config(bar: &BarConfig) -> Result<(), Error> {
             "bar.background must be a #RRGGBB or #RRGGBBAA color".into(),
         ));
     }
-    validate_style(&bar.items)
+    Ok(())
 }
 
 pub fn valid_color(value: &str) -> bool {
@@ -291,7 +290,7 @@ fn default_entrypoint() -> String {
     "init.lua".into()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Position {
     Left,
@@ -326,6 +325,8 @@ pub struct Popup {
     pub placement: PopupPlacement,
     #[serde(default)]
     pub content: Content,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<String>,
     #[serde(default, skip_serializing_if = "Style::is_empty")]
     pub style: Style,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -343,14 +344,10 @@ pub struct Item {
     pub content: Content,
     #[serde(default = "yes")]
     pub visible: bool,
-    #[serde(default)]
-    pub padding: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foreground: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<String>,
     #[serde(default, skip_serializing_if = "Style::is_empty")]
     pub style: Style,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -361,6 +358,8 @@ pub struct Item {
     pub menu: Vec<MenuItemSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popup: Option<Popup>,
+    #[serde(skip)]
+    pub plugin_id: String,
 }
 fn yes() -> bool {
     true
@@ -416,14 +415,10 @@ pub struct ItemUpdate {
     pub content: Option<Content>,
     #[serde(default)]
     pub visible: Option<bool>,
-    #[serde(default)]
-    pub padding: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foreground: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<DisplayUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<Style>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -697,13 +692,12 @@ mod tests {
     fn item(id: &str) -> Item {
         Item {
             id: id.into(),
+            plugin_id: "p".into(),
             position: Position::Right,
             content: Content::default(),
             visible: true,
-            padding: 0,
-            foreground: None,
-            background: None,
             display: None,
+            classes: Vec::new(),
             style: Style::default(),
             states: BTreeMap::new(),
             state: None,

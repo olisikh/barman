@@ -7,8 +7,8 @@ use crate::images::{
 };
 use crate::popup::{compute_popup_frame, Rect, POPUP_GAP};
 use barman_core::{
-    BarConfig, BarDisplays, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, ItemConfig,
-    MenuItemSpec, NodeLayout, PopupTrigger, ResolvedContentNode, ResolvedStyle,
+    BarConfig, BarDisplays, Content, ContentMetrics, FontSpec, Icon, IconKind, Item, MenuItemSpec,
+    NodeLayout, PopupTrigger, ResolvedContentNode, ResolvedStyle, StyleSheet,
 };
 use std::{
     path::PathBuf,
@@ -17,7 +17,7 @@ use std::{
 
 pub struct Session {
     pub bar: BarConfig,
-    pub item_configs: std::collections::BTreeMap<String, barman_core::ItemConfig>,
+    pub styles: StyleSheet,
     pub groups: [Vec<String>; 3],
     pub plugins: crate::staged_plugins::StagedPlugins,
     pub font_files: Vec<PathBuf>,
@@ -291,7 +291,7 @@ pub fn run_host(
 ) -> Result<(), String> {
     let Session {
         mut bar,
-        mut item_configs,
+        mut styles,
         groups: mut group_ids,
         plugins,
         mut font_files,
@@ -339,7 +339,7 @@ pub fn run_host(
             mtm,
             height,
             &bar,
-            &item_configs,
+            &styles,
             &items,
             &group_ids,
             &mut images,
@@ -394,7 +394,7 @@ pub fn run_host(
                         mtm,
                         height,
                         &bar,
-                        &item_configs,
+                        &styles,
                         &items,
                         &group_ids,
                         &mut images,
@@ -541,7 +541,7 @@ pub fn run_host(
                 apply_session(
                     candidate,
                     &mut bar,
-                    &mut item_configs,
+                    &mut styles,
                     &mut plugins,
                     &mut items,
                     &mut group_ids,
@@ -853,7 +853,10 @@ pub fn run_host(
                             surface,
                             &items,
                             &bar,
-                            &item_configs,
+                            &styles,
+                            &group_ids,
+                            hovered.as_ref(),
+                            pressed.as_ref(),
                             mtm,
                             &mut images,
                         );
@@ -905,7 +908,10 @@ pub fn run_host(
                             surface,
                             &items,
                             &bar,
-                            &item_configs,
+                            &styles,
+                            &group_ids,
+                            hovered.as_ref(),
+                            pressed.as_ref(),
                             mtm,
                             &mut images,
                         );
@@ -965,7 +971,10 @@ pub fn run_host(
                                 surface,
                                 &items,
                                 &bar,
-                                &item_configs,
+                                &styles,
+                                &group_ids,
+                                hovered.as_ref(),
+                                pressed.as_ref(),
                                 mtm,
                                 &mut images,
                             );
@@ -997,7 +1006,7 @@ pub fn run_host(
                     &mut surfaces,
                     height,
                     &bar,
-                    &item_configs,
+                    &styles,
                     &items,
                     &group_ids,
                     hovered.as_ref(),
@@ -1018,8 +1027,11 @@ pub fn run_host(
                             open,
                             &items,
                             &bar,
-                            &item_configs,
+                            &styles,
+                            &group_ids,
                             surface,
+                            hovered.as_ref(),
+                            pressed.as_ref(),
                             hovered_popup.as_ref(),
                             pressed_popup.as_ref(),
                             pointer_inside,
@@ -1187,7 +1199,7 @@ unsafe fn create_bar_surface(
     screen: &BarScreen,
     height: f64,
     bar: &BarConfig,
-    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    styles: &StyleSheet,
     items: &std::collections::BTreeMap<String, Item>,
     group_ids: &[Vec<String>; 3],
     images: &mut ImageService,
@@ -1232,7 +1244,7 @@ unsafe fn create_bar_surface(
             screen_frame.size.width,
             height,
             bar,
-            item_configs,
+            styles,
             items,
             group_ids,
             &screen.display,
@@ -1268,7 +1280,7 @@ unsafe fn create_bar_surfaces(
     mtm: MainThreadMarker,
     height: f64,
     bar: &BarConfig,
-    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    styles: &StyleSheet,
     items: &std::collections::BTreeMap<String, Item>,
     group_ids: &[Vec<String>; 3],
     images: &mut ImageService,
@@ -1276,16 +1288,7 @@ unsafe fn create_bar_surfaces(
     unsafe {
         let mut surfaces = Vec::with_capacity(screens.len());
         for screen in screens {
-            match create_bar_surface(
-                mtm,
-                screen,
-                height,
-                bar,
-                item_configs,
-                items,
-                group_ids,
-                images,
-            ) {
+            match create_bar_surface(mtm, screen, height, bar, styles, items, group_ids, images) {
                 Ok(surface) => surfaces.push(surface),
                 Err(error) => {
                     remove_bar_surfaces(&mut surfaces);
@@ -1311,7 +1314,7 @@ unsafe fn render_bar_surfaces(
     surfaces: &mut [BarSurface],
     height: f64,
     bar: &BarConfig,
-    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    styles: &StyleSheet,
     items: &std::collections::BTreeMap<String, Item>,
     group_ids: &[Vec<String>; 3],
     hovered: Option<&BarSelection>,
@@ -1331,7 +1334,7 @@ unsafe fn render_bar_surfaces(
                 surface.screen_frame.size.width,
                 height,
                 bar,
-                item_configs,
+                styles,
                 items,
                 group_ids,
                 &surface.display,
@@ -1355,7 +1358,7 @@ unsafe fn render_bar_surfaces(
 unsafe fn apply_session(
     candidate: Session,
     bar: &mut BarConfig,
-    item_configs: &mut std::collections::BTreeMap<String, barman_core::ItemConfig>,
+    styles: &mut StyleSheet,
     plugins: &mut Vec<barman_plugin::PluginHandle>,
     items: &mut std::collections::BTreeMap<String, Item>,
     group_ids: &mut [Vec<String>; 3],
@@ -1372,7 +1375,7 @@ unsafe fn apply_session(
 ) {
     unsafe {
         *bar = candidate.bar;
-        *item_configs = candidate.item_configs;
+        *styles = candidate.styles;
         *font_files = candidate.font_files;
         register_font_files(font_files, registered_fonts);
         *height = f64::from(bar.height);
@@ -1400,15 +1403,7 @@ unsafe fn apply_session(
                 .setBackgroundColor(Some(&color(&bar.background)));
         }
         render_bar_surfaces(
-            surfaces,
-            *height,
-            bar,
-            item_configs,
-            items,
-            group_ids,
-            None,
-            None,
-            images,
+            surfaces, *height, bar, styles, items, group_ids, None, None, images,
         );
         update_snapshot(
             snapshot,
@@ -1468,20 +1463,14 @@ fn apply_update(item: &mut Item, update: barman_core::ItemUpdate) {
     if let Some(value) = update.position {
         item.position = value;
     }
-    if let Some(value) = update.padding {
-        item.padding = value;
-    }
-    if let Some(value) = update.foreground {
-        item.foreground = Some(value);
-    }
-    if let Some(value) = update.background {
-        item.background = Some(value);
-    }
     if let Some(display) = update.display {
         item.display = match display {
             barman_core::DisplayUpdate::Set(selector) => Some(selector),
             barman_core::DisplayUpdate::Clear => None,
         };
+    }
+    if let Some(classes) = update.classes {
+        item.classes = classes;
     }
     if let Some(style) = update.style {
         item.style.merge(&style);
@@ -1637,6 +1626,16 @@ fn icon_content(icon: &Icon) -> IconContent {
             IconKind::SfSymbol => IconContent::SfSymbol(spec.value.clone()),
         },
     }
+}
+
+fn section_for(groups: &[Vec<String>; 3], id: &str) -> Option<barman_core::Position> {
+    groups.iter().enumerate().find_map(|(index, group)| {
+        group.iter().any(|item| item == id).then_some(match index {
+            0 => barman_core::Position::Left,
+            1 => barman_core::Position::Center,
+            _ => barman_core::Position::Right,
+        })
+    })
 }
 
 fn active_states<'a>(
@@ -2098,8 +2097,11 @@ unsafe fn update_popup_window(
     open: &mut OpenPopup,
     items: &std::collections::BTreeMap<String, Item>,
     bar: &BarConfig,
-    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    styles: &StyleSheet,
+    groups: &[Vec<String>; 3],
     surface: &BarSurface,
+    hovered_bar: Option<&BarSelection>,
+    pressed_bar: Option<&BarSelection>,
     hovered_popup: Option<&PointerSelection>,
     pressed_popup: Option<&PointerSelection>,
     popup_pointer_inside: bool,
@@ -2123,12 +2125,6 @@ unsafe fn update_popup_window(
             return Ok(false);
         };
         let visible = surface.popup_visible_frame;
-        let empty_nodes = std::collections::BTreeMap::new();
-        let popup_nodes = item_configs
-            .get(&open.item_id)
-            .and_then(|config| config.popup.as_ref())
-            .map(|config| &config.nodes)
-            .unwrap_or(&empty_nodes);
         let mut root_states = Vec::new();
         if popup_pointer_inside {
             root_states.push("hover");
@@ -2136,11 +2132,28 @@ unsafe fn update_popup_window(
         if pressed_popup.is_some_and(|selection| selection.item == open.item_id) {
             root_states.push("pressed");
         }
-        let root_style = barman_core::resolve_popup_style_with(
-            bar,
-            item_configs,
-            &open.item_id,
+        let section = section_for(groups, &open.item_id);
+        let hovered_item = hovered_bar
+            .filter(|selection| {
+                selection.surface == open.bar_surface && selection.selection.item == open.item_id
+            })
+            .map(|_| open.item_id.as_str());
+        let pressed_item = pressed_bar
+            .filter(|selection| {
+                selection.surface == open.bar_surface && selection.selection.item == open.item_id
+            })
+            .map(|_| open.item_id.as_str());
+        let item_states = active_states(&open.item_id, item, hovered_item, pressed_item);
+        let item_parent =
+            barman_core::resolve_style_with_sheet(styles, item, section, &item_states)
+                .map_err(|error| error.to_string())?;
+        let root_style = barman_core::resolve_popup_style_with_sheet(
+            styles,
+            &item_parent,
             item,
+            popup,
+            section,
+            &item_states,
             &root_states,
         )
         .map_err(|error| error.to_string())?;
@@ -2153,10 +2166,13 @@ unsafe fn update_popup_window(
             .and_then(|selection| selection.node.as_ref())
             .map(|node| node.path.as_slice());
         let content = &popup.content;
-        let resolved_content = barman_core::resolve_content_styles_with(
+        let item_target = barman_core::item_match_target(item, section, &item_states);
+        let popup_target = barman_core::popup_match_target(item, popup, section, &root_states);
+        let resolved_content = barman_core::resolve_content_styles_with_sheet(
+            styles,
             &root_style,
             content,
-            popup_nodes,
+            &[item_target, popup_target],
             |_, path| {
                 let mut states = Vec::new();
                 if hovered_path == Some(path) {
@@ -2252,7 +2268,10 @@ unsafe fn open_popup_for(
     surface: &BarSurface,
     items: &std::collections::BTreeMap<String, Item>,
     bar: &BarConfig,
-    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    styles: &StyleSheet,
+    groups: &[Vec<String>; 3],
+    hovered_bar: Option<&BarSelection>,
+    pressed_bar: Option<&BarSelection>,
     mtm: MainThreadMarker,
     images: &mut ImageService,
 ) -> Option<OpenPopup> {
@@ -2262,8 +2281,11 @@ unsafe fn open_popup_for(
         &mut open,
         items,
         bar,
-        item_configs,
+        styles,
+        groups,
         surface,
+        hovered_bar,
+        pressed_bar,
         None,
         None,
         false,
@@ -2873,7 +2895,7 @@ unsafe fn render_items(
     screen_width: f64,
     height: f64,
     bar: &BarConfig,
-    item_configs: &std::collections::BTreeMap<String, ItemConfig>,
+    styles: &StyleSheet,
     items: &std::collections::BTreeMap<String, Item>,
     groups: &[Vec<String>; 3],
     display: &ScreenIdentity,
@@ -2884,9 +2906,9 @@ unsafe fn render_items(
     images: &mut ImageService,
 ) -> Result<Vec<PlacedItem>, String> {
     let mtm = MainThreadMarker::new().ok_or("AppKit rendering requires the main thread")?;
-    let empty_nodes = std::collections::BTreeMap::new();
     let mut measurements = std::collections::BTreeMap::new();
-    let mut styles = std::collections::BTreeMap::new();
+    let mut resolved_styles: std::collections::BTreeMap<&str, ResolvedStyle> =
+        std::collections::BTreeMap::new();
     for id in groups.iter().flatten() {
         if let Some(item) = items
             .get(id)
@@ -2907,16 +2929,15 @@ unsafe fn render_items(
                 .filter(|selection| selection.item == *id)
                 .and_then(|selection| selection.node.as_ref())
                 .map(|node| node.path.as_slice());
-            let resolved = barman_core::resolve_style_with(bar, item_configs, id, item, &states)
+            let section = section_for(groups, id);
+            let resolved = barman_core::resolve_style_with_sheet(styles, item, section, &states)
                 .map_err(|error| error.to_string())?;
-            let nodes = item_configs
-                .get(id)
-                .map(|config| &config.nodes)
-                .unwrap_or(&empty_nodes);
-            let resolved_content = barman_core::resolve_content_styles_with(
+            let item_target = barman_core::item_match_target(item, section, &states);
+            let resolved_content = barman_core::resolve_content_styles_with_sheet(
+                styles,
                 &resolved,
                 &item.content,
-                nodes,
+                &[item_target],
                 |_, path| {
                     let mut node_states = Vec::new();
                     if hovered_path == Some(path) {
@@ -2930,7 +2951,7 @@ unsafe fn render_items(
             )
             .map_err(|error| error.to_string())?;
             measurements.insert(id.clone(), measure_item(item, &resolved, resolved_content));
-            styles.insert(id.as_str(), resolved);
+            resolved_styles.insert(id.as_str(), resolved);
         }
     }
     let mut placed = layout_placed(
@@ -2956,7 +2977,7 @@ unsafe fn render_items(
         let item = items
             .get(&placed_item.id)
             .ok_or_else(|| format!("placed item `{}` is missing", placed_item.id))?;
-        let resolved = styles
+        let resolved = resolved_styles
             .get(placed_item.id.as_str())
             .ok_or_else(|| format!("missing style for `{}`", placed_item.id))?;
         let measurement = measurements
@@ -3297,18 +3318,25 @@ mod tests {
     use barman_core::NodeMeta;
 
     fn default_resolved_content() -> ResolvedContentNode {
-        let style = barman_core::resolve_style_with(
-            &BarConfig::default(),
-            &std::collections::BTreeMap::new(),
-            "test",
-            &Item::default(),
-            &[],
-        )
-        .unwrap();
+        let sheet = StyleSheet::default();
+        let style =
+            barman_core::resolve_style_with_sheet(&sheet, &Item::default(), None, &[]).unwrap();
         ResolvedContentNode {
             style,
             children: Vec::new(),
         }
+    }
+
+    fn resolve_unstyled_content(
+        base: &ResolvedStyle,
+        content: &Content,
+        item: &Item,
+    ) -> Result<ResolvedContentNode, barman_core::Error> {
+        let sheet = StyleSheet::default();
+        let target = barman_core::item_match_target(item, None, &[]);
+        barman_core::resolve_content_styles_with_sheet(&sheet, base, content, &[target], |_, _| {
+            Vec::new()
+        })
     }
 
     fn text_content(text: &str) -> Content {
@@ -3420,9 +3448,6 @@ mod tests {
                 position: barman_core::Position::Left,
                 content: Content::default(),
                 visible: true,
-                padding: 0,
-                foreground: None,
-                background: None,
                 ..Default::default()
             },
         );
@@ -3690,7 +3715,7 @@ mod tests {
         fn session(publication: crate::packages::Prepared) -> Session {
             Session {
                 bar: BarConfig::default(),
-                item_configs: std::collections::BTreeMap::new(),
+                styles: StyleSheet::default(),
                 groups: std::array::from_fn(|_| Vec::new()),
                 plugins: Default::default(),
                 font_files: Vec::new(),
@@ -3749,9 +3774,6 @@ mod tests {
             position: barman_core::Position::Right,
             content: text_content("old"),
             visible: true,
-            padding: 2,
-            foreground: None,
-            background: None,
             ..Default::default()
         };
         apply_update(
@@ -3761,9 +3783,6 @@ mod tests {
                 position: Some(barman_core::Position::Left),
                 content: Some(text_content("now")),
                 visible: Some(false),
-                padding: None,
-                foreground: None,
-                background: None,
                 ..Default::default()
             },
         );
@@ -3876,7 +3895,7 @@ mod tests {
     fn box_measurement_includes_border_padding_and_outer_margins() {
         let config: barman_core::Config = toml::from_str(
             r##"packages=[]
-[items."p.item".style]
+[style."#item"]
 padding={left=3,right=4,top=2,bottom=5}
 margin={left=7,right=5,top=4,bottom=6}
 border={color="#ffffff",width=2}
@@ -3887,19 +3906,13 @@ border={color="#ffffff",width=2}
             id: "item".into(),
             ..Default::default()
         };
-        let resolved = barman_core::resolve_style(&config, "p.item", &item, &[]).unwrap();
+        let resolved = barman_core::resolve_style(&config, &item, None, &[]).unwrap();
         let content = text_content("x");
         let leaves = vec![ContentMetrics {
             width: 30.0,
             height: 10.0,
         }];
-        let resolved_content = barman_core::resolve_content_styles(
-            &resolved,
-            &content,
-            &std::collections::BTreeMap::new(),
-            &[],
-        )
-        .unwrap();
+        let resolved_content = resolve_unstyled_content(&resolved, &content, &item).unwrap();
         let measurement =
             item_measurement_from_content(&content, resolved_content, leaves, &resolved);
         assert_eq!(measurement.box_width, 41.0); // 30 content + 7 padding + 4 border
@@ -3915,25 +3928,19 @@ border={color="#ffffff",width=2}
 
         let fixed: barman_core::Config = toml::from_str(
             r#"packages=[]
-[items."p.item".style]
+[style."item"]
 width=50
 margin=10
 "#,
         )
         .unwrap();
-        let fixed_style = barman_core::resolve_style(&fixed, "p.item", &item, &[]).unwrap();
+        let fixed_style = barman_core::resolve_style(&fixed, &item, None, &[]).unwrap();
         let content = text_content("x");
         let leaves = vec![ContentMetrics {
             width: 30.0,
             height: 10.0,
         }];
-        let resolved_content = barman_core::resolve_content_styles(
-            &fixed_style,
-            &content,
-            &std::collections::BTreeMap::new(),
-            &[],
-        )
-        .unwrap();
+        let resolved_content = resolve_unstyled_content(&fixed_style, &content, &item).unwrap();
         let fixed_measurement =
             item_measurement_from_content(&content, resolved_content, leaves, &fixed_style);
         assert_eq!(fixed_measurement.box_width, 50.0);
@@ -4280,14 +4287,8 @@ margin=10
             content: content.clone(),
             ..Default::default()
         };
-        let item_style = barman_core::resolve_style(&config, "demo.item", &item, &[]).unwrap();
-        let resolved_content = barman_core::resolve_content_styles(
-            &item_style,
-            &item.content,
-            &std::collections::BTreeMap::new(),
-            &[],
-        )
-        .unwrap();
+        let item_style = barman_core::resolve_style(&config, &item, None, &[]).unwrap();
+        let resolved_content = resolve_unstyled_content(&item_style, &item.content, &item).unwrap();
         let leaves = [
             ContentMetrics {
                 width: 10.0,
@@ -4437,21 +4438,11 @@ api_version=1
             "type='column'\ngap=4\nchildren=[{type='text',id='title',text='Title'},{type='text',id='go',action='run',text='Go',style={padding=4}}]\n",
         )
         .unwrap();
-        let item_style = barman_core::resolve_style_with(
-            &BarConfig::default(),
-            &std::collections::BTreeMap::new(),
-            "pop.anchor",
-            &Item::default(),
-            &[],
-        )
-        .unwrap();
-        let resolved = barman_core::resolve_content_styles(
-            &item_style,
-            &content,
-            &std::collections::BTreeMap::new(),
-            &[],
-        )
-        .unwrap();
+        let item = Item::default();
+        let item_style =
+            barman_core::resolve_style_with_sheet(&StyleSheet::default(), &item, None, &[])
+                .unwrap();
+        let resolved = resolve_unstyled_content(&item_style, &content, &item).unwrap();
         let leaves = [
             ContentMetrics {
                 width: 10.0,

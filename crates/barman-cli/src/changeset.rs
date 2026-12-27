@@ -1,4 +1,4 @@
-use barman_core::{Layout, PackageSpec};
+use barman_core::{Layout, PackageSpec, Selector};
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
@@ -281,9 +281,9 @@ impl Changeset {
             None | Some(Item::Table(_)) | Some(Item::Value(Value::InlineTable(_))) => {}
             Some(_) => return Err("`plugins` must be a table".to_owned()),
         }
-        match self.document.get("items") {
+        match self.document.get("style") {
             None | Some(Item::Table(_)) | Some(Item::Value(Value::InlineTable(_))) => {}
-            Some(_) => return Err("`items` must be a table".to_owned()),
+            Some(_) => return Err("`style` must be a table".to_owned()),
         }
 
         if let Some(plugins_item) = self.document.get_mut("plugins") {
@@ -298,19 +298,37 @@ impl Changeset {
             }
         }
 
-        if let Some(items_item) = self.document.get_mut("items") {
-            match items_item {
-                Item::Table(items) => {
-                    for item in &owned {
-                        items.remove(item);
+        if let Some(style_item) = self.document.get_mut("style") {
+            match style_item {
+                Item::Table(style) => {
+                    let keys: Vec<String> = style
+                        .iter()
+                        .filter_map(|(selector, _)| {
+                            Selector::parse(selector)
+                                .ok()
+                                .filter(|parsed| parsed.explicitly_targets_plugin(id))
+                                .map(|_| selector.to_string())
+                        })
+                        .collect();
+                    for selector in keys {
+                        style.remove(&selector);
                     }
                 }
-                Item::Value(Value::InlineTable(items)) => {
-                    for item in &owned {
-                        items.remove(item);
+                Item::Value(Value::InlineTable(style)) => {
+                    let keys: Vec<String> = style
+                        .iter()
+                        .filter_map(|(selector, _)| {
+                            Selector::parse(selector)
+                                .ok()
+                                .filter(|parsed| parsed.explicitly_targets_plugin(id))
+                                .map(|_| selector.to_string())
+                        })
+                        .collect();
+                    for selector in keys {
+                        style.remove(&selector);
                     }
                 }
-                _ => unreachable!("items shape was checked above"),
+                _ => unreachable!("style shape was checked above"),
             }
         }
 
@@ -866,7 +884,7 @@ mod tests {
     #[test]
     fn removes_only_exact_plugin_layout_references_and_its_settings() {
         let mut changes = Changeset::parse(
-            "packages = ['git:example/clock', 'local']\n[plugins]\nclock = { enabled = true }\nclock-extra = { enabled = true }\n[items.'clock.time'.style]\nforeground = '#ffffff'\n[items.'clock-extra.time'.style]\nforeground = '#000000'\n[layout]\nleft = ['clock.time', 'clock-extra.time', 'other.item']\ncenter = ['clock.center']\nright = ['other.right']\n",
+            "packages = ['git:example/clock', 'local']\n[plugins]\nclock = { enabled = true }\nclock-extra = { enabled = true }\n[style.\"item[plugin=clock]\"]\nforeground = '#ffffff'\n[style.\"item[plugin=clock-extra]\"]\nforeground = '#000000'\n[style.\"#time\"]\nforeground = '#abcdef'\n[layout]\nleft = ['clock.time', 'clock-extra.time', 'other.item']\ncenter = ['clock.center']\nright = ['other.right']\n",
         )
         .unwrap();
         changes
@@ -876,10 +894,14 @@ mod tests {
         assert!(!rendered.contains("clock = {"));
         assert!(rendered.contains("clock-extra = { enabled = true }"));
         let parsed: toml::Value = toml::from_str(&rendered).unwrap();
-        assert!(parsed["items"].get("clock.time").is_none());
+        assert!(parsed["style"].get("item[plugin=clock]").is_none());
         assert_eq!(
-            parsed["items"]["clock-extra.time"]["style"]["foreground"].as_str(),
+            parsed["style"]["item[plugin=clock-extra]"]["foreground"].as_str(),
             Some("#000000")
+        );
+        assert_eq!(
+            parsed["style"]["#time"]["foreground"].as_str(),
+            Some("#abcdef")
         );
         let layout = parsed.get("layout").unwrap();
         assert_eq!(

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{valid_color, Config, Error, Item, Popup};
+use crate::{valid_color, Config, Error, Item, MatchTarget, Popup, Position, Selector, TargetKind};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -332,38 +332,6 @@ impl Style {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct NodeConfig {
-    pub style: Style,
-    pub states: BTreeMap<String, StateConfig>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PopupConfig {
-    pub style: Style,
-    pub states: BTreeMap<String, StateConfig>,
-    pub nodes: BTreeMap<String, NodeConfig>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ItemConfig {
-    pub style: Style,
-    pub states: BTreeMap<String, StateConfig>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub nodes: BTreeMap<String, NodeConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub popup: Option<PopupConfig>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StateConfig {
-    pub style: Style,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Icon {
@@ -445,6 +413,8 @@ pub struct NodeMeta {
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<String>,
     #[serde(skip_serializing_if = "Style::is_empty")]
     pub style: Style,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -529,6 +499,16 @@ impl Content {
             | Self::Image { meta, .. } => meta,
         }
     }
+
+    pub fn meta_mut(&mut self) -> &mut NodeMeta {
+        match self {
+            Self::Row { meta, .. }
+            | Self::Column { meta, .. }
+            | Self::Text { meta, .. }
+            | Self::Icon { meta, .. }
+            | Self::Image { meta, .. } => meta,
+        }
+    }
 }
 
 fn content_missing<E: serde::de::Error>(kind: &str, field: &str) -> E {
@@ -565,6 +545,8 @@ struct RawContent {
     #[serde(default)]
     action: Option<String>,
     #[serde(default)]
+    classes: Vec<String>,
+    #[serde(default)]
     style: Style,
     #[serde(default)]
     states: BTreeMap<String, Style>,
@@ -577,6 +559,7 @@ impl RawContent {
         NodeMeta {
             id: self.id.clone(),
             action: self.action.clone(),
+            classes: self.classes.clone(),
             style: self.style.clone(),
             states: self.states.clone(),
             state: self.state.clone(),
@@ -722,12 +705,9 @@ pub struct ResolvedStyle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedContentStyle {
-    pub font: Option<FontSpec>,
-    pub icon_font: Option<FontSpec>,
-    pub icon_color: Option<String>,
-    pub icon_size: Option<u32>,
-    pub foreground: String,
+pub struct ResolvedContentNode {
+    pub style: ResolvedStyle,
+    pub children: Vec<ResolvedContentNode>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -745,21 +725,438 @@ pub struct LeafPlacement {
     pub height: f64,
 }
 
-/// Resolve the visual style for one item using the documented cascade:
-/// host defaults and legacy plugin item fields -> user theme -> plugin typed
-/// item/current-state styles -> user item style -> user matching state overrides.
+#[derive(Clone, Debug)]
+pub struct StyleRule {
+    pub selector: Selector,
+    pub style: Style,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StyleSheet {
+    default_rules: Vec<StyleRule>,
+    user_rules: Vec<StyleRule>,
+}
+
+fn compile_rules(rules: &BTreeMap<String, Style>, source: &str) -> Result<Vec<StyleRule>, Error> {
+    let mut compiled = Vec::with_capacity(rules.len());
+    let mut seen = BTreeSet::new();
+    for (key, style) in rules {
+        let selector = Selector::parse(key).map_err(|error| {
+            Error::Style(format!("invalid selector `{key}` in {source}: {error}"))
+        })?;
+        if !seen.insert(selector.normalized().to_string()) {
+            return Err(Error::Style(format!(
+                "duplicate selector `{key}` in {source} (normalizes to `{}`)",
+                selector.normalized()
+            )));
+        }
+        validate_style(style)
+            .map_err(|error| Error::Style(format!("selector `{key}` in {source}: {error}")))?;
+        compiled.push(StyleRule {
+            selector,
+            style: style.clone(),
+        });
+    }
+    Ok(compiled)
+}
+
+impl StyleSheet {
+    pub fn compile(config: &Config) -> Result<Self, Error> {
+        Ok(Self {
+            default_rules: compile_rules(&config.default_style, "default.toml")?,
+            user_rules: compile_rules(&config.style, "config.toml")?,
+        })
+    }
+
+    pub fn default_rules(&self) -> &[StyleRule] {
+        &self.default_rules
+    }
+
+    pub fn user_rules(&self) -> &[StyleRule] {
+        &self.user_rules
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.default_rules.is_empty() && self.user_rules.is_empty()
+    }
+
+    pub fn unmatched_selectors(&self, chains: &[Vec<MatchTarget>]) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (label, rules) in [
+            ("default.toml", &self.default_rules),
+            ("config.toml", &self.user_rules),
+        ] {
+            for rule in rules {
+                if !chains
+                    .iter()
+                    .any(|chain| rule.selector.matches_potential(chain))
+                {
+                    warnings.push(format!(
+                        "selector `{}` in {label} does not match any configured target",
+                        rule.selector.source()
+                    ));
+                }
+            }
+        }
+        warnings
+    }
+
+    fn apply_rules(
+        &self,
+        chain: &[MatchTarget],
+        target: &str,
+        resolved: &mut ResolvedStyle,
+    ) -> Result<(), Error> {
+        self.apply_layer(&self.default_rules, chain, target, resolved)?;
+        self.apply_layer(&self.user_rules, chain, target, resolved)
+    }
+
+    fn apply_layer(
+        &self,
+        rules: &[StyleRule],
+        chain: &[MatchTarget],
+        target: &str,
+        resolved: &mut ResolvedStyle,
+    ) -> Result<(), Error> {
+        let mut matched: Vec<&StyleRule> = rules
+            .iter()
+            .filter(|rule| rule.selector.matches(chain))
+            .collect();
+        matched.sort_by(|left, right| {
+            left.selector
+                .specificity()
+                .cmp(&right.selector.specificity())
+                .then_with(|| left.selector.state_rank().cmp(&right.selector.state_rank()))
+                .then_with(|| left.selector.normalized().cmp(right.selector.normalized()))
+        });
+        for (index, rule) in matched.iter().enumerate() {
+            for other in matched.iter().skip(index + 1) {
+                if rule.selector.specificity() != other.selector.specificity()
+                    || rule.selector.state_rank() != other.selector.state_rank()
+                {
+                    continue;
+                }
+                if let Some(property) = style_conflict(&rule.style, &other.style) {
+                    return Err(Error::Style(format!(
+                        "conflicting selectors `{}` and `{}` on {target}: both set `{property}`",
+                        rule.selector.source(),
+                        other.selector.source()
+                    )));
+                }
+            }
+        }
+        for rule in matched {
+            apply_style(resolved, &rule.style);
+        }
+        Ok(())
+    }
+}
+
 pub fn resolve_style(
     config: &Config,
-    qualified_id: &str,
     item: &Item,
+    section: Option<Position>,
     active_states: &[&str],
 ) -> Result<ResolvedStyle, Error> {
-    resolve_style_with(
-        &config.bar,
-        &config.items,
-        qualified_id,
-        item,
-        active_states,
+    let sheet = StyleSheet::compile(config)?;
+    resolve_style_with_sheet(&sheet, item, section, active_states)
+}
+
+pub fn resolve_style_with_sheet(
+    sheet: &StyleSheet,
+    item: &Item,
+    section: Option<Position>,
+    active_states: &[&str],
+) -> Result<ResolvedStyle, Error> {
+    validate_style(&item.style)?;
+    for style in item.states.values() {
+        validate_style(style)?;
+    }
+    let states = item_active_states(active_states);
+    let target = item_match_target(item, section, &states);
+    let mut resolved = initial_resolved();
+    apply_style(&mut resolved, &item.style);
+    for state in &states {
+        if let Some(style) = item.states.get(*state) {
+            apply_style(&mut resolved, style);
+        }
+    }
+    let chain = vec![target];
+    sheet.apply_rules(&chain, &item_description(item), &mut resolved)?;
+    validate_resolved(&resolved)?;
+    Ok(resolved)
+}
+
+pub fn resolve_popup_style_with_sheet(
+    sheet: &StyleSheet,
+    item_parent: &ResolvedStyle,
+    item: &Item,
+    popup: &Popup,
+    section: Option<Position>,
+    item_states: &[&str],
+    active_states: &[&str],
+) -> Result<ResolvedStyle, Error> {
+    validate_style(&popup.style)?;
+    for style in popup.states.values() {
+        validate_style(style)?;
+    }
+    let states = popup_states(popup, active_states);
+    let state_refs: Vec<&str> = states.iter().map(String::as_str).collect();
+    let item_states = item_active_states(item_states);
+    let item_target = item_match_target(item, section, &item_states);
+    let popup_target = popup_match_target(item, popup, section, &state_refs);
+    let chain = vec![item_target, popup_target];
+    let mut resolved = inherited_resolved(item_parent);
+    resolved.align = TextAlign::Left;
+    apply_style(&mut resolved, &popup.style);
+    for state in &state_refs {
+        if let Some(style) = popup.states.get(*state) {
+            apply_style(&mut resolved, style);
+        }
+    }
+    sheet.apply_rules(
+        &chain,
+        &format!("popup of {}", item_description(item)),
+        &mut resolved,
+    )?;
+    validate_resolved(&resolved)?;
+    Ok(resolved)
+}
+
+fn item_active_states<'a>(active_states: &[&'a str]) -> Vec<&'a str> {
+    let mut states = Vec::new();
+    for state in active_states {
+        if !states.contains(state) {
+            states.push(*state);
+        }
+    }
+    states
+}
+
+fn item_description(item: &Item) -> String {
+    if item.plugin_id.is_empty() {
+        format!("item `{}`", item.id)
+    } else {
+        format!("item `{}`", item.qualified_id(&item.plugin_id))
+    }
+}
+
+pub fn item_match_target(
+    item: &Item,
+    section: Option<Position>,
+    active_states: &[&str],
+) -> MatchTarget {
+    MatchTarget {
+        plugin: item.plugin_id.clone(),
+        item: item.id.clone(),
+        id: Some(item.id.clone()),
+        kind: TargetKind::Item,
+        classes: item.classes.clone(),
+        states: active_states
+            .iter()
+            .map(|state| (*state).to_string())
+            .collect(),
+        action: None,
+        section,
+    }
+}
+
+fn popup_states(popup: &Popup, active_states: &[&str]) -> Vec<String> {
+    let mut states = active_states
+        .iter()
+        .map(|state| (*state).to_string())
+        .collect::<Vec<_>>();
+    if let Some(state) = popup.state.as_deref() {
+        if !states.iter().any(|active| active == state) {
+            states.push(state.to_string());
+        }
+    }
+    states
+}
+
+pub fn popup_match_target(
+    item: &Item,
+    popup: &Popup,
+    _section: Option<Position>,
+    active_states: &[&str],
+) -> MatchTarget {
+    MatchTarget {
+        plugin: item.plugin_id.clone(),
+        item: item.id.clone(),
+        id: None,
+        kind: TargetKind::Popup,
+        classes: popup.classes.clone(),
+        states: popup_states(popup, active_states),
+        action: None,
+        section: None,
+    }
+}
+
+fn content_kind(content: &Content) -> TargetKind {
+    match content {
+        Content::Row { .. } => TargetKind::Row,
+        Content::Column { .. } => TargetKind::Column,
+        Content::Text { .. } => TargetKind::Text,
+        Content::Icon { .. } => TargetKind::Icon,
+        Content::Image { .. } => TargetKind::Image,
+    }
+}
+
+pub fn collect_content_match_chains(
+    content: &Content,
+    ancestors: &[MatchTarget],
+    host_states: &[&str],
+    chains: &mut Vec<Vec<MatchTarget>>,
+) {
+    let Some(base) = ancestors.first() else {
+        return;
+    };
+    let meta = content.meta();
+    let mut states = host_states
+        .iter()
+        .map(|state| (*state).to_string())
+        .collect::<Vec<_>>();
+    if let Some(state) = meta.state.as_deref() {
+        if !states.iter().any(|declared| declared == state) {
+            states.push(state.to_string());
+        }
+    }
+    for state in meta.states.keys() {
+        if !states.iter().any(|declared| declared == state) {
+            states.push(state.clone());
+        }
+    }
+    let state_refs: Vec<&str> = states.iter().map(String::as_str).collect();
+    let target = content_target(content, base, &state_refs);
+    let mut chain = ancestors.to_vec();
+    chain.push(target);
+    chains.push(chain.clone());
+    if let Content::Row { children, .. } | Content::Column { children, .. } = content {
+        for child in children {
+            collect_content_match_chains(child, &chain, host_states, chains);
+        }
+    }
+}
+
+fn content_target(content: &Content, base: &MatchTarget, active_states: &[&str]) -> MatchTarget {
+    let meta = content.meta();
+    MatchTarget {
+        plugin: base.plugin.clone(),
+        item: base.item.clone(),
+        id: meta.id.clone(),
+        kind: content_kind(content),
+        classes: meta.classes.clone(),
+        states: active_states
+            .iter()
+            .map(|state| (*state).to_string())
+            .collect(),
+        action: meta.action.clone(),
+        section: None,
+    }
+}
+
+pub fn resolve_content_styles_with_sheet<'a, F>(
+    sheet: &StyleSheet,
+    parent: &ResolvedStyle,
+    content: &Content,
+    ancestors: &[MatchTarget],
+    mut states_for: F,
+) -> Result<ResolvedContentNode, Error>
+where
+    F: FnMut(&Content, &[usize]) -> Vec<&'a str>,
+{
+    fn recurse<'a, F>(
+        sheet: &StyleSheet,
+        parent: &ResolvedStyle,
+        content: &Content,
+        ancestors: &[MatchTarget],
+        path: &mut Vec<usize>,
+        states_for: &mut F,
+    ) -> Result<ResolvedContentNode, Error>
+    where
+        F: FnMut(&Content, &[usize]) -> Vec<&'a str>,
+    {
+        let meta = content.meta();
+        validate_style(&meta.style)?;
+        for style in meta.states.values() {
+            validate_style(style)?;
+        }
+        let host_states = states_for(content, path);
+        let mut states = host_states;
+        if let Some(state) = meta.state.as_deref() {
+            if !states.contains(&state) {
+                states.push(state);
+            }
+        }
+        let base = ancestors.first().ok_or_else(|| {
+            Error::Style("content resolution requires an owning item target".into())
+        })?;
+        let target = content_target(content, base, &states);
+        let mut resolved = inherited_resolved(parent);
+        apply_style(&mut resolved, &meta.style);
+        for state in &states {
+            if let Some(style) = meta.states.get(*state) {
+                apply_style(&mut resolved, style);
+            }
+        }
+        let mut chain = ancestors.to_vec();
+        chain.push(target);
+        let description = format!(
+            "item `{}` node {}",
+            if base.plugin.is_empty() {
+                base.item.clone()
+            } else {
+                format!("{}.{}", base.plugin, base.item)
+            },
+            meta.id
+                .as_deref()
+                .map(|id| format!("`{id}`"))
+                .unwrap_or_else(|| format!("kind `{}`", content_kind(content).as_str()))
+        );
+        sheet.apply_rules(&chain, &description, &mut resolved)?;
+        validate_resolved(&resolved)?;
+        let children = match content {
+            Content::Row { children, .. } | Content::Column { children, .. } => {
+                let mut resolved_children = Vec::with_capacity(children.len());
+                for (index, child) in children.iter().enumerate() {
+                    path.push(index);
+                    let resolved = recurse(sheet, &resolved, child, &chain, path, states_for)?;
+                    path.pop();
+                    resolved_children.push(resolved);
+                }
+                resolved_children
+            }
+            Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => Vec::new(),
+        };
+        Ok(ResolvedContentNode {
+            style: resolved,
+            children,
+        })
+    }
+
+    let mut path = Vec::new();
+    recurse(
+        sheet,
+        parent,
+        content,
+        ancestors,
+        &mut path,
+        &mut states_for,
+    )
+}
+
+pub fn resolve_content_styles<'a>(
+    parent: &ResolvedStyle,
+    content: &Content,
+    ancestors: &[MatchTarget],
+    host_states: &'a [&'a str],
+) -> Result<ResolvedContentNode, Error> {
+    resolve_content_styles_with_sheet(
+        &StyleSheet::default(),
+        parent,
+        content,
+        ancestors,
+        |_, _| host_states.to_vec(),
     )
 }
 
@@ -786,145 +1183,85 @@ fn initial_resolved() -> ResolvedStyle {
     }
 }
 
-pub fn resolve_style_with(
-    bar: &crate::BarConfig,
-    item_configs: &BTreeMap<String, ItemConfig>,
-    qualified_id: &str,
-    item: &Item,
-    active_states: &[&str],
-) -> Result<ResolvedStyle, Error> {
-    let mut resolved = initial_resolved();
-    if let Some(foreground) = &item.foreground {
-        resolved.foreground = foreground.clone();
+fn style_conflict(left: &Style, right: &Style) -> Option<&'static str> {
+    if both_differ(&left.font, &right.font) {
+        return Some("font");
     }
-    if let Some(background) = &item.background {
-        resolved.background = Some(background.clone());
-    }
-    if item.padding > 0 {
-        resolved.padding_left = item.padding;
-        resolved.padding_right = item.padding;
-        resolved.padding_top = item.padding;
-        resolved.padding_bottom = item.padding;
-    }
-    apply_style(&mut resolved, &bar.items);
-    apply_style(&mut resolved, &item.style);
-    for state in active_states {
-        if let Some(style) = item.states.get(*state) {
-            apply_style(&mut resolved, style);
+    if let (Some(left_icon), Some(right_icon)) = (&left.icon, &right.icon) {
+        if both_differ(&left_icon.color, &right_icon.color) {
+            return Some("icon.color");
+        }
+        if both_differ(&left_icon.font, &right_icon.font) {
+            return Some("icon.font");
+        }
+        if both_differ(&left_icon.size, &right_icon.size) {
+            return Some("icon.size");
         }
     }
-    if let Some(item_config) = item_configs.get(qualified_id) {
-        apply_style(&mut resolved, &item_config.style);
-        for state in active_states {
-            if let Some(state_config) = item_config.states.get(*state) {
-                apply_style(&mut resolved, &state_config.style);
-            }
+    if both_differ(&left.foreground, &right.foreground) {
+        return Some("foreground");
+    }
+    if both_differ(&left.background, &right.background) {
+        return Some("background");
+    }
+    if let (Some(left_padding), Some(right_padding)) = (&left.padding, &right.padding) {
+        if let Some(edge) = insets_conflict(left_padding, right_padding) {
+            return Some(match edge {
+                0 => "padding.left",
+                1 => "padding.right",
+                2 => "padding.top",
+                _ => "padding.bottom",
+            });
         }
     }
-    validate_resolved(&resolved)?;
-    Ok(resolved)
+    if let (Some(left_margin), Some(right_margin)) = (&left.margin, &right.margin) {
+        if let Some(edge) = insets_conflict(left_margin, right_margin) {
+            return Some(match edge {
+                0 => "margin.left",
+                1 => "margin.right",
+                2 => "margin.top",
+                _ => "margin.bottom",
+            });
+        }
+    }
+    if let (Some(left_border), Some(right_border)) = (&left.border, &right.border) {
+        if both_differ(&left_border.color, &right_border.color) {
+            return Some("border.color");
+        }
+        if both_differ(&left_border.width, &right_border.width) {
+            return Some("border.width");
+        }
+        if both_differ(&left_border.radius, &right_border.radius) {
+            return Some("border.radius");
+        }
+    }
+    if both_differ(&left.width, &right.width) {
+        return Some("width");
+    }
+    if both_differ(&left.height, &right.height) {
+        return Some("height");
+    }
+    if both_differ(&left.align, &right.align) {
+        return Some("align");
+    }
+    None
 }
 
-pub fn resolve_popup_style(
-    config: &Config,
-    qualified_id: &str,
-    item: &Item,
-    active_states: &[&str],
-) -> Result<ResolvedStyle, Error> {
-    resolve_popup_style_with(
-        &config.bar,
-        &config.items,
-        qualified_id,
-        item,
-        active_states,
-    )
+fn both_differ<T: PartialEq>(left: &Option<T>, right: &Option<T>) -> bool {
+    matches!((left, right), (Some(left), Some(right)) if left != right)
 }
 
-pub fn resolve_popup_style_with(
-    bar: &crate::BarConfig,
-    item_configs: &BTreeMap<String, ItemConfig>,
-    qualified_id: &str,
-    item: &Item,
-    active_states: &[&str],
-) -> Result<ResolvedStyle, Error> {
-    let mut resolved = initial_resolved();
-    apply_typography(&mut resolved, &bar.items);
-    let user_popup = item_configs
-        .get(qualified_id)
-        .and_then(|config| config.popup.as_ref());
-    if let Some(popup) = &item.popup {
-        validate_style(&popup.style)?;
-        for style in popup.states.values() {
-            validate_style(style)?;
-        }
-        apply_style(&mut resolved, &popup.style);
-        let mut states = active_states.to_vec();
-        if let Some(state) = popup.state.as_deref() {
-            if !states.contains(&state) {
-                states.push(state);
-            }
-        }
-        for state in &states {
-            if let Some(style) = popup.states.get(*state) {
-                apply_style(&mut resolved, style);
-            }
-        }
-        if let Some(config) = user_popup {
-            validate_style(&config.style)?;
-            for state_config in config.states.values() {
-                validate_style(&state_config.style)?;
-            }
-            apply_style(&mut resolved, &config.style);
-            for state in &states {
-                if let Some(state_config) = config.states.get(*state) {
-                    apply_style(&mut resolved, &state_config.style);
-                }
-            }
-        }
+fn insets_conflict(left: &Insets, right: &Insets) -> Option<usize> {
+    let left = inset_edges(left);
+    let right = inset_edges(right);
+    (0..4).find(|index| both_differ(&left[*index], &right[*index]))
+}
+
+fn inset_edges(insets: &Insets) -> [Option<u32>; 4] {
+    match insets {
+        Insets::Uniform(value) => [Some(*value); 4],
+        Insets::Edges(edges) => [edges.left, edges.right, edges.top, edges.bottom],
     }
-    validate_resolved(&resolved)?;
-    Ok(resolved)
-}
-
-pub fn resolve_content_style(
-    item_style: &ResolvedStyle,
-    style: Option<&Style>,
-) -> Result<ResolvedContentStyle, Error> {
-    let mut resolved = ResolvedContentStyle {
-        font: item_style.font.clone(),
-        icon_font: item_style.icon_font.clone(),
-        icon_color: item_style.icon_color.clone(),
-        icon_size: item_style.icon_size,
-        foreground: item_style.foreground.clone(),
-    };
-    if let Some(style) = style {
-        validate_style(style)?;
-        if style.font.is_some() {
-            resolved.font = style.font.clone();
-        }
-        if let Some(icon) = &style.icon {
-            if icon.color.is_some() {
-                resolved.icon_color = icon.color.clone();
-            }
-            if icon.font.is_some() {
-                resolved.icon_font = icon.font.clone();
-            }
-            if icon.size.is_some() {
-                resolved.icon_size = icon.size;
-            }
-        }
-        if let Some(foreground) = &style.foreground {
-            resolved.foreground = foreground.clone();
-        }
-    }
-    validate_resolved_content(&resolved)?;
-    Ok(resolved)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedContentNode {
-    pub style: ResolvedStyle,
-    pub children: Vec<ResolvedContentNode>,
 }
 
 fn inherited_resolved(parent: &ResolvedStyle) -> ResolvedStyle {
@@ -948,99 +1285,6 @@ fn inherited_resolved(parent: &ResolvedStyle) -> ResolvedStyle {
         height: None,
         align: parent.align,
     }
-}
-
-pub fn resolve_node_style(
-    parent: &ResolvedStyle,
-    meta: &NodeMeta,
-    config: Option<&NodeConfig>,
-    host_states: &[&str],
-) -> Result<ResolvedStyle, Error> {
-    validate_style(&meta.style)?;
-    for style in meta.states.values() {
-        validate_style(style)?;
-    }
-    if let Some(config) = config {
-        validate_style(&config.style)?;
-        for state_config in config.states.values() {
-            validate_style(&state_config.style)?;
-        }
-    }
-    let mut states = host_states.to_vec();
-    if let Some(state) = meta.state.as_deref() {
-        if !states.contains(&state) {
-            states.push(state);
-        }
-    }
-    let mut resolved = inherited_resolved(parent);
-    apply_style(&mut resolved, &meta.style);
-    for state in &states {
-        if let Some(style) = meta.states.get(*state) {
-            apply_style(&mut resolved, style);
-        }
-    }
-    if let Some(config) = config {
-        apply_style(&mut resolved, &config.style);
-        for state in &states {
-            if let Some(state_config) = config.states.get(*state) {
-                apply_style(&mut resolved, &state_config.style);
-            }
-        }
-    }
-    validate_resolved(&resolved)?;
-    Ok(resolved)
-}
-
-pub fn resolve_content_styles<'a>(
-    parent: &ResolvedStyle,
-    content: &Content,
-    user_nodes: &BTreeMap<String, NodeConfig>,
-    host_states: &'a [&'a str],
-) -> Result<ResolvedContentNode, Error> {
-    resolve_content_styles_with(parent, content, user_nodes, |_, _| host_states.to_vec())
-}
-
-pub fn resolve_content_styles_with<'a, F>(
-    parent: &ResolvedStyle,
-    content: &Content,
-    user_nodes: &BTreeMap<String, NodeConfig>,
-    mut states_for: F,
-) -> Result<ResolvedContentNode, Error>
-where
-    F: FnMut(&Content, &[usize]) -> Vec<&'a str>,
-{
-    fn recurse<'a, F>(
-        parent: &ResolvedStyle,
-        content: &Content,
-        user_nodes: &BTreeMap<String, NodeConfig>,
-        path: &mut Vec<usize>,
-        states_for: &mut F,
-    ) -> Result<ResolvedContentNode, Error>
-    where
-        F: FnMut(&Content, &[usize]) -> Vec<&'a str>,
-    {
-        let meta = content.meta();
-        let config = meta.id.as_deref().and_then(|id| user_nodes.get(id));
-        let host_states = states_for(content, path);
-        let style = resolve_node_style(parent, meta, config, &host_states)?;
-        let children = match content {
-            Content::Row { children, .. } | Content::Column { children, .. } => {
-                let mut resolved_children = Vec::with_capacity(children.len());
-                for (index, child) in children.iter().enumerate() {
-                    path.push(index);
-                    let resolved = recurse(&style, child, user_nodes, path, states_for)?;
-                    path.pop();
-                    resolved_children.push(resolved);
-                }
-                resolved_children
-            }
-            Content::Text { .. } | Content::Icon { .. } | Content::Image { .. } => Vec::new(),
-        };
-        Ok(ResolvedContentNode { style, children })
-    }
-
-    let mut path = Vec::new();
-    recurse(parent, content, user_nodes, &mut path, &mut states_for)
 }
 
 fn apply_typography(resolved: &mut ResolvedStyle, style: &Style) {
@@ -1211,6 +1455,7 @@ fn validate_node_meta(meta: &NodeMeta, ids: &mut HashSet<String>) -> Result<(), 
     {
         return Err(Error::Style("node state must not be empty".into()));
     }
+    validate_classes(&meta.classes)?;
     validate_style(&meta.style)?;
     for (state, style) in &meta.states {
         if state.trim().is_empty() {
@@ -1238,32 +1483,8 @@ fn collect_node_ids(content: &Content, ids: &mut BTreeSet<String>) {
     }
 }
 
-pub fn validate_node_config(config: &NodeConfig) -> Result<(), Error> {
-    validate_style(&config.style)?;
-    for (state, state_config) in &config.states {
-        if state.trim().is_empty() {
-            return Err(Error::Style("node state name must not be empty".into()));
-        }
-        validate_style(&state_config.style)?;
-    }
-    Ok(())
-}
-
-pub fn validate_popup_config(config: &PopupConfig) -> Result<(), Error> {
-    validate_style(&config.style)?;
-    for (state, state_config) in &config.states {
-        if state.trim().is_empty() {
-            return Err(Error::Style("popup state name must not be empty".into()));
-        }
-        validate_style(&state_config.style)?;
-    }
-    for node in config.nodes.values() {
-        validate_node_config(node)?;
-    }
-    Ok(())
-}
-
 pub fn validate_popup(popup: &Popup) -> Result<(), Error> {
+    validate_classes(&popup.classes)?;
     validate_style(&popup.style)?;
     for (state, style) in &popup.states {
         if state.trim().is_empty() {
@@ -1279,6 +1500,21 @@ pub fn validate_popup(popup: &Popup) -> Result<(), Error> {
         return Err(Error::Style("popup state must not be empty".into()));
     }
     validate_content(&popup.content)
+}
+
+pub fn validate_classes(classes: &[String]) -> Result<(), Error> {
+    for class in classes {
+        if class.is_empty()
+            || !class.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err(Error::Style(format!(
+                "invalid class `{class}`; expected letters, digits, `-` or `_`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_style(style: &Style) -> Result<(), Error> {
@@ -1316,28 +1552,6 @@ pub fn validate_style(style: &Style) -> Result<(), Error> {
     }
     if style.height == Some(0) {
         return Err(Error::Style("height must be greater than 0".into()));
-    }
-    Ok(())
-}
-
-fn validate_resolved_content(style: &ResolvedContentStyle) -> Result<(), Error> {
-    for (name, color) in [
-        ("foreground", Some(style.foreground.as_str())),
-        ("icon.color", style.icon_color.as_deref()),
-    ] {
-        if let Some(color) = color {
-            if !valid_color(color) {
-                return Err(Error::Style(format!(
-                    "{name} must be a #RRGGBB or #RRGGBBAA color"
-                )));
-            }
-        }
-    }
-    if style.font.as_ref().and_then(FontSpec::size) == Some(0) {
-        return Err(Error::Style("font.size must be greater than 0".into()));
-    }
-    if style.icon_size == Some(0) {
-        return Err(Error::Style("icon.size must be greater than 0".into()));
     }
     Ok(())
 }
@@ -1949,13 +2163,12 @@ mod tests {
     fn item() -> Item {
         Item {
             id: "time".into(),
+            plugin_id: "clock".into(),
             position: Position::Right,
             content: Content::default(),
             visible: true,
-            padding: 2,
-            foreground: Some("#111111".into()),
-            background: None,
             display: None,
+            classes: Vec::new(),
             style: Style {
                 background: Some("#222222".into()),
                 ..Style::default()
@@ -1967,47 +2180,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn style_cascade_applies_bar_defaults_then_plugin_and_user_overrides() {
-        let config: Config = toml::from_str(
-            "packages=[]\n[bar.items]\nforeground='#aaaaaa'\nbackground='#333333'\nmargin={right=4}\n[bar.items.font]\nfamily='Menlo'\nsize=12\n[items.\"clock.time\".style]\nforeground='#bbbbbb'\n[items.\"clock.time\".states.hover.style]\nbackground='#444444'\n",
-        )
-        .unwrap();
-        let mut item = item();
-        item.states.insert(
-            "hover".into(),
-            Style {
-                background: Some("#555555".into()),
-                ..Style::default()
-            },
-        );
-        let normal = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        assert_eq!(normal.foreground, "#bbbbbb");
-        assert_eq!(normal.background.as_deref(), Some("#222222"));
-        assert_eq!(normal.margin_right, 4);
-        assert_eq!(normal.font.as_ref().and_then(FontSpec::name), Some("Menlo"));
-        let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
-        assert_eq!(hover.background.as_deref(), Some("#444444"));
+    fn style_map(toml: &str) -> BTreeMap<String, Style> {
+        let config: Config = toml::from_str(toml).unwrap();
+        config.style
     }
 
     #[test]
-    fn plugin_typed_style_overrides_bar_item_defaults_but_user_item_style_still_wins() {
-        let config: Config = toml::from_str(
-            r#"packages=[]
-[bar.items]
-foreground='#aaaaaa'
-padding={left=6,right=6,top=2,bottom=2}
-[bar.items.icon.font]
-name='sketchybar-app-font'
-size=13
-[items.'clock.time'.style]
-foreground='#abcdef'
-"#,
+    fn style_layers_override_plugin_styles_and_keep_unset_fields() {
+        let mut config: Config = toml::from_str(
+            r##"packages=[]
+[style."item"]
+foreground='#bbbbbb'
+margin={right=4}
+"##,
         )
         .unwrap();
+        config.default_style = style_map(
+            r##"packages=[]
+[style."item"]
+foreground='#aaaaaa'
+padding={left=6,right=6,top=2,bottom=2}
+[style."item".font]
+family='Menlo'
+size=12
+"##,
+        );
         let mut item = item();
-        item.foreground = Some("#111111".into());
-        item.padding = 2;
         item.style.foreground = Some("#222222".into());
         item.style.padding = Some(Insets::Edges(InsetEdges {
             left: Some(1),
@@ -2015,51 +2213,54 @@ foreground='#abcdef'
             top: Some(2),
             bottom: Some(2),
         }));
-        item.style.icon = Some(IconStyle {
-            font: Some(FontSpec::Detailed(FontDetails {
-                name: Some("JetBrainsMonoNF-Bold".into()),
-                size: Some(16),
-                ..Default::default()
-            })),
-            ..Default::default()
-        });
-        let resolved = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        assert_eq!(resolved.foreground, "#abcdef");
-        assert_eq!(resolved.padding_left, 1);
+        let resolved = resolve_style(&config, &item, None, &[]).unwrap();
+        assert_eq!(resolved.foreground, "#bbbbbb");
+        assert_eq!(resolved.margin_right, 4);
+        assert_eq!(resolved.padding_left, 6);
         assert_eq!(resolved.padding_top, 2);
         assert_eq!(
-            resolved.icon_font.as_ref().and_then(FontSpec::name),
-            Some("JetBrainsMonoNF-Bold")
+            resolved.font.as_ref().and_then(FontSpec::name),
+            Some("Menlo")
         );
-        let no_user_override: Config = toml::from_str("packages=[]").unwrap();
-        let from_plugin = resolve_style(&no_user_override, "clock.time", &item, &[]).unwrap();
-        assert_eq!(from_plugin.foreground, "#222222");
     }
 
     #[test]
-    fn legacy_plugin_item_fields_remain_below_bar_item_defaults() {
+    fn item_selectors_use_specificity_within_a_layer_and_reject_conflicts() {
         let config: Config = toml::from_str(
-            "packages=[]\n[bar.items]\nforeground='#aaaaaa'\npadding={left=4,right=4,top=3,bottom=3}\n",
+            r##"packages=[]
+[style."item"]
+foreground='#aaaaaa'
+[style."item[plugin=clock]"]
+foreground='#bbbbbb'
+"##,
         )
         .unwrap();
-        let mut item = item();
-        item.foreground = Some("#111111".into());
-        item.padding = 6;
-        let resolved = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        assert_eq!(resolved.foreground, "#aaaaaa");
-        assert_eq!((resolved.padding_left, resolved.padding_top), (4, 3));
+        let resolved = resolve_style(&config, &item(), None, &[]).unwrap();
+        assert_eq!(resolved.foreground, "#bbbbbb");
+
+        let conflict: Config = toml::from_str(
+            r##"packages=[]
+[style."item[plugin=clock]"]
+foreground='#aaaaaa'
+[style."item[item=time]"]
+foreground='#bbbbbb'
+"##,
+        )
+        .unwrap();
+        let error = resolve_style(&conflict, &item(), None, &[]).unwrap_err();
+        assert!(error.to_string().contains("conflicting selectors"));
     }
 
     #[test]
-    fn normal_item_style_overrides_plugin_state_defaults_but_user_states_win() {
+    fn user_base_style_overrides_plugin_state_defaults_but_user_state_wins() {
         let config: Config = toml::from_str(
-            r#"packages=[]
-[items."clock.time".style]
+            r##"packages=[]
+[style."item"]
 padding={left=20}
 foreground='#abcdef'
-[items."clock.time".states.active.style]
+[style."item[state=active]"]
 padding={left=25}
-"#,
+"##,
         )
         .unwrap();
         let mut item = item();
@@ -2076,37 +2277,57 @@ padding={left=25}
                 ..Style::default()
             },
         );
-        let active = resolve_style(&config, "clock.time", &item, &["active"]).unwrap();
+        let active = resolve_style(&config, &item, None, &["active"]).unwrap();
         assert_eq!(active.foreground, "#abcdef");
         assert_eq!(active.padding_left, 25);
         assert_eq!(active.padding_right, 2);
     }
 
     #[test]
-    fn item_configuration_requires_style_blocks_and_rejects_legacy_top_level_style() {
+    fn legacy_style_sections_are_rejected_and_selector_tables_are_validated() {
         assert!(toml::from_str::<Config>(
-            "packages=[]\n[style.\"clock.time\"]\nforeground='#ffffff'\n"
+            r##"packages=[]
+[bar.items]
+foreground='#ffffff'
+"##
         )
         .is_err());
         assert!(toml::from_str::<Config>(
-            "packages=[]\n[items.\"clock.time\"]\nforeground='#ffffff'\n"
-        )
-        .is_err());
-        assert!(toml::from_str::<Config>(
-            "packages=[]\n[items.\"clock.time\".states.hover]\nbackground='#ffffff'\n"
+            r##"packages=[]
+[items."clock.time"]
+foreground='#ffffff'
+"##
         )
         .is_err());
         let config: Config = toml::from_str(
-            "packages=[]\n[items.\"clock.time\".style]\nforeground='#ffffff'\n[items.\"clock.time\".states.hover.style]\nbackground='#222222'\n",
+            r##"packages=[]
+[style."item"]
+foreground='#ffffff'
+"##,
         )
         .unwrap();
-        assert_eq!(
-            config.items["clock.time"].states["hover"]
-                .style
-                .background
-                .as_deref(),
-            Some("#222222")
-        );
+        assert_eq!(StyleSheet::compile(&config).unwrap().user_rules().len(), 1);
+        let invalid: Config = toml::from_str(
+            r##"packages=[]
+[style."button"]
+foreground='#ffffff'
+"##,
+        )
+        .unwrap();
+        assert!(StyleSheet::compile(&invalid).is_err());
+        let duplicate: Config = toml::from_str(
+            r##"packages=[]
+[style."item  #time"]
+foreground='#ffffff'
+[style."item #time"]
+background='#000000'
+"##,
+        )
+        .unwrap();
+        assert!(StyleSheet::compile(&duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate selector"));
     }
 
     #[test]
@@ -2151,14 +2372,14 @@ padding={left=25}
     #[test]
     fn uniform_padding_and_margin_apply_to_all_four_edges() {
         let config: Config = toml::from_str(
-            r#"packages=[]
-[items."clock.time".style]
+            r##"packages=[]
+[style."item"]
 padding=10
 margin=4
-"#,
+"##,
         )
         .unwrap();
-        let resolved = resolve_style(&config, "clock.time", &item(), &[]).unwrap();
+        let resolved = resolve_style(&config, &item(), None, &[]).unwrap();
         assert_eq!(
             (
                 resolved.padding_left,
@@ -2184,11 +2405,10 @@ margin=4
         let mut style: Style =
             toml::from_str("padding = { left = 20, right = 6, top = 2 }").unwrap();
         style.merge(&toml::from_str("padding = { bottom = 4 }").unwrap());
-        let mut resolved = resolve_style_with(
-            &crate::BarConfig::default(),
-            &BTreeMap::new(),
-            "clock.time",
+        let resolved = resolve_style(
+            &toml::from_str("packages=[]").unwrap(),
             &Item { style, ..item() },
+            None,
             &[],
         )
         .unwrap();
@@ -2196,8 +2416,6 @@ margin=4
         assert_eq!(resolved.padding_right, 6);
         assert_eq!(resolved.padding_top, 2);
         assert_eq!(resolved.padding_bottom, 4);
-        resolved.padding_left = 0;
-        assert_eq!(resolved.padding_right, 6);
     }
 
     #[test]
@@ -2210,45 +2428,38 @@ margin=4
         assert!(toml::from_str::<Config>("[bar.items]\nitem_spacing = 4").is_err());
         assert!(toml::from_str::<Config>("[bar]\nitem_gap = 4").is_err());
         let unknown_style =
-            toml::from_str::<Config>("packages=[]\n[items.item.style]\nunknown_style_key=1\n")
+            toml::from_str::<Config>("packages=[]\n[style.\"item\"]\nunknown_style_key=1\n")
                 .unwrap_err()
                 .to_string();
         assert!(unknown_style.contains("unknown field"), "{unknown_style}");
-        let invalid_icon =
-            toml::from_str::<Config>("packages=[]\n[items.item.states.active.icon]\npadding=2\n")
-                .unwrap_err()
-                .to_string();
-        assert!(invalid_icon.contains("unknown field"), "{invalid_icon}");
     }
 
     #[test]
     fn border_radius_and_stroke_cascade_independently() {
         let config: Config = toml::from_str(
-            r##"
-[bar.items]
+            r##"packages=[]
+[style."item"]
 border = { radius = 6 }
-[items."clock.time".style]
+[style."#time"]
 border = { color = "#abcdef" }
-[items."clock.time".states.hover.style]
-border = { width = 0 }
-[items."clock.time".states.pressed.style]
-border = { radius = 0 }
 "##,
         )
         .unwrap();
-        let item = item();
-        let radius_only = resolve_style(&config, "clock.other", &item, &[]).unwrap();
+        let radius_only = resolve_style(
+            &config,
+            &Item {
+                id: "plain".into(),
+                ..item()
+            },
+            None,
+            &[],
+        )
+        .unwrap();
         assert_eq!(radius_only.border.radius, Some(6));
         assert_eq!(radius_only.border.stroke_width(), 0);
-        let normal = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        let normal = resolve_style(&config, &item(), None, &[]).unwrap();
         assert_eq!(normal.border.stroke_width(), 1);
         assert_eq!(normal.border.radius, Some(6));
-        let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
-        assert_eq!(hover.border.stroke_width(), 0);
-        assert_eq!(hover.border.radius, Some(6));
-        let pressed = resolve_style(&config, "clock.time", &item, &["pressed"]).unwrap();
-        assert_eq!(pressed.border.stroke_width(), 1);
-        assert_eq!(pressed.border.radius, Some(0));
 
         let mut style: Style =
             toml::from_str("border = { radius = 8, color = '#abcdef' }").unwrap();
@@ -2256,29 +2467,24 @@ border = { radius = 0 }
         let border = style.border.unwrap();
         assert_eq!(border.radius, Some(8));
         assert_eq!(border.stroke_width(), 2);
-        let invalid = Item {
-            style: toml::from_str("border = { width = 2 }").unwrap(),
-            ..item
-        };
-        assert!(resolve_style(&config, "clock.other", &invalid, &[])
-            .unwrap_err()
-            .to_string()
-            .contains("border.color is required"));
     }
 
     #[test]
-    fn popups_inherit_typography_but_not_bar_item_box_defaults() {
+    fn popups_inherit_item_typography_and_apply_popup_selectors() {
         let config: Config = toml::from_str(
-            r##"
-[bar.items]
+            r##"packages=[]
+[style."item"]
 foreground = "#abcdef"
 background = "#222222"
 padding = 4
 margin = { left = 3, right = 3 }
 border = { radius = 6 }
-[bar.items.icon]
+align = "center"
+[style."item".icon]
 font = { name = "Menlo", size = 14 }
 size = 16
+[style."popup"]
+background = "#202020"
 "##,
         )
         .unwrap();
@@ -2287,35 +2493,88 @@ size = 16
             toml::from_str("trigger = 'hover'\ncontent = { type = 'text', text = 'Details' }")
                 .unwrap(),
         );
-        let popup = resolve_popup_style(&config, "clock.time", &item, &[]).unwrap();
+        let parent = resolve_style(&config, &item, None, &[]).unwrap();
+        let popup = resolve_popup_style_with_sheet(
+            &StyleSheet::compile(&config).unwrap(),
+            &parent,
+            &item,
+            item.popup.as_ref().unwrap(),
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(popup.foreground, "#abcdef");
         assert_eq!(popup.icon_font.as_ref().and_then(FontSpec::size), Some(14));
         assert_eq!(popup.icon_size, Some(16));
-        assert_eq!(popup.background, None);
+        assert_eq!(popup.background.as_deref(), Some("#202020"));
         assert_eq!(popup.padding_left, 0);
         assert_eq!(popup.margin_left, 0);
         assert_eq!(popup.border, Border::default());
+        assert_eq!(popup.align, TextAlign::Left);
+    }
+
+    #[test]
+    fn popup_state_matches_descendant_selectors() {
+        let config: Config = toml::from_str(
+            r##"packages=[]
+[style."popup[state=alert] #detail"]
+foreground = "#ff0000"
+"##,
+        )
+        .unwrap();
+        let sheet = StyleSheet::compile(&config).unwrap();
+        let mut item = item();
+        item.popup = Some(Popup {
+            trigger: PopupTrigger::Hover,
+            placement: PopupPlacement::Below,
+            state: Some("alert".into()),
+            content: Content::Text {
+                meta: NodeMeta {
+                    id: Some("detail".into()),
+                    ..Default::default()
+                },
+                text: "Details".into(),
+            },
+            ..Default::default()
+        });
+        let parent = resolve_style_with_sheet(&sheet, &item, None, &[]).unwrap();
+        let popup = item.popup.as_ref().unwrap();
+        let popup_root =
+            resolve_popup_style_with_sheet(&sheet, &parent, &item, popup, None, &[], &[]).unwrap();
+        let item_target = item_match_target(&item, None, &[]);
+        let popup_target = popup_match_target(&item, popup, None, &[]);
+        assert!(popup_target.states.contains(&"alert".to_string()));
+        let tree = resolve_content_styles_with_sheet(
+            &sheet,
+            &popup_root,
+            &popup.content,
+            &[item_target, popup_target],
+            |_, _| vec![],
+        )
+        .unwrap();
+        assert_eq!(tree.style.foreground, "#ff0000");
     }
 
     #[test]
     fn padding_margin_and_state_overrides_cascade_by_edge() {
         let config: Config = toml::from_str(
-            r#"packages=[]
-[bar.items]
+            r##"packages=[]
+[style."item"]
 padding=3
 margin=1
-[items."clock.time".style]
+[style."#time"]
 padding={left=8, top=2}
 margin={right=5}
-[items."clock.time".states.active.style]
+[style."#time[state=active]"]
 padding={left=10,right=9}
-[items."clock.time".states.hover.style]
+[style."#time[state=hover]"]
 margin={top=7}
-"#,
+"##,
         )
         .unwrap();
         let item = item();
-        let normal = resolve_style(&config, "clock.time", &item, &[]).unwrap();
+        let normal = resolve_style(&config, &item, None, &[]).unwrap();
         assert_eq!((normal.padding_left, normal.padding_right), (8, 3));
         assert_eq!((normal.padding_top, normal.padding_bottom), (2, 3));
         assert_eq!((normal.margin_left, normal.margin_right), (1, 5));
@@ -2330,64 +2589,24 @@ margin={top=7}
                 ..Style::default()
             },
         );
-        let active = resolve_style(&config, "clock.time", &item, &["active"]).unwrap();
+        let active = resolve_style(&config, &item, None, &["active"]).unwrap();
         assert_eq!((active.padding_left, active.padding_right), (10, 9));
         assert_eq!(active.padding_bottom, 3);
-        let hover = resolve_style(&config, "clock.time", &item, &["hover"]).unwrap();
+        let hover = resolve_style(&config, &item, None, &["hover"]).unwrap();
         assert_eq!((hover.margin_top, hover.margin_bottom), (7, 1));
     }
 
     #[test]
     fn invalid_resolved_color_is_reported() {
-        let config: Config = toml::from_str("packages=[]").unwrap();
-        let mut item = item();
-        item.foreground = Some("red".into());
-        assert!(matches!(
-            resolve_style(&config, "clock.time", &item, &[]),
-            Err(Error::Style(_))
-        ));
-    }
-
-    #[test]
-    fn content_style_inherits_item_and_overrides_only_explicit_fields() {
         let config: Config = toml::from_str(
-            "packages=[]\n[bar.items]\nforeground='#aaaaaa'\n[bar.items.font]\nfamily='Menlo'\nsize=12\n",
+            r##"packages=[]
+[style."item"]
+foreground='red'
+"##,
         )
         .unwrap();
-        let item = item();
-        let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        let style = Style {
-            foreground: Some("#ff0000".into()),
-            icon: Some(IconStyle {
-                color: Some("#00ff00".into()),
-                font: None,
-                size: Some(11),
-            }),
-            ..Default::default()
-        };
-        let resolved = resolve_content_style(&base, Some(&style)).unwrap();
-        assert_eq!(resolved.foreground, "#ff0000");
-        assert_eq!(resolved.icon_color.as_deref(), Some("#00ff00"));
-        assert_eq!(resolved.icon_size, Some(11));
-        assert_eq!(
-            resolved.font.as_ref().and_then(FontSpec::name),
-            Some("Menlo")
-        );
-        let inherited = resolve_content_style(&base, None).unwrap();
-        assert_eq!(inherited.foreground, "#aaaaaa");
-    }
-
-    #[test]
-    fn invalid_content_style_color_is_reported() {
-        let config: Config = toml::from_str("packages=[]").unwrap();
-        let item = item();
-        let base = resolve_style(&config, "clock.time", &item, &[]).unwrap();
-        let style = Style {
-            foreground: Some("red".into()),
-            ..Default::default()
-        };
         assert!(matches!(
-            resolve_content_style(&base, Some(&style)),
+            resolve_style(&config, &item(), None, &[]),
             Err(Error::Style(_))
         ));
     }
@@ -2671,21 +2890,28 @@ margin={top=7}
     }
 
     #[test]
-    fn node_and_popup_style_cascades_inherit_parent_and_apply_user_overrides() {
+    fn node_and_popup_selectors_inherit_parent_and_apply_user_overrides() {
         let config: Config = toml::from_str(
-            r#"packages=[]
-[items."demo.widget".nodes.label.style]
+            r##"packages=[]
+[style."#body"]
+background='#222222'
+padding=3
+height=30
+[style."#label"]
 foreground='#abcdef'
-[items."demo.widget".nodes.label.states.hover.style]
+[style."#label[state=hover]"]
 background='#111111'
-[items."demo.widget".popup.style]
+[style."popup"]
 background='#202020'
-[items."demo.widget".popup.nodes.title.style]
+[style."popup #title"]
 foreground='#fedcba'
-"#,
+"##,
         )
         .unwrap();
+        let sheet = StyleSheet::compile(&config).unwrap();
         let mut item = item();
+        item.id = "widget".into();
+        item.plugin_id = "demo".into();
         item.content = Content::Column {
             meta: NodeMeta {
                 id: Some("body".into()),
@@ -2712,6 +2938,7 @@ foreground='#fedcba'
                     meta: NodeMeta {
                         id: Some("label".into()),
                         action: Some("go".into()),
+                        classes: vec!["control".into()],
                         style: Style {
                             foreground: Some("#000000".into()),
                             ..Default::default()
@@ -2745,10 +2972,16 @@ foreground='#fedcba'
                 },
             ],
         };
-        let item_config = config.items.get("demo.widget").unwrap();
-        let base = resolve_style(&config, "demo.widget", &item, &[]).unwrap();
-        let tree =
-            resolve_content_styles(&base, &item.content, &item_config.nodes, &["hover"]).unwrap();
+        let base = resolve_style_with_sheet(&sheet, &item, Some(Position::Right), &[]).unwrap();
+        let item_target = item_match_target(&item, Some(Position::Right), &[]);
+        let tree = resolve_content_styles_with_sheet(
+            &sheet,
+            &base,
+            &item.content,
+            &[item_target],
+            |_, _| vec!["hover"],
+        )
+        .unwrap();
         assert_eq!(tree.style.background.as_deref(), Some("#222222"));
         assert_eq!(tree.style.padding_left, 3);
         assert_eq!(tree.style.height, Some(30));
@@ -2782,13 +3015,29 @@ foreground='#fedcba'
             },
             ..Default::default()
         });
-        let popup_root = resolve_popup_style(&config, "demo.widget", &item, &[]).unwrap();
+        let popup = item.popup.as_ref().unwrap();
+        let popup_root = resolve_popup_style_with_sheet(
+            &sheet,
+            &base,
+            &item,
+            popup,
+            Some(Position::Right),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(popup_root.background.as_deref(), Some("#202020"));
         assert_eq!(popup_root.padding_left, 6);
-        let popup = item.popup.as_ref().unwrap();
-        let popup_config = item_config.popup.as_ref().unwrap();
-        let popup_tree =
-            resolve_content_styles(&popup_root, &popup.content, &popup_config.nodes, &[]).unwrap();
+        let item_target = item_match_target(&item, Some(Position::Right), &[]);
+        let popup_target = popup_match_target(&item, popup, Some(Position::Right), &[]);
+        let popup_tree = resolve_content_styles_with_sheet(
+            &sheet,
+            &popup_root,
+            &popup.content,
+            &[item_target, popup_target],
+            |_, _| vec![],
+        )
+        .unwrap();
         assert_eq!(popup_tree.style.foreground, "#fedcba");
     }
 
@@ -2911,9 +3160,15 @@ foreground='#fedcba'
                 },
             ],
         };
-        let config: Config = toml::from_str("packages=[]").unwrap();
-        let base = resolve_style(&config, "demo.widget", &item(), &[]).unwrap();
-        let resolved = resolve_content_styles(&base, &content, &BTreeMap::new(), &[]).unwrap();
+        let sheet = StyleSheet::default();
+        let item = item();
+        let base = resolve_style_with_sheet(&sheet, &item, None, &[]).unwrap();
+        let target = item_match_target(&item, None, &[]);
+        let resolved =
+            resolve_content_styles_with_sheet(&sheet, &base, &content, &[target], |_, _| {
+                Vec::new()
+            })
+            .unwrap();
         let leaves = [
             ContentMetrics {
                 width: 30.0,
@@ -3028,18 +3283,21 @@ foreground='#fedcba'
                 },
             ],
         };
-        let config: Config = toml::from_str("packages=[]").unwrap();
-        let base = resolve_style(&config, "demo.widget", &item(), &[]).unwrap();
-        let resolved = resolve_content_styles_with(&base, &content, &BTreeMap::new(), |_, path| {
-            if path == [0] {
-                vec!["pressed"]
-            } else if path == [1] {
-                vec!["hover"]
-            } else {
-                Vec::new()
-            }
-        })
-        .unwrap();
+        let sheet = StyleSheet::default();
+        let item = item();
+        let base = resolve_style_with_sheet(&sheet, &item, None, &[]).unwrap();
+        let target = item_match_target(&item, None, &[]);
+        let resolved =
+            resolve_content_styles_with_sheet(&sheet, &base, &content, &[target], |_, path| {
+                if path == [0] {
+                    vec!["pressed"]
+                } else if path == [1] {
+                    vec!["hover"]
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap();
         assert_eq!(resolved.style.background, None);
         assert_eq!(
             resolved.children[0].style.background.as_deref(),
@@ -3168,13 +3426,9 @@ value='art.png'",
         );
         assert!(icon.is_err(), "icon.kind=image must be rejected");
 
-        let item_style = resolve_style(
-            &toml::from_str("packages=[]").unwrap(),
-            "demo.widget",
-            &item(),
-            &[],
-        )
-        .unwrap();
+        let sheet = StyleSheet::default();
+        let item = item();
+        let item_style = resolve_style_with_sheet(&sheet, &item, None, &[]).unwrap();
         let row: Content = toml::from_str(
             "type='row'
 gap=4
@@ -3183,7 +3437,12 @@ children=[{type='image',id='art',source='art.png',width=64,height=48,fit='fill',
         )
         .unwrap();
         validate_content(&row).unwrap();
-        let resolved = resolve_content_styles(&item_style, &row, &BTreeMap::new(), &[]).unwrap();
+        let target = item_match_target(&item, None, &[]);
+        let resolved =
+            resolve_content_styles_with_sheet(&sheet, &item_style, &row, &[target], |_, _| {
+                Vec::new()
+            })
+            .unwrap();
         let leaves = [
             ContentMetrics {
                 width: 64.0,

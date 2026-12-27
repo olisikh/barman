@@ -4,7 +4,7 @@ Barman is pre-alpha; this schema and the CLI may change incompatibly without ver
 
 Default path: `~/.config/barman/config.toml`. CLI accepts `--config PATH` or `-c PATH`. Relative package paths resolve relative to the config file; `~` and `~/...` expand using `$HOME`.
 
-If a sibling `default.toml` exists beside the config file, Barman reads it as a lower-priority defaults layer and applies `config.toml` on top. Both files are optional independently: a missing `config.toml` is an empty user layer, so Barman starts with `default.toml` alone or with built-in defaults and no packages/layout when neither file exists. `default.toml` is normally read-only (for example a Nix store symlink). Tables such as `[bar]`, `[bar.items]`, `[plugins.<id>]`, and `[items."<item>"]` merge recursively; arrays and scalar values in `config.toml` replace the default value (so an empty array explicitly clears a default array). Default-only plugin settings and item configurations for removed packages are ignored during validation, allowing the user layer to remove a default package without editing `default.toml`. `barman config show` prints the raw user file (no output when absent), while `config check`, `config view`, `config layout show`, and the running server use the merged effective configuration. CLI mutations to packages or layout create a missing `config.toml` and its parent directory with private ownership if needed, materialize the effective packages/layout into it before editing, preserve comments on unaffected entries where their TOML representation permits it, and keep `default.toml` untouched. Removing an entry removes its attached comment; converting `[[packages]]` to a mixed array of strings and inline tables may lose comments attached to converted table syntax.
+If a sibling `default.toml` exists beside the config file, Barman reads it as a lower-priority defaults layer and applies `config.toml` on top. Both files are optional independently: a missing `config.toml` is an empty user layer, so Barman starts with `default.toml` alone or with built-in defaults and no packages/layout when neither file exists. `default.toml` is normally read-only (for example a Nix store symlink). Tables such as `[bar]` and `[plugins.<id>]` merge recursively; arrays and scalar values in `config.toml` replace the default value (so an empty array explicitly clears a default array). The `[style]` tables are kept as separate cascade layers rather than merged: `config.toml` rules override matching properties from `default.toml`, while matching `default.toml` properties remain in effect when `config.toml` leaves them unset. Default-only plugin settings for removed packages are ignored during validation, allowing the user layer to remove a default package without editing `default.toml`. `barman config show` prints the raw user file (no output when absent), while `config check`, `config view`, `config layout show`, and the running server use the merged effective configuration. CLI mutations to packages or layout create a missing `config.toml` and its parent directory with private ownership if needed, materialize the effective packages/layout into it before editing, preserve comments on unaffected entries where their TOML representation permits it, and keep `default.toml` untouched. Removing an entry removes its attached comment; converting `[[packages]]` to a mixed array of strings and inline tables may lose comments attached to converted table syntax.
 
 ```toml
 packages = ["~/plugins/clock", "~/plugins/system"]
@@ -32,7 +32,7 @@ background = "#20242a"
 displays = "all"
 ```
 
-Defaults are 26 points high, 8 points of horizontal padding, `#1e1e1e` background and `displays = "all"`. `displays` accepts `"all"` (one bar on every connected display; default) or `"active"` (one bar only on the active display containing the key window, using public `NSScreen.mainScreen`, with fallback to the primary display). Unknown values are rejected. Barman stays at the physical top edge of its display; macOS draws its menu bar above Barman without moving it. In `"active"` mode, switching the active display moves the bar, closes open popups, clears hover/press state, and keeps per-display item scoping such as `spaceman-workspaces` aligned with the new display. Height must be 1–512 points; padding must be at most 256 points. Colors accept `#RRGGBB` or `#RRGGBBAA`; the alpha byte is composited by AppKit and makes the window non-opaque when the bar background is translucent. Use `[bar.items]` to set the default item appearance.
+Defaults are 26 points high, 8 points of horizontal padding, `#1e1e1e` background and `displays = "all"`. `displays` accepts `"all"` (one bar on every connected display; default) or `"active"` (one bar only on the active display containing the key window, using public `NSScreen.mainScreen`, with fallback to the primary display). Unknown values are rejected. Barman stays at the physical top edge of its display; macOS draws its menu bar above Barman without moving it. In `"active"` mode, switching the active display moves the bar, closes open popups, clears hover/press state, and keeps per-display item scoping such as `spaceman-workspaces` aligned with the new display. Height must be 1–512 points; padding must be at most 256 points. Colors accept `#RRGGBB` or `#RRGGBBAA`; the alpha byte is composited by AppKit and makes the window non-opaque when the bar background is translucent. Use `[style]` to set item, node, and popup appearance.
 
 The host keeps the usual left/center/right edge and center anchors when measured group widths fit without overlap. If groups overlap or exceed usable width after horizontal padding, it assigns equal contiguous bands to non-empty groups in left/center/right order. Content is clipped to its band: an oversized item is clipped to remaining width and later items in that group are omitted. Normal placement is unchanged when groups fit. Item and row widths/heights are measured with AppKit fonts/icons. The host emits timer events and applies partial item updates live. In an explicit layout, membership and order come only from the arrays; visibility updates still hide listed items.
 
@@ -44,15 +44,77 @@ Run `barman config check` to validate packages, `barman config view [--toml|--js
 
 ## Item styles
 
-Barman items declare default style data; users set shared item defaults under `[bar.items]` and configure individual items under `[items."<plugin>.<item>"]`. An item’s ordinary appearance lives under `.style`; conditional appearance lives under `.states.<state>.style`. Layout membership and order are separate and always live under `[layout]`. The effective cascade is:
+Barman items declare default typed style data; users set appearance under `[style]` in `default.toml` and/or `config.toml`. `[style]` is a selector-keyed table: each key is a selector and each value uses the same typed `Style` schema accepted by plugin item declarations (`font`, `icon`, `foreground`, `background`, `padding`, `margin`, `border`, `width`, `height`, `align`). Layout membership and order remain under `[layout]`, bar geometry remains under `[bar]`, and plugin behavior settings remain under `[plugins.<id>]`. Legacy `[bar.items]` and `[items]` sections are removed and rejected as unknown fields.
 
-`built-in defaults -> legacy plugin item fields (foreground/background/padding) -> bar.items -> plugin typed item style and current-state defaults -> user item style -> user matching state styles`
+The cascade is ordered by source:
 
-This means `[bar.items]` supplies defaults for fields a plugin leaves unspecified, while a plugin’s explicit typed `style` and current-state styles preserve widget-specific fonts and padding. For example, Spotify’s control padding and workspace fonts survive shared item padding or icon font. Composite widgets should give their internal parts explicit plugin padding/font styles and stable node IDs; the styled-node interaction model is implemented across milestones 11.2–11.5. An ordinary user item style overrides all plugin defaults, including plugin state styles: changing `[items."spotify.icon".style]` padding works without knowing which semantic state the plugin currently uses. A user state style is needed only to request a different appearance while that state is active. Multiple active states apply in `hover`, `pressed`, then plugin semantic state order; a later matching block overrides an earlier one.
+```text
+built-in defaults
+< plugin style declarations and plugin states
+< default.toml [style]
+< config.toml [style]
+```
 
-Validated node and popup override paths are implemented (milestone 11.2). A bar item’s named content nodes are configured under `[items."<plugin>.<item>".nodes."<node-id>".style]` and `.states.<state>.style`; popup styling uses `[items."<plugin>.<item>".popup.style]` and `[items."<plugin>.<item>".popup.nodes."<node-id>".style]` with matching `.states.<state>.style` blocks. Node overrides require a plugin node with that stable ID; duplicate node IDs, unknown node paths, and popup overrides for an item without a popup are diagnosed when the owning item declaration is available. Child nodes inherit inheritable typography/icon/foreground properties from their resolved parent style, then apply plugin node style/states, then user node base/state overrides; box properties such as background, padding, margin, border, radius, and dimensions remain per-node. The host applies `hover` and `pressed` states per deepest interactive node (a node with `action`) and to the owning item root; pointer activation dispatches on mouse-up inside the same target. Node box painting, the tree-preserving layout pipeline, target-aware pointer events, async image leaves, and popup surfaces are implemented in milestones 11.3–11.6; the Spotify artwork popup proof is 11.7 and final integration is 11.8.
+A later source layer overrides conflicting properties regardless of selector specificity; earlier layers continue to supply properties the later layer leaves unset. Within one source layer, matching selectors are ordered by specificity `(IDs, classes/attributes, types)`. At equal specificity, an unconditioned rule precedes a state-qualified rule, and simultaneous states follow the existing `hover`, `pressed`, then plugin semantic state order. Any remaining equal-specificity conflict assigning different values to the same property is a configuration error naming both selectors and the affected target. Rule order inside a TOML table is not significant.
 
-A plugin item can provide style defaults and named states:
+Selectors address the existing logical target tree:
+
+```text
+bar
+└─ item (root)
+   ├─ content nodes: row, column, icon, text, image
+   └─ popup (root)
+      └─ popup content nodes
+```
+
+Selector grammar is intentionally small:
+
+```text
+selector   = compound (combinator compound)*
+combinator = " " | ">"
+compound   = [type] (id | class | attribute)*
+```
+
+Supported target types are `item`, `popup`, `row`, `column`, `icon`, `text`, and `image`. IDs use `#name`; classes use `.name`; attributes use `[name=value]`. Supported attributes are `plugin`, `item`, `id`, `state`, `action`, and `section`. `[action]` tests action presence; `[action=name]` tests exact action; `[state=name]` tests membership in the target's active states; `[section=left|center|right]` matches item roots placed in that bar section. IDs and classes use letters, digits, `-`, and `_`; arbitrary ID or attribute strings can be quoted, for example `[id="hello world"]`. `plugin` and `item` are available on descendants and popups from their owning item.
+
+Every part of a compound selector is optional except that at least one type, ID, class, or attribute participates. Thus `#status` matches every target with local ID `status`, while `item#status` narrows it to item roots and `item[plugin=weather]#status` narrows it further. Matching multiple targets is normal, not an error; `[plugin=...]` is optional and used only to disambiguate or group. Plugin IDs and item IDs are also available on descendant and popup targets.
+
+Common examples:
+
+```toml
+[style."item"]
+foreground = "#cdd6f4"
+background = "#1e1e2e"
+padding = { left = 6, right = 6, top = 2, bottom = 2 }
+margin = { right = 1 }
+font = { name = "Menlo", size = 13 }
+
+[style."#workspace-number"]
+icon.font = { name = "JetBrainsMonoNF-Bold", size = 13 }
+
+[style."item[plugin=spotify].control"]
+foreground = "#a6e3a1"
+
+[style."item[plugin=spotify][state=error]"]
+foreground = "#f7768e"
+icon.color = "#f7768e"
+
+[style."item[plugin=wifi] #wifi-icon[state=online]"]
+margin = { right = 5 }
+
+[style."item[plugin=spotify]#label > popup #title"]
+foreground = "#ffffff"
+```
+
+Plugins may declare optional semantic classes on items, popup roots, and content nodes using `classes = { "control", "transport" }`. Classes are style metadata only and do not affect layout, actions, states, or event dispatch. Existing stable item and node IDs work without classes; classes are useful when several targets share a reusable styling role.
+
+`state` definitions are supplied by the host (`hover`, `pressed`) and plugins (for example `pending`, `error`, `warning`, `active`, `inactive`). Host hover/pressed states apply to the owning item root and to the deepest interactive node (a node with an `action`); pointer activation dispatches on mouse-up inside the same target. Plugins may set a semantic item or node `state`; state names must be non-empty. Plugins should keep always-on appearance in `style` and use `states` only for appearance that differs while a condition is active. A user base rule overrides plugin state defaults; a matching user state selector is needed when an appearance should differ only while that state is active.
+
+Validated node and popup targets share the same selector model. Child nodes inherit inheritable typography, icon, and foreground values from their resolved parent before their own plugin style/states and selector rules apply; box properties such as background, padding, margin, border, radius, width, and height remain per-node. Popups inherit typography from the item root (for example foreground, font, icon font/color/size) but not the item's box defaults; popup roots and popup nodes are styled with `popup` selectors and descendants. A popup root is also a descendant of its owning `item` for selectors such as `item[plugin=spotify]#label > popup`, while `[section=...]` matches the item root only.
+
+An ordinary item style selector overrides plugin defaults, including plugin state styles. Example: changing padding on `[style."item[plugin=spotify]"]` works without knowing which semantic state Spotify currently uses. Add a matching state rule only when a different appearance is needed while active. `hover` and `pressed` are host conditions and work without plugin declarations.
+
+A plugin item declares style defaults and named states using the same typed style schema:
 
 ```lua
 {
@@ -79,54 +141,19 @@ A plugin item can provide style defaults and named states:
 }
 ```
 
-`icon` accepts plain text (or a glyph) or `{ kind = "glyph" | "sf_symbol", value = "..." }`; the former `image` icon kind is removed and rejected — use an `image` content leaf instead. `states` defines named conditions. The host provides `hover` and `pressed`; plugins may define semantic states such as `pending`, `error`, or `warning`. A plugin’s normal appearance belongs in `style`; use `states` only for an appearance that differs while a condition is active. Plugins should not put an always-on default appearance inside a state merely to name it. Item `padding` and `margin` accept a nonnegative integer for all four edges, or a table with `left`, `right`, `top`, and `bottom`. Omitted edges retain their values from the preceding style layer. The former `{ x, y }` padding form is no longer supported: replace `x` with `left` and `right`, and `y` with `top` and `bottom`. Unknown style and inset fields, invalid colors, font sizes, borders, menu shapes and state names are rejected with diagnostics.
+`icon` accepts plain text (or a glyph) or `{ kind = "glyph" | "sf_symbol", value = "..." }`; the former `image` icon kind is removed and rejected — use an `image` content leaf instead. The host supplies `hover` and `pressed`; plugins may define semantic states such as `pending`, `error`, or `warning`. Item `padding` and `margin` accept a nonnegative integer for all four edges, or a table with `left`, `right`, `top`, and `bottom`. The former `{ x, y }` padding form is rejected. Unknown style and inset fields, invalid colors, font sizes, borders, menu shapes, state names, and class names are rejected with diagnostics.
 
-Item content is a bounded recursive styled node tree: `row` and `column` containers hold `text`, `icon`, and `image` leaves. Container `gap` controls spacing and container `align` (`start`, `center`, `end`) controls cross-axis alignment. Every node may carry optional `id`, `action`, `style`, `states`, and `state`; node IDs must be unique within a tree (popup IDs are scoped separately). Full box styles are validated on containers and leaves; leaves inherit inheritable typography/icon/foreground properties from resolved parent styles and own per-node box styles. `style.width`/`style.height` set border-box dimensions; width includes border and horizontal padding but excludes margin. `style.align` aligns root content within the item box. Content is measured and laid out recursively; when it fits it is vertically centered, and overflow is clipped deterministically at the item's right/bottom edges. Increase `[bar].height` if a widget needs more vertical space. A shared icon beside stacked text is a `row` containing an `icon` leaf and a `column` of `text` leaves. `content` updates replace the full tree; supplying `popup` in an item update replaces the complete popup declaration.
+Item content is a bounded recursive styled node tree: `row` and `column` containers hold `text`, `icon`, and `image` leaves. Container `gap` controls spacing and container `align` (`start`, `center`, `end`) controls cross-axis alignment. Every node may carry optional `id`, `action`, `classes`, `style`, `states`, and `state`; node IDs must be unique within a tree (popup IDs are scoped separately). Full box styles are validated on containers and leaves; leaves inherit inheritable typography/icon/foreground properties from resolved parent styles and own per-node box styles. `style.width`/`style.height` set border-box dimensions; width includes border and horizontal padding but excludes margin. `style.align` aligns root content within the item box. Content is measured and laid out recursively; when it fits it is vertically centered, and overflow is clipped deterministically at the item's right/bottom edges. Increase `[bar].height` if a widget needs more vertical space. A shared icon beside stacked text is a `row` containing an `icon` leaf and a `column` of `text` leaves. `content` updates replace the full tree; supplying `popup` in an item update replaces the complete popup declaration.
 
-An `image` leaf requires local `source`, positive explicit `width`/`height`, and chooses `fit`: `contain` (default; fit whole image, letterbox), `cover` (fill box, center-crop), `fill` (stretch to exact box), `none` (native pixel size in logical points, centered and clipped), or `scale_down` (native size if it fits, otherwise `contain`). `template = true` opts into template tint via resolved `style.foreground` (default false, untinted). `style.border.radius` clips rounded corners. The host decodes/scales images asynchronously via public ImageIO/CoreGraphics APIs and caches rasters by source path, file length/mtime, fit, output pixel size, and backing scale. Initial limits are 4096 px per source/display dimension, 32 MiB source file, 64 MiB decoded image, and a 128 MiB LRU cache; missing, invalid, over-limit, or URL-like sources produce one deterministic diagnostic per key. The previous image stays visible while a valid replacement loads; file metadata changes invalidate the cache key and trigger a new load.
+An `image` leaf requires local `source`, positive explicit `width`/`height`, and chooses `fit`: `contain` (default; fit whole image, letterbox), `cover` (fill box, center-crop), `fill` (stretch to exact box), `none` (native pixel size in logical points, centered and clipped), or `scale_down` (native size if it fits, otherwise `contain`). `template = true` opts into template tint via resolved `style.foreground` (default false, untinted). `style.border.radius` clips rounded corners. The host decodes/scales images asynchronously via public ImageIO/CoreGraphics APIs and caches rasters by source path, file length/mtime, fit, output box size, and backing scale. Initial limits are 4096 px per source/display dimension, 32 MiB source file, 64 MiB decoded image, and a 128 MiB LRU cache; missing, invalid, over-limit, or URL-like sources produce one deterministic diagnostic per key. The previous image stays visible while a valid replacement loads; file metadata changes invalidate the cache key and trigger a new load.
 
-Users can style everything without editing plugin code:
-
-```toml
-[bar.items]
-foreground = "#f0f0f0"
-background = "#1e1e1e"
-margin = { left = 3, right = 3 }
-font = { name = "Menlo", size = 13 }
-
-[bar.items.icon]
-font = { name = "sketchybar-app-font", size = 16 }
-size = 16
-
-[items."battery.status".style]
-foreground = "#ffcc00"
-padding = { left = 8, right = 8, top = 4, bottom = 4 }
-
-[items."battery.status".states.hover.style]
-background = "#ffffff33"
-```
-
-Popups get foreground, font, and icon defaults from `[bar.items]`, but have their own box styles. An item may declare a popup surface under `[items."<plugin>.<item>".popup]`; plugin declarations use `popup = { trigger = "hover" | "click" | "right_click", placement = "below" | "above", content = { ... }, style = { ... }, states = { ... }, state = "..." }`. Users override the popup root with `[items."<plugin>.<item>".popup.style]` and named states, and popup content nodes with `.popup.nodes."<node-id>".style` / `.states.<state>.style`. The host owns a nonactivating, non-key panel above the bar and below the menu bar, anchors it to the item with clamping/flipping to the anchor screen's visible frame, keeps one popup active, bridges hover across a 200 ms grace period, toggles click/right-click triggers without letting hover replace click/right-click popups, delays adjacent hover replacements through the same grace, dismisses on outside clicks, reconciles open popup content/style updates, and closes it on item removal/hide, plugin failure, or successful reload. Popup content supports interactive action nodes with target/action events; native `menu` remains the fallback for items without a `right_click` popup. Popup keyboard accessibility, manual triggers, scrolling, and multiple simultaneous popups are deferred.
+Popups get inheritance from the owning item root as described above. An item may declare a popup surface under plugin item data; plugin declarations use `popup = { trigger = "hover" | "click" | "right_click", placement = "below" | "above", classes = { ... }, content = { ... }, style = { ... }, states = { ... }, state = "..." }`. Users style popups with `[style."popup"]` rules and descendant selectors for popup nodes. The host owns a nonactivating, non-key panel above the bar and below the menu bar, anchors it to the item with clamping/flipping to the anchor screen's visible frame, keeps one popup active, bridges hover across a 200 ms grace period, toggles click/right-click triggers without letting hover replace click/right-click popups, delays adjacent hover replacements through the same grace, dismisses on outside clicks, reconciles open popup content/style updates, and closes it on item removal/hide, plugin failure, or successful reload. Popup content supports interactive action nodes with target/action events; native `menu` remains the fallback for items without a `right_click` popup. Popup keyboard accessibility, manual triggers, scrolling, and multiple simultaneous popups are deferred.
 
 Item padding is inside the border. Margin is transparent space outside the item and is excluded from its click target. Adjacent margins add: `{ left = 3, right = 3 }` gives a 6-point gap between items and a 3-point margin at both group ends.
 
 `border.radius` rounds and clips the box, including its background and any content that reaches the corners. A radius alone draws no outline. `border.color` adds a 1-point solid outline by default; `border.width = 0` disables an outline without changing the radius. A positive width needs a color. Border fields merge independently across style layers. The bar window has no border setting. Dashed outlines are not supported.
 
-Hover and pressed states are applied by the host without calling Lua; plugins may set a semantic `state = "warning"` (or update `state`) and users can override that state's style. Host hover/pressed states apply to the owning item root and, for nodes with an `action`, to the deepest targeted node; user node state overrides use `[items."<plugin>.<item>".nodes."<node-id>".states.<state>.style]`. Activation dispatches on mouse-up only when the release matches the pressed item/node selection. Because the user’s base item style applies after plugin state defaults, ordinary item overrides do not need to know a plugin’s state names. Use a user state block when you want a different value only in that state:
-
-```toml
-[items."spotify.icon".style]
-padding = { left = 20, right = 0, top = 2, bottom = 2 }
-margin = { right = 4 }
-border = { color = "#89b4fa", width = 1, radius = 4 }
-
-[items."spotify.icon".states.pending.style]
-foreground = "#9399b2"
-```
-
-Here `pending` is a Spotify-defined semantic condition. `hover` and `pressed` are host conditions, so they work on any item without the plugin declaring them. The `.style` suffix is required at every level: base appearance is `items.<id>.style`, and conditional appearance is `items.<id>.states.<state>.style`.
-
-**Migrating older configs:** Move `[theme]` to `[bar.items]`. Move `bar.foreground` there if you used it without `theme.foreground`. Put the former `icon_font`, `icon_size`, and `icon_color` under `icon.font`, `icon.size`, and `icon.color` respectively. `icon.font.size` sizes glyphs and `icon.size` sizes SF Symbol boxes. Replace `item_spacing` with horizontal item margins, and move `corner_radius` to `border.radius` in config and Lua styles. If a popup previously relied on theme box styles, set them on the popup itself.
+`barman config check` validates selector syntax and style values, rejects unknown types/attributes/operators and duplicate selectors after whitespace normalization, rejects equal-specificity property conflicts, and reports a warning for a selector that matches no currently declared target. Unknown selectors do not fail validation because plugin updates may introduce targets later. The host resolves selector rules before producing typed `ResolvedStyle` values; the AppKit renderer, layout engine, hit testing, and image pipeline consume those resolved styles unchanged. Existing older `[bar.items]`, `[items]`, path-based `.nodes`, and `.states.<state>.style` configuration is removed; migrate it to `[style]` selector rules.
 
 Icon and text are rendered as separate runs with independent fonts/colors; system/user fonts and fonts bundled in package directories are resolved, with a warning and deterministic system fallback when a font is missing. Layout and hit-testing use measured AppKit text/icon widths.
 
@@ -209,7 +236,7 @@ All commands accept `--config PATH` or `-c PATH`. The user config may be absent;
 
 `install` accepts a local path or supported Git declaration. A single-component Git subpath shaped like `github:OWNER/REPOSITORY/<id>` is stored as or merged into a collection entry (`{ source = "github:OWNER/REPOSITORY", plugins = ["<id>"] }`), so the repository path appears once. It seeds missing settings from manifest defaults and the plugin's optional `config.toml`, without overwriting user values; see [plugin suggestions](plugin-api.md#suggested-seed-configuration). This happens on install only, not ordinary reload or update. Install creates or updates `[layout]` automatically: it uses the plugin's suggested layout if present, otherwise all declared items grouped by their declared `position` in declaration order, and appends those entries to the end of each group. Existing entries from other plugins keep their order. `--widget ITEM=SECTION` may be repeated to provide an exact selection and placement for the installed plugin instead of its defaults; ITEM may be a short item ID or a fully qualified ID belonging to the target plugin. Other plugins' entries are preserved.
 
-`remove` takes the manifest ID, removes its package entry or collection selection, settings, style overrides and layout references, and leaves source directories and cached checkouts intact; removing the last selected plugin from a collection removes that collection entry. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported. When `default.toml` is present, package/layout mutations first copy the effective packages/layout into `config.toml` so later defaults changes do not silently undo explicit user changes; settings and style overrides belonging only to the defaults layer are ignored once their package is removed.
+`remove` takes the manifest ID, removes its package entry or collection selection, settings, style rules explicitly qualified with `[plugin=<id>]`, and layout references, and leaves source directories and cached checkouts intact. Shared selectors without that plugin qualifier are left untouched because they may intentionally style other plugins. Removing the last selected plugin from a collection removes that collection entry. Ambiguous widget ownership is rejected rather than removing another plugin's item. Removing the last plugin is supported. When `default.toml` is present, package/layout mutations first copy the effective packages/layout into `config.toml` so later defaults changes do not silently undo explicit user changes; settings belonging only to the defaults layer are ignored once their package is removed.
 
 `plugin check` is read-only: it queries the remote HEAD for each declared Git plugin, compares it with the pinned lockfile revision, and lists available updates with a hint to run `barman plugin update` or `barman plugin update <plugin-id>`. It does not modify the config, package cache, or lockfile, and it does not run automatically in the background. Local packages are ignored; network or Git errors are reported normally.
 

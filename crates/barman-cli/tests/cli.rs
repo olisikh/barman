@@ -408,7 +408,7 @@ fn config_check_reports_unknown_style_override_and_invalid_style() {
     let config = root.path().join("config.toml");
     fs::write(
         &config,
-        "packages=['healthy']\n[layout]\nright=['healthy.item']\n[items.\"healthy.missing\".style]\nforeground='#ffffff'\n",
+        "packages=['healthy']\n[layout]\nright=['healthy.item']\n[style.\"item\"]\nforeground='red'\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_barman"))
@@ -417,10 +417,113 @@ fn config_check_reports_unknown_style_override_and_invalid_style() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("does not match a configured item"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("foreground must be a #RRGGBB"), "{stderr}");
+
+    fs::write(
+        &config,
+        "packages=['healthy']\n[layout]\nright=['healthy.item']\n[style.\"item[plugin=healthy]\"]\nforeground='#ffffff'\n[style.\"item[item=item]\"]\nforeground='#000000'\n",
+    )
+    .unwrap();
+    let conflict = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("conflicting selectors"), "{stderr}");
+}
+
+#[test]
+fn config_check_validates_node_state_variants_and_item_state_combinations() {
+    let root = TempDir::new();
+    let package = root.path().join("stateful");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("plugin.toml"),
+        "id='stateful'\nversion='1'\napi_version=1\n",
+    )
+    .unwrap();
+    fs::write(
+        package.join("init.lua"),
+        r#"return {
+          items = {
+            {
+              id = 'widget',
+              state = 'active',
+              states = { warning = { foreground = '#aaaaaa' } },
+              popup = { content = { type = 'text', text = 'p' } },
+              content = {
+                type = 'row',
+                children = {
+                  {
+                    type = 'column',
+                    id = 'usage-lines',
+                    state = 'two_line',
+                    states = {
+                      one_line = { font = { name = 'Menlo', size = 13 } },
+                      two_line = { font = { name = 'Menlo', size = 10 } },
+                    },
+                    children = { { type = 'text', text = 'x' } },
+                  },
+                },
+              },
+            },
+          },
+        }"#,
+    )
+    .unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "packages = [{:?}]\n[style.\"item[plugin=stateful] #usage-lines[state=one_line]\"]\nforeground = '#111111'\n[style.\"row[plugin=stateful] #usage-lines[state=one_line]\"]\nforeground = '#222222'\n",
+            package.display().to_string()
+        ),
+    )
+    .unwrap();
+    let node_conflict = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!node_conflict.status.success());
+    let stderr = String::from_utf8_lossy(&node_conflict.stderr);
+    assert!(stderr.contains("conflicting selectors"), "{stderr}");
+    assert!(stderr.contains("usage-lines"), "{stderr}");
+
+    fs::write(
+        &config,
+        format!(
+            "packages = [{:?}]\n[style.\"item[plugin=stateful][state=active][state=pressed][item=widget]\"]\nforeground = '#111111'\n[style.\"item[item=widget][plugin=stateful][state=active][state=pressed]\"]\nforeground = '#222222'\n",
+            package.display().to_string()
+        ),
+    )
+    .unwrap();
+    let item_conflict = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!item_conflict.status.success());
+    let stderr = String::from_utf8_lossy(&item_conflict.stderr);
+    assert!(stderr.contains("conflicting selectors"), "{stderr}");
+
+    fs::write(
+        &config,
+        format!(
+            "packages = [{:?}]\n[style.\"item[plugin=stateful][state=warning] > popup\"]\nforeground = '#111111'\n[style.\"item[plugin=stateful][state=warning] popup\"]\nforeground = '#222222'\n",
+            package.display().to_string()
+        ),
+    )
+    .unwrap();
+    let popup_conflict = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!popup_conflict.status.success());
+    let stderr = String::from_utf8_lossy(&popup_conflict.stderr);
+    assert!(stderr.contains("conflicting selectors"), "{stderr}");
 }
 
 #[test]
@@ -964,7 +1067,7 @@ fn example_popup_plugin_validates_and_serializes_shared_surface_contract() {
     fs::write(
         &config,
         format!(
-            "packages = [{:?}]\n[layout]\nleft = [\"popup.card\"]\n[items.\"popup.card\".popup.style]\nbackground = \"#11111b\"\npadding = 14\n[items.\"popup.card\".popup.nodes.art.style]\nborder = {{ radius = 10 }}\n[items.\"popup.card\".popup.nodes.increment.states.hover.style]\nbackground = \"#f5c2e7\"\n",
+            "packages = [{:?}]\n[layout]\nleft = [\"popup.card\"]\n[style.\"popup\"]\nbackground = \"#11111b\"\npadding = 14\n[style.\"popup #art\"]\nborder = {{ radius = 10 }}\n[style.\"popup #increment[state=hover]\"]\nbackground = \"#f5c2e7\"\n",
             plugin.display().to_string()
         ),
     )
@@ -1065,7 +1168,7 @@ fn config_check_validates_styled_node_and_popup_overrides_and_view_serializes_th
     fs::write(
         &config,
         format!(
-            "packages = [{:?}]\n[layout]\nright = [\"styled.widget\"]\n[items.\"styled.widget\".style]\nforeground = '#abcdef'\n[items.\"styled.widget\".nodes.label.style]\nforeground = '#123456'\n[items.\"styled.widget\".popup.style]\nbackground = '#202020'\n[items.\"styled.widget\".popup.nodes.title.style]\nforeground = '#fedcba'\n",
+            "packages = [{:?}]\n[layout]\nright = [\"styled.widget\"]\n[style.\"item#widget\"]\nforeground = '#abcdef'\n[style.\"#label\"]\nforeground = '#123456'\n[style.\"popup\"]\nbackground = '#202020'\n[style.\"popup #title\"]\nforeground = '#fedcba'\n",
             package.display().to_string()
         ),
     )
@@ -1116,7 +1219,30 @@ fn config_check_validates_styled_node_and_popup_overrides_and_view_serializes_th
     fs::write(
         &config,
         format!(
-            "packages = [{:?}]\n[items.\"styled.widget\".nodes.missing.style]\nforeground = '#ffffff'\n[items.\"styled.widget\".popup.nodes.missing.style]\nforeground = '#ffffff'\n",
+            "packages = [{:?}]\n[style.\"popup #missing\"]\nforeground = '#ffffff'\n",
+            package.display().to_string()
+        ),
+    )
+    .unwrap();
+    let unmatched = Command::new(env!("CARGO_BIN_EXE_barman"))
+        .env("HOME", root.path())
+        .args(["config", "check", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        unmatched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unmatched.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&unmatched.stderr).contains("does not match any configured target"),
+        "{}",
+        String::from_utf8_lossy(&unmatched.stderr)
+    );
+    fs::write(
+        &config,
+        format!(
+            "packages = [{:?}]\n[style.\"button\"]\nforeground = '#ffffff'\n",
             package.display().to_string()
         ),
     )
@@ -1128,9 +1254,5 @@ fn config_check_validates_styled_node_and_popup_overrides_and_view_serializes_th
         .unwrap();
     assert!(!rejected.status.success());
     let stderr = String::from_utf8_lossy(&rejected.stderr);
-    assert!(stderr.contains("does not match a content node"), "{stderr}");
-    assert!(
-        stderr.contains("does not match a popup content node"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("unknown target type"), "{stderr}");
 }

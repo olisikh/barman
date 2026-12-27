@@ -27,7 +27,7 @@ cargo run -p barman -- config view --config ./config.toml
 cargo run -p barman -- server start --config ./config.toml
 ```
 
-`config view` prints the stored user config by default (raw TOML with comments preserved, or JSON/YAML conversion). `config view --effective` executes each package's Lua entrypoint and prints the resolved package/item report. `config edit` opens the user config in `$VISUAL`/`$EDITOR` (falling back to `vi`). Use `barman server start` for the background per-user server; reload validates the full candidate before swapping, and a rejected candidate leaves the active bar and plugins in place. Configure appearance with `[bar]`, `[theme]`, and per-item `[items.<id>.style]` and `[items.<id>.states.<state>.style]` overrides, and order items explicitly with `[layout]` (see [configuration](docs/configuration.md)). Only load trusted packages: Lua runs in-process with the user's privileges, and worker/instruction limits are not a sandbox.
+`config view` prints the stored user config by default (raw TOML with comments preserved, or JSON/YAML conversion). `config view --effective` executes each package's Lua entrypoint and prints the resolved package/item report. `config edit` opens the user config in `$VISUAL`/`$EDITOR` (falling back to `vi`). Use `barman server start` for the background per-user server; reload validates the full candidate before swapping, and a rejected candidate leaves the active bar and plugins in place. Configure appearance with `[bar]` and `[style]` selector rules, and order items explicitly with `[layout]` (see [configuration](docs/configuration.md)). Only load trusted packages: Lua runs in-process with the user's privileges, and worker/instruction limits are not a sandbox.
 
 ```sh
 barman server status
@@ -50,7 +50,7 @@ packages = [
 ]
 ```
 
-Collection plugins live under `<source>/plugins/<id>` and share one checkout and lockfile pin while keeping separate manifests, settings, layout entries, and caches. `barman plugin install github:OWNER/REPOSITORY/plugins/<id>` adds or extends a collection entry without repeating the repository path. Reload installs new declarations and pins their revisions for offline startup. Barman invokes `git` directly without any external credential helper or authentication shim; a private repository that Git cannot fetch fails instead of loading with Barman-supplied credentials. To manage packages and explicit layout order through the CLI, see [configuration](docs/configuration.md) and [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
+Collection plugins live under `<source>/<id>` and share one checkout and lockfile pin while keeping separate manifests, settings, layout entries, and caches. `barman plugin install github:OWNER/REPOSITORY/<id>` adds or extends a collection entry without repeating the repository path. Reload installs new declarations and pins their revisions for offline startup. Barman invokes `git` directly without any external credential helper or authentication shim; a private repository that Git cannot fetch fails instead of loading with Barman-supplied credentials. To manage packages and explicit layout order through the CLI, see [configuration](docs/configuration.md) and [plugin management](docs/configuration.md#plugin-management). Supported Git sources and lockfile behavior are described under [Git packages](docs/configuration.md#git-packages).
 
 ## Nix
 
@@ -76,7 +76,9 @@ services.barman.settings.defaults = {
   bar = {
     height = 30;
     padding = 10;
-    items.foreground = "#cdd6f4";
+  };
+  style."item" = {
+    foreground = "#cdd6f4";
   };
 };
 ```

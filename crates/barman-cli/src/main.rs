@@ -43,23 +43,25 @@ fn make_session(
     font_dirs: Vec<PathBuf>,
     diagnostics: Vec<String>,
     failed_plugins: Vec<(String, String)>,
-) -> bar::Session {
+) -> Result<bar::Session, String> {
+    let styles = barman_core::StyleSheet::compile(&config)
+        .map_err(|error| format!("invalid style configuration: {error}"))?;
     let mut font_files = Vec::new();
     for directory in font_dirs {
         collect_font_files(&directory, &mut font_files);
     }
     font_files.sort();
     font_files.dedup();
-    bar::Session {
+    Ok(bar::Session {
         bar: config.bar,
-        item_configs: config.items,
+        styles,
         groups,
         plugins,
         font_files,
         publication: None,
         diagnostics,
         failed_plugins,
-    }
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -132,14 +134,7 @@ fn load_startup_session(path: &Path) -> Result<bar::Session, String> {
     }
     let groups = render_groups(&config, &report);
     let failed_plugins = session_failures(&report).1;
-    Ok(make_session(
-        config,
-        groups,
-        runtimes,
-        font_dirs,
-        errors,
-        failed_plugins,
-    ))
+    make_session(config, groups, runtimes, font_dirs, errors, failed_plugins)
 }
 
 #[cfg(target_os = "macos")]
@@ -162,7 +157,7 @@ fn load_candidate(path: &Path) -> Result<bar::Session, String> {
         return Err(errors.join("; "));
     }
     let groups = render_groups(&config, &report);
-    let mut session = make_session(config, groups, runtimes, font_dirs, Vec::new(), Vec::new());
+    let mut session = make_session(config, groups, runtimes, font_dirs, Vec::new(), Vec::new())?;
     session.publication = prepared;
     Ok(session)
 }
@@ -195,7 +190,7 @@ fn load_host_candidate(
         candidate.inspection.font_dirs,
         diagnostics,
         failed_plugins,
-    );
+    )?;
     session.publication = Some(candidate.publication);
     Ok(session)
 }
@@ -493,9 +488,6 @@ mod tests {
                 meta: Default::default(),
             },
             visible: true,
-            padding: 0,
-            foreground: None,
-            background: None,
             ..Default::default()
         }
     }

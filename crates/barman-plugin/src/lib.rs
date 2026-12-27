@@ -344,9 +344,12 @@ pub fn load_with_cache_root(
     let raw_items: Value = exported
         .raw_get("items")
         .map_err(|e| decl(&manifest.id, e))?;
-    let items: Vec<Item> = lua
+    let mut items: Vec<Item> = lua
         .from_value(raw_items)
         .map_err(|e| decl(&manifest.id, e))?;
+    for item in &mut items {
+        item.plugin_id = manifest.id.clone();
+    }
     validate_items(&manifest.id, &items)?;
     let on_event = exported
         .raw_get::<Option<Function>>("on_event")
@@ -499,19 +502,8 @@ fn validate_items(package: &str, items: &[Item]) -> Result<(), PluginError> {
                 format!("empty or duplicate item ID `{}`", item.id),
             ));
         }
-        for (field, color) in [
-            ("foreground", item.foreground.as_deref()),
-            ("background", item.background.as_deref()),
-        ] {
-            if color.is_some_and(|value| !barman_core::valid_color(value)) {
-                return Err(decl(
-                    package,
-                    format!(
-                        "item `{}` {field} must be a #RRGGBB or #RRGGBBAA color",
-                        item.id
-                    ),
-                ));
-            }
+        if let Err(error) = barman_core::validate_classes(&item.classes) {
+            return Err(decl(package, format!("item `{}` {error}", item.id)));
         }
         if let Err(error) = barman_core::validate_style(&item.style) {
             return Err(decl(package, format!("item `{}` {error}", item.id)));
@@ -598,18 +590,9 @@ fn validate_updates(
                 ));
             }
         }
-        for (field, color) in [
-            ("foreground", item.foreground.as_deref()),
-            ("background", item.background.as_deref()),
-        ] {
-            if color.is_some_and(|value| !barman_core::valid_color(value)) {
-                return Err(decl(
-                    package,
-                    format!(
-                        "event update `{}` {field} must be a #RRGGBB or #RRGGBBAA color",
-                        item.id
-                    ),
-                ));
+        if let Some(classes) = &item.classes {
+            if let Err(error) = barman_core::validate_classes(classes) {
+                return Err(decl(package, format!("event update `{}` {error}", item.id)));
             }
         }
         if let Some(style) = &item.style {
@@ -661,17 +644,11 @@ fn merge_updates(mut previous: Vec<ItemUpdate>, next: Vec<ItemUpdate>) -> Vec<It
             if update.visible.is_some() {
                 existing.visible = update.visible;
             }
-            if update.padding.is_some() {
-                existing.padding = update.padding;
-            }
-            if update.foreground.is_some() {
-                existing.foreground = update.foreground;
-            }
-            if update.background.is_some() {
-                existing.background = update.background;
-            }
             if update.display.is_some() {
                 existing.display = update.display;
+            }
+            if update.classes.is_some() {
+                existing.classes = update.classes;
             }
             if let Some(style) = &update.style {
                 let target = existing.style.get_or_insert_with(Default::default);
@@ -1818,10 +1795,8 @@ mod tests {
             position: None,
             content: None,
             visible: None,
-            padding: None,
-            foreground: None,
-            background: None,
             display: None,
+            classes: None,
             style: None,
             states: None,
             state: None,
@@ -2333,9 +2308,59 @@ mod tests {
     }
 
     #[test]
+    fn item_node_and_popup_classes_parse_validate_and_reject_bad_names() {
+        let p = package(
+            r#"
+            return {
+              items = {
+                {
+                  id = 'x',
+                  classes = { 'control' },
+                  content = {
+                    type = 'row',
+                    classes = { 'metric' },
+                    children = { { type = 'text', text = 'hi', classes = { 'label' } } },
+                  },
+                  popup = {
+                    classes = { 'panel' },
+                    content = { type = 'text', text = 'p' },
+                  },
+                },
+              },
+            }
+            "#,
+        );
+        let runtime = test_load(&p, None).unwrap();
+        assert_eq!(runtime.items[0].classes, ["control"]);
+        assert_eq!(runtime.items[0].content.meta().classes, ["metric"]);
+        let row = &runtime.items[0].content;
+        let child = match row {
+            barman_core::Content::Row { children, .. } => &children[0],
+            _ => panic!("expected row"),
+        };
+        assert_eq!(child.meta().classes, ["label"]);
+        assert_eq!(runtime.items[0].popup.as_ref().unwrap().classes, ["panel"]);
+        let _ = fs::remove_dir_all(p);
+
+        let bad = package(
+            r#"
+            return {
+              items = {
+                { id = 'x', classes = { 'bad class' }, content = { type = 'row' } },
+              },
+            }
+            "#,
+        );
+        let error = test_load(&bad, None).unwrap_err().to_string();
+        assert!(error.contains("invalid class"), "{error}");
+        let _ = fs::remove_dir_all(bad);
+    }
+
+    #[test]
     fn invalid_item_color_is_rejected_before_rendering() {
-        let p =
-            package("return {items={{id='x', content={type='row'}, foreground='not-a-color'}}}");
+        let p = package(
+            "return {items={{id='x', content={type='row'}, style={foreground='not-a-color'}}}}",
+        );
         let error = test_load(&p, None).unwrap_err().to_string();
         assert!(error.contains("foreground must be a #RRGGBB"), "{error}");
         let _ = fs::remove_dir_all(p);

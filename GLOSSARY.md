@@ -17,15 +17,15 @@ The user-owned ordered membership of the bar, stored as left, center, and right 
 _Avoid_: Implicit or automatically reflowed ordering.
 
 **Qualified item ID**:
-The user-facing identifier `<plugin-id>.<item-id>` used by layout and style overrides.
-_Avoid_: Assuming an item ID is globally unique without qualification.
+The ownership identifier `<plugin-id>.<item-id>` used by explicit layout entries and reflected by `[plugin=<id>]` / `[item=<local-id>]` selector attributes. Style selectors use local IDs (`#id`) with optional plugin/item qualifiers.
+_Avoid_: Treating local item IDs as globally unique across plugins.
 
 **Style**:
 The typed visual properties of an **Item**, such as typography, colors, padding, border, and icon presentation.
 _Avoid_: Treating style as plugin behavior or raw AppKit objects.
 
 **Item defaults**:
-User-owned styles shared by all bar **Items**. Individual items and their states can specify more precise styles.
+The lower user style layer from `default.toml` (or global selector rules) applied before `config.toml` overrides. Individual items, nodes, popups, and their states can specify more precise selector rules.
 _Avoid_: Plugin-specific color or font option sets as the primary styling mechanism.
 
 **State**:

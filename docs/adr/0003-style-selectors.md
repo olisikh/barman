@@ -1,6 +1,6 @@
 # CSS-like style selectors
 
-**Status:** proposed design. Implementation and migration have not started.
+**Status:** implemented for the selector schema, source-layer cascade, semantic classes, validation, and migration. The optional style-resolution inspection CLI described in Validation and observability remains deferred. Legacy `[bar.items]` and `[items]` sections are removed; legacy configuration is rejected rather than retained as an alias.
 
 ## Context
 
@@ -206,14 +206,14 @@ Selectors are applied per target between plugin styles and inherited values acco
 - Equal-specificity conflicts produce diagnostics naming both selectors and the affected target.
 - Unknown classes or states may produce warnings where they can be checked against declarations; generic rules remain valid for dynamic future declarations.
 
-A style inspection command should make resolution explainable, for example:
+A style-resolution inspection command is deferred from this implementation slice. When added, it should make resolution explainable, for example:
 
 ```sh
 barman config styles "spotify.icon"
 barman config styles "spotify.now_playing" --node title --popup
 ```
 
-It lists matching rules, their source layer, specificity, and the winning declaration for each property. Diagnostics and inspection use the same resolved selector model as the host; there is no separate debug-only interpretation.
+It lists matching rules, their source layer, specificity, and the winning declaration for each property. The host resolves the same selector model for `config check` diagnostics; there is no separate debug-only interpretation.
 
 ### 7. Core ownership and implementation boundary
 
@@ -239,6 +239,6 @@ Invalid selectors fail configuration validation rather than being silently ignor
 
 This decision replaces path-based style overrides with one selector layer across configuration files. It simplifies common theming, makes unnamed nodes targetable through kind/class context, and removes generated per-item repetition. It also makes the cascade depend explicitly on source layers rather than implicit merge behavior.
 
-Implementation requires coordinated changes to the configuration schema and layering, selector parsing and validation, item and node style resolution, plugin declaration metadata for optional classes, CLI inspection output, dotfiles defaults, examples, plugins that benefit from semantic classes, and tests. The renderer and typed visual properties remain unchanged.
+Implementation requires coordinated changes to the configuration schema and layering, selector parsing and validation, item and node style resolution, plugin declaration metadata for optional classes, dotfiles defaults, examples, plugins that benefit from semantic classes, and tests. The renderer and typed visual properties remain unchanged; the deferred inspection CLI is noted above.
 
-Deferred details: whether legacy `[bar.items]` and `[items]` receive a temporary alias or are removed immediately in the pre-alpha migration; the exact public Lua field name and validation rules for semantic classes; selector list and negation support if concrete configuration needs them; and the exact `barman config` command name and output format for style resolution inspection.
+Deferred details: selector list and negation support if concrete configuration needs them, and the exact command name and output format for the future style-resolution inspection command.

@@ -1248,7 +1248,7 @@ mod tests {
         let defaults = fixture.0.join("default.toml");
         std::fs::write(
             &defaults,
-            "packages = ['clock']\n[plugins.clock]\nformat = 'suggested'\n[items.'clock.time'.style]\nforeground = '#ffffff'\n[layout]\nleft = ['clock.time']\n",
+            "packages = ['clock']\n[plugins.clock]\nformat = 'suggested'\n[style.\"#time\"]\nforeground = '#ffffff'\n[layout]\nleft = ['clock.time']\n",
         )
         .unwrap();
         std::fs::write(&path, "# retain\n").unwrap();
@@ -1256,7 +1256,7 @@ mod tests {
         let inherited = crate::layers::load(&path).unwrap();
         assert_eq!(inherited.packages, [PackageSpec::Single("clock".into())]);
         assert_eq!(inherited.layout.left, ["clock.time"]);
-        assert!(inherited.layered_defaults.items.contains("clock.time"));
+        assert!(!inherited.default_style.is_empty());
 
         let moved = prepare(
             &path,

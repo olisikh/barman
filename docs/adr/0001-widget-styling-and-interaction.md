@@ -2,6 +2,8 @@
 
 Barman items currently carry only a few flat presentation fields and receive string-only events. Appearance should be owned by the end user, while plugins supply content, behavior, and sensible defaults. This ADR records the implemented direction for user themes, typed item styling, custom fonts and icon glyphs, and richer interaction; implementation is milestone 6 in the [roadmap](../roadmap.md). Barman is pre-alpha, so this contract replaces the current API in place without an API-version bump or compatibility adapter.
 
+> **Schema update:** `[bar.items]` now holds shared item defaults, using the same nested `icon` and `border` shapes as other styles. Horizontal margins replace `item_spacing`. See the [configuration reference](../configuration.md#item-styles) for the current paths and migration details. The theme naming and storage decision below describes the original design.
+
 ## Decision
 
 - **Appearance is user-owned.** Plugins declare item content, behavior, and default styles. Users control final appearance through a host theme and per-item or per-state overrides. Every visual style field is overridable in configuration; plugins do not need to invent their own color, font, padding, or icon-font option sets.
@@ -26,8 +28,7 @@ items = {
       foreground = "#ffffff",
       background = "#ffffff14",
       padding = { left = 8, right = 8, top = 4, bottom = 4 },
-      corner_radius = 6,
-      border = { color = "#ffffff33", width = 1 },
+      border = { color = "#ffffff33", width = 1, radius = 6 },
     },
     states = {
       hover = { background = "#ffffff33" },

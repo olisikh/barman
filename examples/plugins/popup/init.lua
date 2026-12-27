@@ -15,7 +15,7 @@ local function popup_content()
         width = 48,
         height = 48,
         fit = "cover",
-        style = { corner_radius = 6 },
+        style = { border = { radius = 6 } },
       },
       {
         type = "column",
@@ -38,7 +38,7 @@ local function popup_content()
                   foreground = "#a6e3a1",
                   background = "#313244",
                   padding = { left = 6, right = 6, top = 4, bottom = 4 },
-                  corner_radius = 4,
+                  border = { radius = 4 },
                   icon = { color = "#a6e3a1", size = 13 },
                 },
                 states = {
@@ -71,8 +71,7 @@ local item = {
     foreground = "#cdd6f4",
     background = "#1e1e2e",
     padding = { left = 8, right = 8, top = 4, bottom = 4 },
-    corner_radius = 6,
-    border = { color = "#45475a", width = 1 },
+    border = { color = "#45475a", width = 1, radius = 6 },
   },
   states = { hover = { background = "#313244" } },
   popup = {
@@ -81,8 +80,7 @@ local item = {
     style = {
       background = "#181825",
       padding = 10,
-      corner_radius = 8,
-      border = { color = "#89b4fa", width = 1 },
+      border = { color = "#89b4fa", width = 1, radius = 8 },
     },
     content = popup_content(),
   },

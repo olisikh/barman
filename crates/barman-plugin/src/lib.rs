@@ -1737,7 +1737,7 @@ mod tests {
                         height = 48,
                         fit = 'cover',
                         template = true,
-                        style = { corner_radius = 8 },
+                        style = { border = { radius = 8 } },
                     },
                 } },
             }"#,
@@ -1754,7 +1754,7 @@ mod tests {
                 meta,
             } if source == "/tmp/art.png"
                 && meta.id.as_deref() == Some("cover")
-                && meta.style.corner_radius == Some(8)
+                && meta.style.border.as_ref().and_then(|border| border.radius) == Some(8)
         ));
         let _ = fs::remove_dir_all(p);
 

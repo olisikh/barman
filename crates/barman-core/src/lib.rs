@@ -165,8 +165,6 @@ pub struct Config {
     #[serde(default)]
     pub layout: Layout,
     #[serde(default)]
-    pub theme: Theme,
-    #[serde(default)]
     pub items: BTreeMap<String, ItemConfig>,
     #[serde(default)]
     pub bar: BarConfig,
@@ -191,8 +189,8 @@ pub struct BarConfig {
     pub padding: u32,
     #[serde(default = "default_bar_background")]
     pub background: String,
-    #[serde(default = "default_bar_foreground")]
-    pub foreground: String,
+    #[serde(default, skip_serializing_if = "Style::is_empty")]
+    pub items: Style,
     #[serde(default)]
     pub displays: BarDisplays,
 }
@@ -203,7 +201,7 @@ impl Default for BarConfig {
             height: default_bar_height(),
             padding: default_bar_padding(),
             background: default_bar_background(),
-            foreground: default_bar_foreground(),
+            items: Style::default(),
             displays: BarDisplays::default(),
         }
     }
@@ -218,9 +216,6 @@ fn default_bar_padding() -> u32 {
 fn default_bar_background() -> String {
     "#1e1e1e".into()
 }
-fn default_bar_foreground() -> String {
-    "#ffffff".into()
-}
 
 pub fn validate_bar_config(bar: &BarConfig) -> Result<(), Error> {
     if !(1..=512).contains(&bar.height) {
@@ -231,17 +226,12 @@ pub fn validate_bar_config(bar: &BarConfig) -> Result<(), Error> {
     if bar.padding > 256 {
         return Err(Error::Bar("bar.padding must not exceed 256 points".into()));
     }
-    for (name, value) in [
-        ("bar.background", &bar.background),
-        ("bar.foreground", &bar.foreground),
-    ] {
-        if !valid_color(value) {
-            return Err(Error::Bar(format!(
-                "{name} must be a #RRGGBB or #RRGGBBAA color"
-            )));
-        }
+    if !valid_color(&bar.background) {
+        return Err(Error::Bar(
+            "bar.background must be a #RRGGBB or #RRGGBBAA color".into(),
+        ));
     }
-    Ok(())
+    validate_style(&bar.items)
 }
 
 pub fn valid_color(value: &str) -> bool {

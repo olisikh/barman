@@ -356,7 +356,6 @@ pub fn run_host(
         let mut popup_pointer_inside = false;
         let mut mouse_buttons_down: usize = 0;
         #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
         let mut plugins = plugins.activate();
         update_snapshot(
             &snapshot,
@@ -1218,8 +1217,8 @@ unsafe fn create_bar_surface(
         window.setHasShadow(false);
         window.setBackgroundColor(Some(&color(&bar.background)));
         window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Stationary
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::Transient
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
         window.setReleasedWhenClosed(false);
@@ -1257,7 +1256,8 @@ unsafe fn create_bar_surface(
         let backing_scale_milli =
             ((window.backingScaleFactor() * 1000.0).round().max(1000.0) as u32).max(1);
         window.setAcceptsMouseMovedEvents(true);
-        window.makeKeyAndOrderFront(None);
+        // Keep the bar visible without activating Barman or taking keyboard focus.
+        window.orderFrontRegardless();
         Ok(BarSurface {
             window,
             content_view,
@@ -2049,8 +2049,8 @@ unsafe fn create_open_popup(
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
     panel.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::Stationary
+        NSWindowCollectionBehavior::MoveToActiveSpace
+            | NSWindowCollectionBehavior::Transient
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
     panel.setHidesOnDeactivate(false);

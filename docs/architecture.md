@@ -81,4 +81,4 @@ Image lookup does no filesystem I/O on the AppKit thread. Workers probe/revalida
 - Popup keyboard navigation/accessibility, scrolling or large-content virtualization, manual popup events, and multiple simultaneous popups remain deferred; see [ADR 0002](adr/0002-interactive-surfaces-popups-and-images.md).
 - Possible future UX option: a configurable bar error item showing plugin failure details. This is not implemented; current diagnostics are CLI-only and failed plugin items are suppressed.
 - Additional Git source forms and Git checkout cleanup.
-- Additional space/full-screen/menu-bar behavior across displays beyond the current stationary `CanJoinAllSpaces` bar; selection and enforcement of a minimum supported macOS version.
+- Physical verification of Space/full-screen behavior across displays remains pending. Bar and popup windows now use `MoveToActiveSpace | Transient | IgnoresCycle` instead of joining all Spaces or staying stationary, so they should stay in their current Space and not accompany fullscreen apps.

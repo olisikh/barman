@@ -203,6 +203,12 @@ Record discoveries that affect future work, with evidence and limitations. Keep 
 - Spaceman 0.3.11 emits CoreGraphics display UUIDs (with a numeric display-ID fallback). Matching those IDs avoids routing two same-model displays by a shared localized name. Legacy names remain supported; omission and explicit clearing are separate update operations.
 - Source and fixture checks do not prove physical two-monitor behavior or native notification layering. No deployment or live AppKit window probe was run for this change.
 
+## Bar focus and fullscreen Spaces (source fix; physical verification pending)
+
+- The Rust host explicitly called `NSApplication.activateIgnoringOtherApps(true)` and `makeKeyAndOrderFront`, which activated Barman and made the borderless bar key. Removing the application activation and using `orderFrontRegardless()` keeps the bar visible without requesting keyboard focus.
+- Both Rust bar and popup panels used `CanJoinAllSpaces | Stationary | IgnoresCycle`. AppKit's `NSWindow.h` documents that `CanJoinAllSpaces` allows joining other apps' fullscreen Spaces and `Stationary` stays visible/unchanged by Exposé. The replacement is `MoveToActiveSpace | Transient | IgnoresCycle`: retain the window in its active Space without opting into fullscreen auxiliary behavior or stationary visibility. Blood bar, popup, and basic panel use the same policy.
+- `cargo test --workspace --locked` passes 242 tests. Blood `check` and `test` pass (205 tests), and the CLI binary builds. These source/build checks do not prove physical fullscreen/Space behavior; verify on hardware before claiming visual confirmation.
+
 ## Recording future work
 
 For each milestone, add findings that would change a future implementation or investigation. Cite the relevant code, test, command or external source; distinguish verified observations from hypotheses and unresolved issues. Update the roadmap's status and acceptance evidence only when supported by validation. Avoid repeating API reference details or treating a planned feature as implemented.

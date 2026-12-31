@@ -151,14 +151,25 @@ in
       ${
         if settings.updatePlugins then
           ''
-            host_loaded=0
-            host_restarted=0
+            barman() {
+              /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- \
+                /usr/bin/env HOME=${lib.escapeShellArg home} PATH=${lib.escapeShellArg barmanPath} ${lib.escapeShellArg (lib.getExe cfg.package)} "$@"
+            }
+            run_plugin_update=0
             if [ -f "$plist" ] && /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl print "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-              host_loaded=1
-              if /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- /bin/launchctl kickstart -k "gui/$uid/com.barman.agent" >/dev/null 2>&1; then
-                host_restarted=1
+              # `server restart` waits for the launchd PID to report running or
+              # degraded; IPC responsiveness alone is not readiness.
+              if barman server restart; then
+                run_plugin_update=1
               else
-                echo "barman: warning: could not restart com.barman.agent after rebuild" >&2
+                echo "barman: warning: could not restart com.barman.agent after rebuild; skipping plugin update on rebuild" >&2
+              fi
+            else
+              run_plugin_update=1
+            fi
+            if [ "$run_plugin_update" = 1 ]; then
+              if ! barman plugin update --config ${lib.escapeShellArg settings.configFile}; then
+                echo "barman: warning: plugin update on rebuild failed; keeping existing pins" >&2
               fi
             fi
           ''
@@ -170,41 +181,6 @@ in
             fi
           ''
       }
-      ${lib.optionalString settings.updatePlugins ''
-        barman() {
-          /bin/launchctl asuser "$uid" /usr/bin/sudo --user=${lib.escapeShellArg primaryUser} -- \
-            /usr/bin/env HOME=${lib.escapeShellArg home} PATH=${lib.escapeShellArg barmanPath} ${lib.escapeShellArg (lib.getExe cfg.package)} "$@"
-        }
-        run_plugin_update=0
-        if [ "$host_loaded" = 1 ]; then
-          if [ "$host_restarted" = 1 ]; then
-            ready=0
-            i=0
-            while [ "$i" -lt 20 ]; do
-              if barman server status 2>/dev/null | /usr/bin/grep -q '"host_running": true'; then
-                ready=1
-                break
-              fi
-              i=$((i + 1))
-              /bin/sleep 1
-            done
-            if [ "$ready" = 1 ]; then
-              run_plugin_update=1
-            else
-              echo "barman: warning: host did not become ready; skipping plugin update on rebuild" >&2
-            fi
-          else
-            echo "barman: warning: host was not restarted; skipping plugin update on rebuild" >&2
-          fi
-        else
-          run_plugin_update=1
-        fi
-        if [ "$run_plugin_update" = 1 ]; then
-          if ! barman plugin update --config ${lib.escapeShellArg settings.configFile}; then
-            echo "barman: warning: plugin update on rebuild failed; keeping existing pins" >&2
-          fi
-        fi
-      ''}
     '';
   };
 }
